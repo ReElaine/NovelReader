@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const { execFile } = require('child_process');
 const { readJson, nowIso } = require('./util');
+const { gitEnv, getProxyUrl } = require('./proxy');
 
 function httpError(status, msg) {
   return Object.assign(new Error(msg), { status });
@@ -14,7 +15,7 @@ function runGit(args, cwd, timeout = 30000) {
     execFile(
       'git',
       args,
-      { cwd, timeout, windowsHide: true, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' } },
+      { cwd, timeout, windowsHide: true, env: gitEnv() },
       (err, stdout, stderr) => {
         if (err) {
           const msg = err.code === 'ENOENT' ? '未找到 git 命令' : ((stderr || stdout || err.message || '').trim());
@@ -47,6 +48,7 @@ async function getInfo(appRoot) {
     currentDate: '',
     currentSubject: '',
     dirty: false,
+    proxy: getProxyUrl(),
   };
   if (!isGitRepo(appRoot)) return { ...base, reason: '当前安装目录不是 Git 仓库，无法自动检查更新' };
   const info = { ...base };

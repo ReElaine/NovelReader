@@ -40,7 +40,13 @@ async function api(url, opts = {}) {
   const res = await fetch(url, init);
   const ct = res.headers.get('content-type') || '';
   const data = ct.includes('json') ? await res.json() : await res.text();
-  if (!res.ok) throw new Error((data && data.error) || res.statusText);
+  if (!res.ok) {
+    const msg = (data && data.error) || res.statusText;
+    if (res.status === 404 && msg === '未知接口') {
+      throw new Error('后台服务仍是旧版本，请关闭旧的 NovelReader 命令行窗口后重新双击 start.cmd');
+    }
+    throw new Error(msg);
+  }
   return data;
 }
 
@@ -297,6 +303,7 @@ function renderAppUpdate() {
     </div>
     ${u.currentSubject ? `<div class="muted" style="font-size:12.5px">当前提交（${esc(u.currentDate || '')}）：${esc(u.currentSubject)}</div>` : ''}
     ${u.remoteUrl ? `<div class="rs-url">${esc(u.remoteUrl)}</div>` : ''}
+    <div class="muted" style="font-size:12px">网络通道：${u.proxy ? `已自动使用代理 <code>${esc(u.proxy)}</code>` : '直连（未检测到系统代理）'}</div>
     ${u.dirty ? '<div class="muted" style="font-size:12px;color:var(--warn)">检测到阅读器源码目录有未提交修改，自动更新前请先提交或还原。</div>' : ''}`;
 
   if (hasUpdate && u.commits && u.commits.length) {

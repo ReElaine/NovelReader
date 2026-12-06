@@ -19,6 +19,18 @@ const APP_ROOT = path.resolve(__dirname, '..');
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const SAMPLE_DIR = path.resolve(__dirname, '..', 'sample-library');
 const RESTART_EXIT_CODE = 75;
+
+function computeCodeHash() {
+  const h = crypto.createHash('sha1');
+  try {
+    const files = [__filename, ...fs.readdirSync(path.join(__dirname, 'lib')).sort().map((f) => path.join(__dirname, 'lib', f))];
+    for (const f of files) {
+      if (f.endsWith('.js') && fs.existsSync(f)) h.update(fs.readFileSync(f));
+    }
+  } catch { /* ignore */ }
+  return h.digest('hex').slice(0, 12);
+}
+const CODE_HASH = computeCodeHash();
 const DEFAULT_PORT = 17890;
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.xhtml': 'application/xhtml+xml; charset=utf-8', '.htm': 'text/html; charset=utf-8',
@@ -141,7 +153,15 @@ function createApp(opts = {}) {
   }
 
   const routes = {
-    'GET /api/ping': () => ({ app: 'novelreader', bootId, version: updater.readVersion(appRoot) }),
+    'GET /api/ping': () => ({ app: 'novelreader', bootId, codeHash: CODE_HASH, version: updater.readVersion(appRoot) }),
+
+    'POST /api/app/shutdown': () => {
+      if (typeof opts.onShutdown === 'function') {
+        setTimeout(() => { try { opts.onShutdown(); } catch { /* ignore */ } }, 80);
+        return { ok: true };
+      }
+      return { ok: false };
+    },
 
     'GET /api/state': async () => {
       let library = null;
@@ -530,15 +550,37 @@ function openWindow(url) {
   else openExternal(url);
 }
 
-function ping(port) {
+function pingInfo(port) {
   return new Promise((resolve) => {
     const r = http.get({ host: '127.0.0.1', port, path: '/api/ping', timeout: 1500 }, (res) => {
       let d = '';
       res.on('data', (c) => (d += c));
-      res.on('end', () => resolve(d.includes('novelreader')));
+      res.on('end', () => {
+        try {
+          const j = JSON.parse(d);
+          resolve(j && j.app === 'novelreader' ? j : null);
+        } catch {
+          resolve(null);
+        }
+      });
+    });
+    r.on('error', () => resolve(null));
+    r.on('timeout', () => { r.destroy(); resolve(null); });
+  });
+}
+
+function requestOldShutdown(port) {
+  return new Promise((resolve) => {
+    const r = http.request({
+      host: '127.0.0.1', port, method: 'POST', path: '/api/app/shutdown', timeout: 1500,
+      headers: { 'X-NovelReader': '1', 'Content-Type': 'application/json', 'Content-Length': 2 },
+    }, (res) => {
+      res.resume();
+      res.on('end', () => resolve(res.statusCode === 200));
     });
     r.on('error', () => resolve(false));
     r.on('timeout', () => { r.destroy(); resolve(false); });
+    r.end('{}');
   });
 }
 
@@ -558,14 +600,39 @@ function parseArgs(argv) {
 async function main() {
   const rawArgv = process.argv.slice(2);
   const args = parseArgs(rawArgv);
-  if (await ping(args.port)) {
+  const running = await pingInfo(args.port);
+  if (running) {
     const url = `http://127.0.0.1:${args.port}/`;
-    console.log(`NovelReader 已在运行：${url}`);
-    if (args.open) openWindow(url);
-    return;
+    if (running.codeHash && running.codeHash === CODE_HASH) {
+      console.log(`NovelReader 已在运行：${url}`);
+      if (args.open) openWindow(url);
+      return;
+    }
+    // 发现端口上跑的是旧版本后台进程，尝试优雅替换
+    console.log('检测到旧版 NovelReader 正在运行，正在切换为最新版本…');
+    const asked = await requestOldShutdown(args.port);
+    let freed = false;
+    if (asked) {
+      for (let i = 0; i < 15; i++) {
+        await new Promise((r) => setTimeout(r, 200));
+        if (!(await pingInfo(args.port))) { freed = true; break; }
+      }
+    }
+    if (!freed) {
+      console.error(`端口 ${args.port} 仍被旧版 NovelReader 占用，请先关闭旧的命令行窗口后再重新启动。`);
+      process.exit(1);
+    }
   }
   let server;
   let restarting = false;
+  const closeAndExit = (code) => {
+    const finish = () => process.exit(code);
+    if (server) {
+      server.close(finish);
+      if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+      setTimeout(finish, 1200).unref();
+    } else finish();
+  };
   const triggerRestart = () => {
     if (restarting) return;
     restarting = true;
@@ -588,7 +655,7 @@ async function main() {
     }
   };
 
-  const app = createApp({ dataDir: args.dataDir, libraryPath: args.libraryPath, onRestart: triggerRestart });
+  const app = createApp({ dataDir: args.dataDir, libraryPath: args.libraryPath, onRestart: triggerRestart, onShutdown: () => closeAndExit(0) });
   server = http.createServer(app.handler);
   server.on('error', (e) => {
     console.error(e.code === 'EADDRINUSE' ? `端口 ${args.port} 被其他程序占用，可用 --port 指定其他端口` : e);

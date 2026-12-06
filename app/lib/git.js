@@ -5,6 +5,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { execFile } = require('child_process');
 const { sanitizeFilename, str } = require('./util');
+const { gitEnv } = require('./proxy');
 
 function httpError(status, msg) {
   return Object.assign(new Error(msg), { status });
@@ -15,7 +16,7 @@ function runGit(args, cwd, timeout = 120000) {
     execFile(
       'git',
       args,
-      { cwd, timeout, windowsHide: true, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' } },
+      { cwd, timeout, windowsHide: true, env: gitEnv() },
       (err, stdout, stderr) => {
         if (err) {
           const detail = (stderr || stdout || err.message || '').trim();

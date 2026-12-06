@@ -1,0 +1,203 @@
+'use strict';
+// 自动检测本机代理（环境变量 + Windows 系统代理），提供零依赖 HTTP/HTTPS 代理请求与 Git 代理环境。
+const http = require('http');
+const https = require('https');
+const tls = require('tls');
+const zlib = require('zlib');
+const { execFileSync } = require('child_process');
+
+let cachedWinProxy = { at: 0, value: '' };
+
+function normalizeProxy(raw) {
+  let s = String(raw || '').trim();
+  if (!s) return '';
+  // Windows ProxyServer 可能是 "http=127.0.0.1:7897;https=127.0.0.1:7897"
+  if (s.includes('=')) {
+    const map = {};
+    for (const part of s.split(';')) {
+      const idx = part.indexOf('=');
+      if (idx > 0) map[part.slice(0, idx).trim().toLowerCase()] = part.slice(idx + 1).trim();
+    }
+    s = map.https || map.http || map.socks || '';
+  }
+  if (!s) return '';
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) s = 'http://' + s;
+  try {
+    const u = new URL(s);
+    return (u.protocol === 'http:' || u.protocol === 'https:') ? u.href.replace(/\/$/, '') : '';
+  } catch {
+    return '';
+  }
+}
+
+function readWindowsProxy() {
+  if (process.platform !== 'win32') return '';
+  const now = Date.now();
+  if (now - cachedWinProxy.at < 30000) return cachedWinProxy.value;
+  let val = '';
+  try {
+    const out = execFileSync(
+      'reg.exe',
+      ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'],
+      { encoding: 'utf8', timeout: 2000, windowsHide: true }
+    );
+    const enabled = /ProxyEnable\s+REG_DWORD\s+0x1\b/i.test(out);
+    if (enabled) {
+      const m = /ProxyServer\s+REG_SZ\s+(.+)/i.exec(out);
+      if (m) val = normalizeProxy(m[1]);
+    }
+  } catch { /* ignore */ }
+  cachedWinProxy = { at: now, value: val };
+  return val;
+}
+
+function getProxyUrl() {
+  const fromEnv = normalizeProxy(
+    process.env.HTTPS_PROXY || process.env.https_proxy ||
+    process.env.HTTP_PROXY || process.env.http_proxy ||
+    process.env.ALL_PROXY || process.env.all_proxy
+  );
+  return fromEnv || readWindowsProxy();
+}
+
+function gitEnv() {
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' };
+  const proxy = getProxyUrl();
+  if (proxy) {
+    if (!env.HTTP_PROXY && !env.http_proxy) env.HTTP_PROXY = proxy;
+    if (!env.HTTPS_PROXY && !env.https_proxy) env.HTTPS_PROXY = proxy;
+  }
+  return env;
+}
+
+function decodeBody(buf, encoding) {
+  const enc = String(encoding || '').toLowerCase().trim();
+  try {
+    if (enc === 'gzip' || enc === 'x-gzip') return zlib.gunzipSync(buf);
+    if (enc === 'deflate') return zlib.inflateSync(buf);
+    if (enc === 'br') return zlib.brotliDecompressSync(buf);
+  } catch { /* return raw if invalid */ }
+  return buf;
+}
+
+function requestViaHttpProxy(targetUrl, proxyUrl, { headers = {}, timeoutMs = 15000, maxBytes = 8 * 1024 * 1024 } = {}) {
+  const target = new URL(targetUrl);
+  const proxy = new URL(proxyUrl);
+  const proxyPort = Number(proxy.port) || (proxy.protocol === 'https:' ? 443 : 80);
+  const targetPort = Number(target.port) || (target.protocol === 'https:' ? 443 : 80);
+  const proxyAuth = proxy.username
+    ? 'Basic ' + Buffer.from(`${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password || '')}`).toString('base64')
+    : '';
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let activeReq = null;
+    let tunnelSock = null;
+    const done = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) {
+        try { if (activeReq) activeReq.destroy(); } catch { /* ignore */ }
+        try { if (tunnelSock) tunnelSock.destroy(); } catch { /* ignore */ }
+        reject(err);
+      } else {
+        resolve(val);
+      }
+    };
+    const timer = setTimeout(() => done(new Error('请求超时')), timeoutMs);
+
+    const handleRes = (res) => {
+      const len = Number(res.headers['content-length'] || 0);
+      if (len > maxBytes) return done(new Error(`响应体积过大（超过 ${Math.round(maxBytes / 1024 / 1024)} MB）`));
+      const chunks = [];
+      let total = 0;
+      res.on('data', (c) => {
+        total += c.length;
+        if (total > maxBytes) { res.destroy(); done(new Error('响应体积超过上限')); return; }
+        chunks.push(c);
+      });
+      res.on('end', () => {
+        const raw = Buffer.concat(chunks);
+        const buf = decodeBody(raw, res.headers['content-encoding']);
+        done(null, {
+          status: res.statusCode || 0,
+          headers: res.headers,
+          contentType: String(res.headers['content-type'] || ''),
+          location: res.headers.location ? String(res.headers.location) : '',
+          buf,
+        });
+      });
+      res.on('error', (e) => done(e));
+    };
+
+    const reqHeaders = { 'Accept-Encoding': 'gzip, deflate, br', ...headers };
+
+    if (target.protocol === 'http:') {
+      if (proxyAuth) reqHeaders['Proxy-Authorization'] = proxyAuth;
+      reqHeaders.Host = target.host;
+      activeReq = http.request({
+        host: proxy.hostname,
+        port: proxyPort,
+        method: 'GET',
+        path: target.href,
+        headers: reqHeaders,
+      }, handleRes);
+      activeReq.on('error', (e) => done(e));
+      activeReq.end();
+      return;
+    }
+
+    // HTTPS：先通过代理建立 CONNECT 隧道，再在隧道上做 TLS 请求
+    const connectHeaders = { Host: `${target.hostname}:${targetPort}` };
+    if (proxyAuth) connectHeaders['Proxy-Authorization'] = proxyAuth;
+    const conn = http.request({
+      host: proxy.hostname,
+      port: proxyPort,
+      method: 'CONNECT',
+      path: `${target.hostname}:${targetPort}`,
+      headers: connectHeaders,
+    });
+    activeReq = conn;
+    conn.on('connect', (res, socket) => {
+      tunnelSock = socket;
+      if (res.statusCode !== 200) {
+        return done(new Error(`代理 CONNECT 失败（HTTP ${res.statusCode}）`));
+      }
+      const tlsSock = tls.connect({ socket, servername: target.hostname });
+      tunnelSock = tlsSock;
+      tlsSock.on('error', (e) => done(e));
+      const inner = https.request({
+        host: target.hostname,
+        port: targetPort,
+        path: target.pathname + target.search,
+        method: 'GET',
+        headers: { Host: target.host, ...reqHeaders },
+        createConnection: () => tlsSock,
+        agent: false,
+      }, handleRes);
+      activeReq = inner;
+      inner.on('error', (e) => done(e));
+      inner.end();
+    });
+    conn.on('error', (e) => done(e));
+    conn.end();
+  });
+}
+
+async function fetchWithProxy(url, opts = {}) {
+  const proxy = getProxyUrl();
+  if (!proxy) return null;
+  let cur = url;
+  for (let hop = 0; hop < 6; hop++) {
+    const r = await requestViaHttpProxy(cur, proxy, opts);
+    if (r.status >= 300 && r.status < 400 && r.location) {
+      cur = new URL(r.location, cur).href;
+      continue;
+    }
+    return { status: r.status, url: cur, contentType: r.contentType, buf: r.buf };
+  }
+  throw new Error('重定向次数过多');
+}
+
+module.exports = { getProxyUrl, gitEnv, fetchWithProxy, normalizeProxy };

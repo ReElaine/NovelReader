@@ -2,6 +2,7 @@
 // 站内书源引擎（零第三方依赖）：支持内置公开站点、OPDS 1.2/2.0 电子书库、自定义 JSON/HTML 规则。
 // 遵循公开访问原则：遇到验证码/反爬拦截时直接报告状态，绝不尝试绕过。
 const { str, toList } = require('./util');
+const { getProxyUrl, fetchWithProxy } = require('./proxy');
 
 const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const APP_UA = 'NovelReader/0.2 (Personal local ebook reader)';
@@ -75,17 +76,28 @@ function assertHttpUrl(raw) {
 
 async function httpFetch(url, { ua = BROWSER_UA, headers = {}, timeoutMs = 15000, maxBytes = 8 * 1024 * 1024 } = {}) {
   const safeUrl = assertHttpUrl(url);
+  const fullHeaders = {
+    'User-Agent': ua,
+    'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.7',
+    ...headers,
+  };
+  const host = new URL(safeUrl).hostname;
+  const isLocal = host === 'localhost' || host === '127.0.0.1' || host === '::1';
+  if (!isLocal && getProxyUrl()) {
+    try {
+      const pr = await fetchWithProxy(safeUrl, { headers: fullHeaders, timeoutMs, maxBytes });
+      if (pr) return pr;
+    } catch {
+      // 代理不可用时自动回退直连
+    }
+  }
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
     const res = await fetch(safeUrl, {
       redirect: 'follow',
       signal: ctrl.signal,
-      headers: {
-        'User-Agent': ua,
-        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.7',
-        ...headers,
-      },
+      headers: fullHeaders,
     });
     const len = Number(res.headers.get('content-length') || 0);
     if (len > maxBytes) throw new Error(`响应体积过大（超过 ${Math.round(maxBytes / 1024 / 1024)} MB）`);
