@@ -320,6 +320,21 @@ function createApp(opts = {}) {
       return { book, library: await scanPayload() };
     },
 
+    'POST /api/book/quick-import': async ({ q, req }) => {
+      const filename = q.get('filename') || decodeURIComponent(req.headers['x-filename'] || '');
+      const buf = await readBody(req, 512 * 1024 * 1024);
+      const res = getLib().importStandaloneBook({
+        filename,
+        buf,
+        title: q.get('title') || '',
+        author: q.get('author') || '',
+        tags: q.get('tags') || '',
+        status: q.get('status') || '',
+        onDuplicate: q.get('onDuplicate') || 'replace',
+      });
+      return { ...res, library: await scanPayload() };
+    },
+
     'POST /api/sites/save': async ({ body }) => ({ site: getLib().saveSite(body), library: await scanPayload() }),
 
     'POST /api/sites/delete': async ({ body }) => {

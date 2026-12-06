@@ -101,7 +101,11 @@
                   <option value="uncataloged">未编目</option>
                 </select>
 
-                <button id="newBookBtn" class="btn primary">
+                <button id="importFilesBtn" class="btn primary" title="直接选择或拖拽 .txt / .epub 文件导入书库">
+                  <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                  <span>导入 TXT / EPUB</span>
+                </button>
+                <button id="newBookBtn" class="btn" title="手动登记书目或原站入口">
                   <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
                   <span>新增书目</span>
                 </button>
@@ -463,6 +467,16 @@
   </dialog>
 
   <input type="file" id="fileInput" accept=".txt,.epub" hidden>
+  <input type="file" id="batchFileInput" accept=".txt,.epub" multiple hidden>
+  <div id="dropOverlay" class="drop-overlay hidden" aria-hidden="true">
+    <div class="drop-card">
+      <div class="empty-icon">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+      </div>
+      <h2>松开即可导入到书库</h2>
+      <p class="muted">支持单本或批量拖入 .txt / .epub · 自动识别书名、作者并将 TXT 转为 UTF-8</p>
+    </div>
+  </div>
   <div id="toast" role="status" aria-live="polite"></div>
   <script src="/app.js"></script>
 </body>

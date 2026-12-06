@@ -6,7 +6,8 @@ const crypto = require('crypto');
 const {
   stripBom, readJson, writeJson, writeFileAtomic, today, genId, sanitizeFilename, toList, normSources, str,
 } = require('./util');
-const { decodeText } = require('./txt');
+const { decodeText, splitChapters, isHeading } = require('./txt');
+const { parseEpub } = require('./epub');
 
 const BOOK_EXTS = ['.txt', '.epub'];
 const BOOK_ORDER = ['id', 'title', 'author', 'aliases', 'tags', 'status', 'summary', 'sources', 'file', 'foundVia', 'notes', 'addedAt', 'updatedAt'];
@@ -87,14 +88,63 @@ function initLibrary(root, name) {
   }
 }
 
+const NOISE_BRACKET = /[(（【\[][^()（）【】\[\]]*(?:精校|校对|全本|完本|完结|无错|未删节|完整版|珍藏版|精排|TXT|EPUB|实体版|番外|下载)[^()（）【】\[\]]*[)）】\]]/gi;
+
+function cleanBookName(s) {
+  return String(s || '').replace(NOISE_BRACKET, ' ').replace(/\s+/g, ' ').trim();
+}
+
 function guessFromFilename(rel) {
-  let base = path.posix.basename(rel).replace(/\.(txt|epub)$/i, '').trim();
+  let base = path.posix.basename(String(rel || '').replace(/\\/g, '/')).replace(/\.(txt|epub)$/i, '').trim();
   let author = '';
+  // 先抽出括号里的「作者：xxx」
+  const parenAuthor = /[（(【\[]\s*作者[:：]\s*([^)）】\]]+?)\s*[)）】\]]/.exec(base);
+  if (parenAuthor) {
+    author = parenAuthor[1].trim();
+    base = (base.slice(0, parenAuthor.index) + ' ' + base.slice(parenAuthor.index + parenAuthor[0].length)).trim();
+  }
+  base = cleanBookName(base);
   let m = /^《(.+?)》\s*(?:作者[:：]?)?\s*(.*)$/.exec(base);
-  if (m) return { title: m[1].trim(), author: m[2].trim() };
-  m = /^(.+?)\s*(?:\s[-—_]\s|作者[:：])\s*(.+)$/.exec(base);
-  if (m) { base = m[1]; author = m[2]; }
-  return { title: base.trim(), author: author.trim() };
+  if (m) return { title: cleanBookName(m[1]), author: cleanBookName(m[2]) || author };
+  m = /^(.+?)\s*(?:\s[-—_]\s|作者[:：]|\s+by\s+)\s*(.+)$/i.exec(base);
+  if (m) return { title: cleanBookName(m[1]), author: cleanBookName(m[2]) || author };
+  return { title: base.trim() || '未命名', author: author.trim() };
+}
+
+function extractTxtMeta(text, filename) {
+  const g = guessFromFilename(filename);
+  const lines = String(text || '').split(/\r\n|\r|\n/).slice(0, 45);
+  let author = g.author;
+  let summary = '';
+  let inSummary = false;
+  const sumLines = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].replace(/^[\s\u3000]+|[\s\u3000]+$/g, '');
+    if (!line) {
+      if (inSummary && sumLines.length) break;
+      continue;
+    }
+    if (isHeading(line)) break;
+    if (!author) {
+      const am = /^(?:【?作者】?|著|文)\s*[:：]?\s*([^\s，。；！？、/|]{1,24})$/.exec(line);
+      if (am && !/^(?:简介|文案|目录|内容简介)$/.test(am[1])) {
+        author = am[1].replace(/^[:：\s]+/, '').trim();
+        continue;
+      }
+    }
+    const sm = /^(?:【?(?:内容简介|简介|文案|作品简介)】?)\s*[:：]?\s*(.*)$/.exec(line);
+    if (sm) {
+      inSummary = true;
+      if (sm[1].trim()) sumLines.push(sm[1].trim());
+      continue;
+    }
+    if (inSummary) {
+      if (sumLines.length >= 4 || sumLines.join('\n').length >= 260) break;
+      sumLines.push(line);
+    }
+  }
+  if (sumLines.length) summary = sumLines.join('\n').slice(0, 320);
+  return { title: g.title, author, summary };
 }
 
 function normalizeBook(data, catalogPath) {
@@ -315,6 +365,70 @@ class Library {
     return this.saveBook({ id, file: rel });
   }
 
+  /** 一步导入独立 TXT / EPUB：自动探测书名、作者、简介、编码，建/更书目并把正文存进 books/。 */
+  importStandaloneBook({ filename, buf, title, author, tags, status, summary, onDuplicate = 'replace' }) {
+    const ext = path.extname(filename || '').toLowerCase();
+    if (!BOOK_EXTS.includes(ext)) throw Object.assign(new Error('只支持导入 .txt 和 .epub 文件'), { status: 400 });
+    if (!Buffer.isBuffer(buf) || !buf.length) throw Object.assign(new Error('文件内容为空'), { status: 400 });
+
+    let meta = guessFromFilename(filename);
+    let chapterCount = 0;
+    let sourceEncoding = '';
+    if (ext === '.txt') {
+      const dec = decodeText(buf);
+      sourceEncoding = dec.encoding;
+      const normalized = dec.text.replace(/\r\n?/g, '\n');
+      meta = extractTxtMeta(normalized, filename);
+      chapterCount = splitChapters(normalized.split('\n')).units.length;
+    } else {
+      const parsed = parseEpub(buf);
+      chapterCount = parsed.units.length;
+      if (parsed.title) meta.title = parsed.title;
+      if (parsed.author) meta.author = parsed.author;
+    }
+
+    const finalTitle = str(title) || meta.title || '未命名';
+    const finalAuthor = str(author) || meta.author || '';
+    const finalSummary = str(summary) || meta.summary || '';
+    const tagList = toList(tags);
+
+    const existingList = this.scan().books.filter((b) => b.id);
+    const norm = (s) => str(s).replace(/\s+/g, '').toLowerCase();
+    const existing = existingList.find((b) =>
+      norm(b.title) === norm(finalTitle) && (!finalAuthor || !b.author || norm(b.author) === norm(finalAuthor))
+    );
+
+    if (existing && onDuplicate === 'skip') {
+      return { book: existing, skipped: true, replaced: false, chapterCount, sourceEncoding };
+    }
+
+    let book;
+    let replaced = false;
+    if (existing && onDuplicate === 'replace') {
+      const mergedTags = [...new Set([...(existing.tags || []), ...tagList])];
+      this.saveBook({
+        id: existing.id,
+        author: existing.author || finalAuthor,
+        tags: mergedTags,
+        status: existing.status || str(status) || undefined,
+        summary: existing.summary || finalSummary || undefined,
+      });
+      book = this.importFile(existing.id, filename, buf, true);
+      replaced = true;
+    } else {
+      const created = this.saveBook({
+        title: finalTitle,
+        author: finalAuthor,
+        tags: tagList,
+        status: str(status) || undefined,
+        summary: finalSummary || undefined,
+      });
+      book = this.importFile(created.id, filename, buf, false);
+    }
+
+    return { book, skipped: false, replaced, chapterCount, sourceEncoding };
+  }
+
   listFindings(errors = []) {
     return this._readRecords('to-find', errors).map(({ rel, data }) => normalizeFinding(data, rel));
   }
@@ -459,4 +573,4 @@ class Library {
   }
 }
 
-module.exports = { Library, isLibrary, initLibrary, guessFromFilename, normalizeCandidate, formatOf, normRel, PRESET_SITES, SITE_KINDS, SITE_DRIVERS };
+module.exports = { Library, isLibrary, initLibrary, guessFromFilename, extractTxtMeta, normalizeCandidate, formatOf, normRel, PRESET_SITES, SITE_KINDS, SITE_DRIVERS };

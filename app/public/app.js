@@ -549,12 +549,13 @@ function visibleBooks() {
 function renderBooks() {
   if (!S.lib) return;
   const list = visibleBooks();
-  $('#bookCountBar').innerHTML = `<span>共 ${list.length} 本${list.length !== S.books.length ? `（总计 ${S.books.length} 本）` : ''}</span><span class="muted">单击查看详情 · 双击直接阅读</span>`;
+  $('#bookCountBar').innerHTML = `<span>共 ${list.length} 本${list.length !== S.books.length ? `（总计 ${S.books.length} 本）` : ''}</span><span class="muted">拖拽 .txt / .epub 到窗口即可导入 · 单击看详情 · 双击直接读</span>`;
   if (!list.length) {
     $('#bookList').innerHTML = `<li class="empty-state">
       <div class="empty-icon">${IC.bookOpen}</div>
       <h3>${S.books.length ? '没有找到匹配的书目' : '书库里还没有书'}</h3>
-      <p>${S.books.length ? '试试清空搜索词或切换筛选条件。' : '点右上角「新增书目」录入第一本书，或去「资源站」「找书」发掘想看的小说。'}</p>
+      <p>${S.books.length ? '试试清空搜索词或切换筛选条件。' : '把电脑里的 .txt / .epub 直接拖进窗口，或点下方按钮一键导入（自动识别书名、作者与 GBK/UTF-8 编码）。'}</p>
+      ${S.books.length ? '' : `<button class="btn primary" data-empty-import="1">${IC.upload}<span>导入本地 TXT / EPUB</span></button>`}
     </li>`;
     return;
   }
@@ -998,8 +999,9 @@ function importSitesJsonModal() {
 }
 
 /* ---------------- 现代弹窗（表单 / 确认 / 输入） ---------------- */
-function openForm(title, html, onOk, okText = '保存', okClass = 'primary') {
+function openForm(title, html, onOk, okText = '保存', okClass = 'primary', wide = false) {
   const dlg = $('#modal');
+  dlg.classList.toggle('wide', !!wide);
   $('#modalTitle').textContent = title;
   $('#modalBody').innerHTML = html;
   const okBtn = $('#modalOk');
@@ -1111,6 +1113,202 @@ function importBody(book) {
     toast(`已存入 ${r.book.file}`);
   });
   input.click();
+}
+
+/* ---------------- 拖拽与批量导入 TXT / EPUB ---------------- */
+function formatBytes(n) {
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+  return (n / (1024 * 1024)).toFixed(2) + ' MB';
+}
+
+function guessClientFileMeta(name) {
+  const noise = /[(（【\[][^()（）【】\[\]]*(?:精校|校对|全本|完本|完结|无错|未删节|完整版|珍藏版|精排|TXT|EPUB|实体版|番外|下载)[^()（）【】\[\]]*[)）】\]]/gi;
+  const clean = (s) => String(s || '').replace(noise, ' ').replace(/\s+/g, ' ').trim();
+  let base = String(name || '').replace(/\.(txt|epub)$/i, '').trim();
+  let author = '';
+  const pa = /[（(【\[]\s*作者[:：]\s*([^)）】\]]+?)\s*[)）】\]]/.exec(base);
+  if (pa) {
+    author = pa[1].trim();
+    base = (base.slice(0, pa.index) + ' ' + base.slice(pa.index + pa[0].length)).trim();
+  }
+  base = clean(base);
+  let m = /^《(.+?)》\s*(?:作者[:：]?)?\s*(.*)$/.exec(base);
+  if (m) return { title: clean(m[1]), author: clean(m[2]) || author };
+  m = /^(.+?)\s*(?:\s[-—_]\s|作者[:：]|\s+by\s+)\s*(.+)$/i.exec(base);
+  if (m) return { title: clean(m[1]), author: clean(m[2]) || author };
+  return { title: base || '未命名', author };
+}
+
+async function probeLocalFile(file) {
+  const ext = /\.epub$/i.test(file.name) ? 'epub' : 'txt';
+  const g = guessClientFileMeta(file.name);
+  let title = g.title;
+  let author = g.author;
+  let encoding = '';
+  if (ext === 'txt') {
+    try {
+      const slice = new Uint8Array(await file.slice(0, 16384).arrayBuffer());
+      let text = '';
+      if (slice.length >= 2 && slice[0] === 0xff && slice[1] === 0xfe) {
+        encoding = 'UTF-16LE'; text = new TextDecoder('utf-16le').decode(slice.subarray(2));
+      } else if (slice.length >= 2 && slice[0] === 0xfe && slice[1] === 0xff) {
+        encoding = 'UTF-16BE'; text = new TextDecoder('utf-16be').decode(slice.subarray(2));
+      } else {
+        try {
+          text = new TextDecoder('utf-8', { fatal: true }).decode(slice);
+          encoding = 'UTF-8';
+        } catch {
+          text = new TextDecoder('gb18030').decode(slice);
+          encoding = 'GBK/GB18030';
+        }
+      }
+      if (!author) {
+        for (const raw of text.split(/\r?\n/).slice(0, 35)) {
+          const line = raw.replace(/^[\s\u3000]+|[\s\u3000]+$/g, '');
+          if (!line) continue;
+          if (/^第[\s0-9零〇一二两三四五六七八九十百千万]+[章节回卷]/.test(line)) break;
+          const am = /^(?:【?作者】?|著|文)\s*[:：]?\s*([^\s，。；！？、/|]{1,24})$/.exec(line);
+          if (am && !/^(?:简介|文案|目录|内容简介)$/.test(am[1])) {
+            author = am[1].replace(/^[:：\s]+/, '').trim();
+            break;
+          }
+        }
+      }
+    } catch { /* ignore preview errors */ }
+  }
+  const norm = (s) => String(s || '').replace(/\s+/g, '').toLowerCase();
+  const existing = S.books.find((b) => b.id && norm(b.title) === norm(title) && (!author || !b.author || norm(b.author) === norm(author)));
+  return { file, ext, title, author, encoding, existing, onDuplicate: existing ? 'replace' : 'new' };
+}
+
+async function openBatchImport(fileList) {
+  if (!S.lib) { toast('请先连接远端书库或新建书库，再导入电子书', true); return; }
+  const all = [...(fileList || [])];
+  const valid = all.filter((f) => /\.(txt|epub)$/i.test(f.name));
+  if (!valid.length) { toast('只支持导入 .txt 或 .epub 文件', true); return; }
+  if (valid.length < all.length) toast(`已忽略 ${all.length - valid.length} 个非 TXT/EPUB 文件`);
+
+  const items = await Promise.all(valid.map(probeLocalFile));
+  let importing = false;
+
+  const renderRows = () => {
+    const listEl = $('#batchImportRows');
+    if (!listEl) return;
+    listEl.innerHTML = items.map((it, i) => `
+      <div class="import-row" data-bi="${i}">
+        <div class="import-row-head">
+          <span class="badge accent">${it.ext.toUpperCase()}</span>
+          ${it.encoding ? `<span class="badge">${esc(it.encoding)}${it.encoding !== 'UTF-8' ? ' → UTF-8' : ''}</span>` : ''}
+          <span class="badge">${formatBytes(it.file.size)}</span>
+          ${it.existing ? '<span class="badge warn">书库已有同名书</span>' : ''}
+          <span class="fname" title="${esc(it.file.name)}">${esc(it.file.name)}</span>
+          ${items.length > 1 ? `<button type="button" class="icon-btn sm" data-bi-del="${i}" title="移出">${IC.close}</button>` : ''}
+        </div>
+        <div class="import-row-fields">
+          <input type="text" data-bi-title="${i}" value="${esc(it.title)}" placeholder="书名 *" required>
+          <input type="text" data-bi-author="${i}" value="${esc(it.author)}" placeholder="作者（可选）">
+          ${it.existing ? `<select data-bi-dup="${i}">
+            <option value="replace" ${it.onDuplicate === 'replace' ? 'selected' : ''}>更新正文</option>
+            <option value="skip" ${it.onDuplicate === 'skip' ? 'selected' : ''}>跳过</option>
+            <option value="new" ${it.onDuplicate === 'new' ? 'selected' : ''}>另存新书</option>
+          </select>` : '<span class="muted" style="font-size:12px">新建书目</span>'}
+        </div>
+        <div class="import-row-status hidden" data-bi-status="${i}"></div>
+      </div>`).join('');
+    $('#modalOk').textContent = `导入 ${items.length} 本书`;
+  };
+
+  openForm(
+    `导入 TXT / EPUB（${items.length} 本）`,
+    `<div class="import-meta-bar">
+      <div><label>统一标签（可选，顿号或逗号分隔）</label><input type="text" id="biTags" placeholder="例如：完结、西幻"></div>
+      <div><label>状态</label><select id="biStatus"><option value="">自动/未知</option><option value="完结" selected>完结</option><option value="连载">连载</option></select></div>
+    </div>
+    <div id="batchImportRows" class="import-list"></div>`,
+    async () => {
+      if (importing || !items.length) return;
+      importing = true;
+      const okBtn = $('#modalOk');
+      const cancelBtn = $('#modalCancelBtn');
+      okBtn.disabled = true;
+      cancelBtn.disabled = true;
+      const tags = $('#biTags').value.trim();
+      const status = $('#biStatus').value;
+      let successCount = 0;
+      let skipCount = 0;
+      let failCount = 0;
+      let lastBookId = null;
+
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        const row = $(`.import-row[data-bi="${i}"]`);
+        const stEl = $(`[data-bi-status="${i}"]`);
+        if (stEl) { stEl.classList.remove('hidden'); stEl.textContent = '正在上传并转换编码…'; }
+        okBtn.textContent = `导入中 (${i + 1}/${items.length})…`;
+        try {
+          const qs = new URLSearchParams({
+            filename: it.file.name,
+            title: it.title.trim(),
+            author: it.author.trim(),
+            tags,
+            status,
+            onDuplicate: it.onDuplicate,
+          });
+          const res = await api('/api/book/quick-import?' + qs.toString(), {
+            raw: await it.file.arrayBuffer(),
+            headers: { 'X-Filename': encodeURIComponent(it.file.name) },
+          });
+          setLibrary(res.library);
+          if (res.skipped) {
+            skipCount++;
+            if (stEl) stEl.textContent = '已跳过（书库已有同名书）';
+          } else {
+            successCount++;
+            lastBookId = res.book.id;
+            if (row) row.classList.add('done');
+            const encTip = res.sourceEncoding && res.sourceEncoding !== 'utf-8' ? ` · ${res.sourceEncoding.toUpperCase()}→UTF-8` : '';
+            if (stEl) stEl.textContent = `✓ ${res.replaced ? '已更新正文' : '已入库'} · 识别 ${res.chapterCount} 章${encTip}`;
+          }
+        } catch (e) {
+          failCount++;
+          if (row) row.classList.add('err');
+          if (stEl) stEl.textContent = '✗ ' + e.message;
+        }
+      }
+
+      importing = false;
+      okBtn.disabled = false;
+      cancelBtn.disabled = false;
+      if (lastBookId) S.selBook = lastBookId;
+      renderAll();
+      switchView('library');
+      const syncHint = S.git && S.git.remoteUrl ? '（点右上角「推送」即可同步到 GitHub）' : '';
+      if (failCount) {
+        toast(`导入完成：成功 ${successCount} 本，失败 ${failCount} 本${skipCount ? `，跳过 ${skipCount} 本` : ''}`, true);
+        throw new Error(`有 ${failCount} 本导入失败，请查看上方提示`);
+      }
+      toast(`已成功导入 ${successCount} 本${skipCount ? `（跳过 ${skipCount} 本）` : ''}${syncHint}`);
+    },
+    `导入 ${items.length} 本书`,
+    'primary',
+    true
+  );
+
+  renderRows();
+  $('#batchImportRows').oninput = (e) => {
+    if (e.target.dataset.biTitle !== undefined) items[Number(e.target.dataset.biTitle)].title = e.target.value;
+    if (e.target.dataset.biAuthor !== undefined) items[Number(e.target.dataset.biAuthor)].author = e.target.value;
+  };
+  $('#batchImportRows').onchange = (e) => {
+    if (e.target.dataset.biDup !== undefined) items[Number(e.target.dataset.biDup)].onDuplicate = e.target.value;
+  };
+  $('#batchImportRows').onclick = (e) => {
+    const del = e.target.closest('[data-bi-del]');
+    if (!del || importing) return;
+    items.splice(Number(del.dataset.biDel), 1);
+    renderRows();
+  };
 }
 
 async function openUrl(url) {
@@ -1615,6 +1813,7 @@ function bind() {
   });
 
   $('#bookList').onclick = (e) => {
+    if (e.target.closest('[data-empty-import]')) { $('#importFilesBtn').click(); return; }
     const go = e.target.closest('[data-go]');
     if (go) { switchView(go.dataset.go); return; }
     const li = e.target.closest('li[data-key]');
@@ -1628,6 +1827,44 @@ function bind() {
     const b = li && S.books.find((x) => x.key === li.dataset.key);
     if (b && b.file && b.fileExists) await openBook(b.key);
   });
+  $('#importFilesBtn').onclick = () => {
+    if (!S.lib) { toast('请先连接远端书库或新建书库', true); return; }
+    const inp = $('#batchFileInput');
+    inp.value = '';
+    inp.click();
+  };
+  $('#batchFileInput').onchange = guard(async (e) => {
+    if (e.target.files && e.target.files.length) await openBatchImport(e.target.files);
+  });
+
+  // 全窗口拖拽 TXT / EPUB 导入
+  let dragDepth = 0;
+  const isFileDrag = (e) => e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files');
+  document.addEventListener('dragenter', (e) => {
+    if (!isFileDrag(e) || S.reader || $('#modal').open) return;
+    e.preventDefault();
+    dragDepth++;
+    $('#dropOverlay').classList.remove('hidden');
+  });
+  document.addEventListener('dragover', (e) => {
+    if (!isFileDrag(e) || S.reader || $('#modal').open) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  });
+  document.addEventListener('dragleave', (e) => {
+    if (!isFileDrag(e)) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) $('#dropOverlay').classList.add('hidden');
+  });
+  document.addEventListener('drop', guard(async (e) => {
+    if (!isFileDrag(e)) return;
+    e.preventDefault();
+    dragDepth = 0;
+    $('#dropOverlay').classList.add('hidden');
+    if (S.reader || $('#modal').open) return;
+    if (e.dataTransfer.files && e.dataTransfer.files.length) await openBatchImport(e.dataTransfer.files);
+  }));
+
   $('#newBookBtn').onclick = () => S.lib ? editBook(null) : toast('请先连接书库', true);
 
   $('#bookDetail').onclick = guard(async (e) => {

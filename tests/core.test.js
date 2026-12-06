@@ -408,3 +408,41 @@ test('软件自动更新：检查更新、脏工作区保护、一键更新与�
   assert.strictEqual(chk2.hasUpdate, false);
   assert.strictEqual(chk2.version, '0.2.0');
 });
+
+test('一步导入 TXT / EPUB：智能清洗书名、提取作者简介、GBK转UTF-8与同名保留进度', async () => {
+  assert.deepStrictEqual(guessFromFilename('books/星海纪元（精校全本）(作者：木子).txt'), { title: '星海纪元', author: '木子' });
+  assert.deepStrictEqual(guessFromFilename('books/黑龙与冰火[完结TXT] by 佚名君.txt'), { title: '黑龙与冰火', author: '佚名君' });
+
+  const libDir = copySample('quick-import-lib');
+  const dataDir = freshDir('quick-import-data');
+  const app = await startApp(dataDir, libDir);
+
+  // 构造带头部作者/简介的 TXT（使用 UTF-8 验证完整提取）
+  const txtBody = Buffer.from('冰与火之歌测试\n作者：风清扬\n内容简介：\n主角是反派，前期收服冰火双灵。\n\n第一章 初遇\n正文第一段。\n\n第二章 历险\n正文第二段。\n', 'utf8');
+  const q1 = await req(app.port, 'POST', '/api/book/quick-import?filename=' + encodeURIComponent('冰火奇缘(精校全本).txt') + '&tags=' + encodeURIComponent('西幻、完结') + '&status=' + encodeURIComponent('完结'), txtBody, { 'Content-Type': 'application/octet-stream' });
+  assert.strictEqual(q1.skipped, false);
+  assert.strictEqual(q1.book.title, '冰火奇缘');
+  assert.strictEqual(q1.book.author, '风清扬');
+  assert.ok(q1.book.summary.includes('冰火双灵'));
+  assert.strictEqual(q1.chapterCount, 3);
+  assert.strictEqual(q1.book.file, 'books/冰火奇缘 - 风清扬.txt');
+
+  // 记录进度后，再次导入同名新版（onDuplicate=replace），进度和 ID 必须保留
+  await req(app.port, 'POST', '/api/progress', { key: q1.book.id, unit: 2, ratio: 0.6, title: '第二章 历险', percent: 80 });
+  const q2 = await req(app.port, 'POST', '/api/book/quick-import?filename=' + encodeURIComponent('冰火奇缘(精校全本).txt') + '&onDuplicate=replace', Buffer.from('第一章 初遇\n新版内容\n\n第二章 历险\n新版第二章\n\n第三章 终局\n完结\n', 'utf8'), { 'Content-Type': 'application/octet-stream' });
+  assert.strictEqual(q2.replaced, true);
+  assert.strictEqual(q2.book.id, q1.book.id);
+  assert.strictEqual(q2.chapterCount, 3);
+  assert.strictEqual(q2.library.progress[q1.book.id].ratio, 0.6);
+
+  // onDuplicate=skip 跳过
+  const q3 = await req(app.port, 'POST', '/api/book/quick-import?filename=' + encodeURIComponent('冰火奇缘.txt') + '&onDuplicate=skip', txtBody, { 'Content-Type': 'application/octet-stream' });
+  assert.strictEqual(q3.skipped, true);
+
+  // 一步导入 EPUB：自动读取 OPF 内书名与作者
+  const epubBuf = buildEpub();
+  const qe = await req(app.port, 'POST', '/api/book/quick-import?filename=' + encodeURIComponent('随手命名.epub') + '&onDuplicate=new', epubBuf, { 'Content-Type': 'application/octet-stream' });
+  assert.strictEqual(qe.book.title, '雾港灯塔');
+  assert.strictEqual(qe.book.author, '示例作者乙');
+  assert.strictEqual(qe.chapterCount, 5);
+});

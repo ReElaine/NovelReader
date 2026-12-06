@@ -1773,3 +1773,88 @@ body.dark #toast { background: #f4f4f5; color: #121316; }
   color: var(--muted);
   flex-shrink: 0;
 }
+
+
+/* ---------------- 拖拽导入 & 批量 TXT/EPUB 导入 ---------------- */
+.drop-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgba(18, 19, 22, 0.42);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  pointer-events: none;
+}
+.drop-card {
+  width: min(460px, 92vw);
+  padding: 36px 28px;
+  border-radius: 22px;
+  background: var(--surface);
+  border: 2px dashed var(--accent);
+  text-align: center;
+  box-shadow: var(--shadow-lg);
+}
+.drop-card h2 { margin: 4px 0 6px; font-size: 20px; }
+.drop-card p { margin: 0; font-size: 13px; }
+
+dialog.wide { width: min(720px, 94vw); }
+
+.import-meta-bar {
+  display: grid;
+  grid-template-columns: 1fr 140px;
+  gap: 10px;
+  padding: 12px 14px;
+  background: var(--surface-2);
+  border-radius: var(--radius);
+  margin-bottom: 12px;
+}
+.import-meta-bar label { margin-top: 0 !important; }
+
+.import-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 46vh;
+  overflow: auto;
+  padding-right: 2px;
+}
+.import-row {
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.import-row.done { border-color: var(--ok); background: var(--ok-bg); }
+.import-row.err { border-color: var(--danger); background: var(--danger-soft); }
+.import-row-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+.import-row-head .fname {
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+.import-row-fields {
+  display: grid;
+  grid-template-columns: 1.5fr 1fr auto;
+  gap: 8px;
+  align-items: center;
+}
+.import-row-fields input { padding: 6px 9px; font-size: 13px; }
+.import-row-fields select { padding: 6px 8px; font-size: 12px; width: auto !important; }
+.import-row-status {
+  font-size: 12px;
+  color: var(--text-2);
+}
