@@ -222,32 +222,7 @@ function main() {
     createdAt: '2026-12-06',
     updatedAt: '2026-12-06',
   });
-  writeJson(path.join(target, 'sites.json'), [
-    {
-      id: 'site-sample-a',
-      name: '示例原站 A',
-      kind: '正版原站',
-      homeUrl: 'https://example.com/',
-      searchUrl: 'https://example.com/search?q={q}',
-      note: '自编示例原站，可点击「导入常用原站」一键添加真实常用站点',
-    },
-    {
-      id: 'site-sample-b',
-      name: '示例资源站 B',
-      kind: '资源站',
-      homeUrl: 'https://example.org/',
-      searchUrl: 'https://example.org/s/{q}',
-      note: '自编示例电子书资源站',
-    },
-    {
-      id: 'site-sample-c',
-      name: '示例书评站 C',
-      kind: '书评社区',
-      homeUrl: 'https://example.net/',
-      searchUrl: 'https://example.net/find?kw={q}',
-      note: '自编示例书评检索站',
-    },
-  ]);
+  writeJson(path.join(target, 'sites.json'), []);
   console.log('示例书库已生成：' + target);
 }
 

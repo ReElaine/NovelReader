@@ -85,19 +85,14 @@ const S = {
 };
 
 const DRIVER_LABELS = {
-  gutendex: '公版电子书 · 可直下',
   opds: 'OPDS 书库 · 可直下',
   legado: 'Legado 声明式',
-  zongheng: '内置直连',
-  jjwxc: '内置直连',
-  sfacg: '内置直连',
-  wikisource: '内置直连',
   json: '自定义 JSON',
   html: '自定义 HTML',
   link: '外链导航',
 };
 const isDirectSite = (s) => !!(s && s.driver && s.driver !== 'link');
-const isBrowsableSite = (s) => !!(s && (s.driver === 'gutendex' || s.driver === 'opds' || ((s.driver === 'json' || s.driver === 'html') && s.feedUrl)));
+const isBrowsableSite = (s) => !!(s && (s.driver === 'opds' || ((s.driver === 'json' || s.driver === 'html') && s.feedUrl)));
 
 /* ---------------- 封面与工具 ---------------- */
 function hashTone(str) {
@@ -592,7 +587,7 @@ function renderBooks() {
 function quickSearchChipsHtml(query, emptyHint) {
   const usable = S.sites.filter((s) => isDirectSite(s) || s.searchUrl);
   if (!usable.length) {
-    return emptyHint ? `<div class="muted" style="font-size:12.5px">尚未配置书源，前往 <a href="#" data-go="sites">挑书</a> 一键导入内置书源或添加 OPDS / 自定义书源。</div>` : '';
+    return emptyHint ? `<div class="muted" style="font-size:12.5px">尚未配置书源，前往 <a href="#" data-go="sites">挑书</a> 导入或添加书源。</div>` : '';
   }
   return `<div class="quick-search-chips">${usable.map((s) =>
     `<button type="button" class="quick-chip" data-site-search="${esc(s.id)}" data-q="${esc(query)}">${isDirectSite(s) ? IC.search : IC.ext}<span>${esc(s.name)}</span></button>`
@@ -722,10 +717,10 @@ function renderDiscover() {
   if (!directSites.length) {
     listEl.innerHTML = `<li class="empty-state">
       <div class="empty-icon">${IC.sparkles}</div>
-      <h3>还没有启用站内直连书源</h3>
-      <p>一键导入内置书源（纵横中文网、晋江文学城、SF 轻小说、Gutenberg 公版电子书、维基文库），或者添加你的 OPDS / 自定义书源，就能直接在软件内搜书挑书。</p>
+      <h3>还没有配置站内书源</h3>
+      <p>可导入标准 Legado 3.0 声明式书源（支持远程链接 / 本地文件 / JSON 粘贴），或添加你自己的 OPDS / 自定义书源。</p>
       <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
-        <button class="btn primary" data-dact="enable-presets">${IC.sparkles}<span>一键启用内置书源</span></button>
+        <button class="btn primary" data-dact="import-json">${IC.upload}<span>导入书源 (链接 / JSON)</span></button>
         <button class="btn" data-dact="add-opds">${IC.plus}<span>添加 OPDS / 自定义书源</span></button>
       </div>
     </li>`;
@@ -971,8 +966,8 @@ function renderSites() {
   if (!list.length) {
     el.innerHTML = `<li class="empty-state">
       <div class="empty-icon">${IC.globe}</div>
-      <h3>${S.sites.length ? '该分类下暂无书源' : '还没有配置书源'}</h3>
-      <p>点上方「导入内置书源」一键接入纵横、晋江、SF 轻小说、Gutenberg 公版电子书等，或添加你的 OPDS / 自定义规则书源。</p>
+      <h3>${S.sites.length ? '该分类下暂无书源' : '书源列表为空'}</h3>
+      <p>点上方「导入书源 (链接 / JSON)」导入 Legado 声明式书源，或点「添加书源」配置你的 OPDS / 自定义书源。</p>
     </li>`;
     return;
   }
@@ -1014,11 +1009,6 @@ function editSite(site) {
       ['legado', 'Legado 3.0 声明式书源（支持 CSS/Jsoup/JSONPath，不执行 JS 脚本）'],
       ['json', '自定义 JSON 接口（配置提取规则，站内直接出书卡）'],
       ['html', '自定义 HTML 规则（正则解析页面，站内直接出书卡）'],
-      ['gutendex', '内置：Project Gutenberg 公版电子书库'],
-      ['zongheng', '内置：纵横中文网'],
-      ['jjwxc', '内置：晋江文学城'],
-      ['sfacg', '内置：SF轻小说'],
-      ['wikisource', '内置：中文维基文库'],
       ['link', '仅外链书签（外部浏览器打开）'],
     ].map(([v, t]) => `<option ${(site.driver || 'link') === v ? 'selected' : ''} value="${v}">${t}</option>`).join('')}</select>
     <label>OPDS / 书单 Feed 地址（OPDS 或支持直接逛书单时填）</label>
@@ -2001,7 +1991,7 @@ function bind() {
   $('#discoverBrowseBtn').onclick = guard(async () => {
     $('#siteQuery').value = '';
     const browsable = S.sites.filter(isBrowsableSite);
-    if (!browsable.length) { toast('当前没有支持直接逛书单的源，请先导入内置书源或添加 OPDS 书库', true); return; }
+    if (!browsable.length) { toast('当前没有支持直接逛书单的源，请先添加 OPDS 或带 Feed 的书源', true); return; }
     const sid = S.discoverSiteId && browsable.some((s) => s.id === S.discoverSiteId) ? S.discoverSiteId : '';
     await runDiscover('', sid);
   });
@@ -2014,22 +2004,13 @@ function bind() {
     const site = S.sites.find((s) => s.id === S.discoverSiteId);
     if (q || !S.discoverSiteId || isBrowsableSite(site)) await runDiscover(q, S.discoverSiteId);
   });
-  const enableBuiltinPresets = async (andBrowse) => {
-    if (!S.lib) { toast('请先连接书库', true); return; }
-    const r = await api('/api/sites/presets', { body: {} });
-    setLibrary(r.library);
-    renderAll();
-    const msg = r.added || r.upgraded ? `已启用内置书源（新增 ${r.added} 个${r.upgraded ? `，升级 ${r.upgraded} 个为站内直连` : ''}）` : '内置书源均已就绪';
-    toast(msg);
-    if (andBrowse) await runDiscover('', '');
-  };
   $('#discoverList').onclick = guard(async (e) => {
     const go = e.target.closest('[data-go]');
     if (go) { switchView(go.dataset.go); return; }
     const actEl = e.target.closest('[data-dact]');
     if (!actEl) return;
     const act = actEl.dataset.dact;
-    if (act === 'enable-presets') await enableBuiltinPresets(true);
+    if (act === 'import-json') importSitesJsonModal();
     else if (act === 'add-opds') { setSiteMode('manage'); editSite({ kind: '电子书库', driver: 'opds' }); }
     else if (act === 'browse-now') await runDiscover('', '');
     else if (act === 'pick') await pickResult(Number(actEl.dataset.idx), false, actEl);
@@ -2043,7 +2024,6 @@ function bind() {
   });
 
   $('#newSiteBtn').onclick = () => S.lib ? editSite(null) : toast('请先连接书库', true);
-  $('#presetSitesBtn').onclick = guard(() => enableBuiltinPresets(false));
   $('#importSitesJsonBtn').onclick = () => S.lib ? importSitesJsonModal() : toast('请先连接书库', true);
   $('#clearSitesBtn').onclick = guard(async () => {
     if (!S.lib) { toast('请先连接书库', true); return; }

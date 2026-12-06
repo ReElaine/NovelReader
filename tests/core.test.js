@@ -239,8 +239,6 @@ test('远端仓库托管同步（免选本地目录）+ 网络资源站', async 
     note: '找精排 EPUB',
   });
   assert.strictEqual(s1.library.sites.length, 1);
-  const pre = await req(a.port, 'POST', '/api/sites/presets', {});
-  assert.ok(pre.added >= 5);
   const bk = await req(a.port, 'POST', '/api/book/save', {
     title: '远端同步测试书',
     author: '同步作者',

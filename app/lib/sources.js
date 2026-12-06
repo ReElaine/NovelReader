@@ -365,165 +365,23 @@ async function runCustomHtml(site, query) {
   return items;
 }
 
-/* ---------------- 内置已实测公开书源适配器 ---------------- */
-const BUILTIN_DRIVERS = {
-  // Project Gutenberg / Gutendex（公版电子书，带免费合法 EPUB / TXT 直链，支持空关键词逛书单）
-  async gutendex(site, query) {
-    const q = str(query);
-    const lang = (site.rule && site.rule.languages) || '';
-    const params = new URLSearchParams();
-    if (lang) params.set('languages', lang);
-    if (q) params.set('search', q);
-    const url = 'https://gutendex.com/books/' + (params.toString() ? '?' + params.toString() : '');
-    const r = await httpFetch(url, { ua: APP_UA, timeoutMs: 18000 });
-    if (r.status >= 400) throw new Error(`Gutendex 请求失败（HTTP ${r.status}）`);
-    const data = JSON.parse(r.buf.toString('utf8'));
-    const out = [];
-    for (const b of (data.results || []).slice(0, 20)) {
-      const f = b.formats || {};
-      const downloads = [];
-      const epubUrl = f['application/epub+zip'];
-      const txtUrl = f['text/plain; charset=utf-8'] || f['text/plain; charset=us-ascii'] || f['text/plain'];
-      if (epubUrl) downloads.push({ format: 'epub', url: epubUrl, label: 'EPUB' });
-      if (txtUrl) downloads.push({ format: 'txt', url: txtUrl, label: 'TXT' });
-      const norm = normalizeResult(site, {
-        title: b.title,
-        author: (b.authors || []).map((a) => a.name).join('、'),
-        status: '完结',
-        tags: [
-          ...(b.languages || []).map((l) => (l === 'zh' ? '中文公版' : l.toUpperCase())),
-          ...(b.bookshelves || []).map((s) => String(s).replace(/^Category:\s*/i, '').trim()).slice(0, 2),
-        ],
-        summary: (b.summaries && b.summaries[0]) || (b.subjects || []).slice(0, 3).join(' · '),
-        url: `https://www.gutenberg.org/ebooks/${b.id}`,
-        coverUrl: f['image/jpeg'] || '',
-        downloads,
-      });
-      if (norm) out.push(norm);
-    }
-    return out;
-  },
-
-  // 纵横中文网公开搜索接口
-  async zongheng(site, query) {
-    const q = str(query);
-    if (!q) return [];
-    const url = `https://search.zongheng.com/search/book?keyword=${encodeURIComponent(q)}&pageNo=1&pageNum=15`;
-    const r = await httpFetch(url, { timeoutMs: 12000 });
-    if (r.status >= 400) throw new Error(`纵横搜索失败（HTTP ${r.status}）`);
-    const data = JSON.parse(r.buf.toString('utf8'));
-    const list = (data && data.data && data.data.datas && data.data.datas.list) || [];
-    return list.map((b) => normalizeResult(site, {
-      title: b.name,
-      author: b.authorName,
-      status: b.serialStatus === 1 ? '完结' : '连载',
-      tags: [b.catePName, ...toList(b.keyword)].filter(Boolean),
-      summary: b.description,
-      url: `https://book.zongheng.com/book/${b.bookId}.html`,
-      coverUrl: b.coverUrl ? `https://static.zongheng.com/upload${b.coverUrl.startsWith('/') ? '' : '/'}${b.coverUrl}` : '',
-      downloads: [],
-    })).filter(Boolean);
-  },
-
-  // 晋江文学城公开搜索页（GB18030 查询词与页面）
-  async jjwxc(site, query) {
-    const q = str(query);
-    if (!q) return [];
-    const url = `https://www.jjwxc.net/search.php?kw=${encodeGbkPercent(q)}&t=1`;
-    const r = await httpFetch(url, { timeoutMs: 15000 });
-    const html = decodeHtmlBuf(r.buf, r.contentType, 'gb18030');
-    if (isAntiBotPage(r.status, html)) throw new Error('晋江暂时需要验证，请稍后重试');
-    const out = [];
-    const re = /<h3\s+class="title"[^>]*>([\s\S]*?)<\/h3>\s*<div\s+class="intro"[^>]*>([\s\S]*?)<\/div>\s*<div\s+class="info"[^>]*>([\s\S]*?)<\/div>/gi;
-    for (const m of html.matchAll(re)) {
-      const linkM = /<a\b[^>]*href=["']([^"']*onebook\.php\?novelid=\d+[^"']*)["'][^>]*>([\s\S]*?)<\/a>/i.exec(m[1]);
-      if (!linkM) continue;
-      const info = cleanLine(m[3]);
-      const authorM = /作者[：:]\s*([^\s┃|]+)/.exec(info);
-      const statusM = /进度[：:]\s*([^\s┃|]+)/.exec(info);
-      const typeM = /文章类型[：:]\s*([^\s┃|]+)/.exec(info);
-      const tags = typeM ? typeM[1].split('-').filter((x) => x && x !== '原创') : [];
-      const norm = normalizeResult(site, {
-        title: linkM[2],
-        author: authorM ? authorM[1] : '',
-        status: statusM ? (statusM[1].includes('完结') ? '完结' : '连载') : '',
-        tags,
-        summary: m[2],
-        url: absUrl(linkM[1], 'https://www.jjwxc.net/'),
-      });
-      if (norm) out.push(norm);
-      if (out.length >= 15) break;
-    }
-    return out;
-  },
-
-  // SF 轻小说公开搜索页
-  async sfacg(site, query) {
-    const q = str(query);
-    if (!q) return [];
-    const url = `https://s.sfacg.com/?Key=${encodeURIComponent(q)}&S=1&SS=0`;
-    const r = await httpFetch(url, { timeoutMs: 15000 });
-    const html = decodeHtmlBuf(r.buf, r.contentType, 'utf-8');
-    if (isAntiBotPage(r.status, html)) throw new Error('SF 轻小说暂时需要验证');
-    const out = [];
-    const re = /<ul\s+style="width:100%"[^>]*>([\s\S]*?)<\/ul>/gi;
-    for (const m of html.matchAll(re)) {
-      const block = m[1];
-      const linkM = /<a\b[^>]*href=["']([^"']*\/Novel\/\d+[^"']*)["'][^>]*>([\s\S]*?)<\/a>/i.exec(block);
-      if (!linkM) continue;
-      const coverM = /<img\b[^>]*src=["']([^"']+)["']/i.exec(block);
-      const text = stripHtml(block);
-      const infoM = /综合信息[：:]\s*([^/\n]+)/.exec(text);
-      const lines = text.split('\n').map((s) => s.trim()).filter(Boolean);
-      const infoIdx = lines.findIndex((l) => l.startsWith('综合信息'));
-      const summary = infoIdx >= 0 ? lines.slice(infoIdx + 1).join('\n') : '';
-      const norm = normalizeResult(site, {
-        title: linkM[2],
-        author: infoM ? infoM[1].trim() : '',
-        tags: ['轻小说'],
-        summary,
-        url: absUrl(linkM[1], 'https://s.sfacg.com/'),
-        coverUrl: coverM ? absUrl(coverM[1], 'https://s.sfacg.com/') : '',
-      });
-      if (norm) out.push(norm);
-      if (out.length >= 15) break;
-    }
-    return out;
-  },
-
-  // 中文维基文库公开 API（古典公版小说）
-  async wikisource(site, query) {
-    const q = str(query);
-    if (!q) return [];
-    const url = `https://zh.wikisource.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(q)}&format=json&srlimit=12`;
-    const r = await httpFetch(url, { ua: APP_UA, timeoutMs: 12000 });
-    if (r.status >= 400) throw new Error(`维基文库请求失败（HTTP ${r.status}）`);
-    const data = JSON.parse(r.buf.toString('utf8'));
-    return ((data.query && data.query.search) || []).map((it) => normalizeResult(site, {
-      title: it.title,
-      author: '维基文库',
-      tags: ['公版文献'],
-      summary: it.snippet,
-      url: `https://zh.wikisource.org/wiki/${encodeURIComponent(it.title)}`,
-    })).filter(Boolean);
-  },
-};
+/* ---------------- 通用书源驱动（不内置任何第三方站点） ---------------- */
+const BUILTIN_DRIVERS = {};
 
 function canDirectSearch(site) {
   const d = site && site.driver;
-  return !!(d && (d === 'opds' || d === 'json' || d === 'html' || d === 'legado' || BUILTIN_DRIVERS[d]));
+  return !!(d && (d === 'opds' || d === 'json' || d === 'html' || d === 'legado'));
 }
 
 function canBrowse(site) {
   const d = site && site.driver;
-  if (d === 'gutendex' || d === 'opds') return true;
+  if (d === 'opds') return true;
   if ((d === 'json' || d === 'html') && site.feedUrl) return true;
   return false;
 }
 
 async function queryOneSite(site, query) {
   const d = site.driver || 'link';
-  if (BUILTIN_DRIVERS[d]) return BUILTIN_DRIVERS[d](site, query);
   if (d === 'opds') return runOpds(site, query);
   if (d === 'json') return runCustomJson(site, query);
   if (d === 'html') return runCustomHtml(site, query);

@@ -15,18 +15,8 @@ const BOOK_ORDER = ['id', 'title', 'author', 'aliases', 'tags', 'status', 'summa
 const FIND_ORDER = ['id', 'title', 'status', 'genre', 'platformHints', 'clues', 'evidenceRequired', 'excluded', 'candidates', 'resolvedBookId', 'notes', 'aiReplies', 'createdAt', 'updatedAt'];
 const SITE_ORDER = ['id', 'name', 'kind', 'driver', 'homeUrl', 'feedUrl', 'searchUrl', 'rule', 'note'];
 const SITE_KINDS = ['正版原站', '资源站', '电子书库', '书评社区'];
-const SITE_DRIVERS = ['link', 'opds', 'json', 'html', 'legado', 'gutendex', 'zongheng', 'jjwxc', 'sfacg', 'wikisource'];
-
-const PRESET_SITES = [
-  { id: 'site-gutenberg-zh', name: 'Gutenberg 中文公版', kind: '电子书库', driver: 'gutendex', homeUrl: 'https://www.gutenberg.org/', rule: { languages: 'zh' }, note: '免费中文古典公版电子书，支持站内逛书单与一键下载 EPUB/TXT' },
-  { id: 'site-zongheng', name: '纵横中文网', kind: '正版原站', driver: 'zongheng', homeUrl: 'https://www.zongheng.com/', searchUrl: 'https://search.zongheng.com/s?keyword={q}', note: '站内直连搜书，玄幻、武侠、奇幻' },
-  { id: 'site-jjwxc', name: '晋江文学城', kind: '正版原站', driver: 'jjwxc', homeUrl: 'https://www.jjwxc.net/', searchUrl: 'https://www.jjwxc.net/search.php?kw={q}&t=1', note: '站内直连搜书，言情、幻想、无限流' },
-  { id: 'site-sfacg', name: 'SF轻小说', kind: '正版原站', driver: 'sfacg', homeUrl: 'https://book.sfacg.com/', searchUrl: 'https://s.sfacg.com/?Key={q}&S=1&SS=0', note: '站内直连搜书，轻小说、西幻、二次元' },
-  { id: 'site-wikisource', name: '中文维基文库', kind: '电子书库', driver: 'wikisource', homeUrl: 'https://zh.wikisource.org/', searchUrl: 'https://zh.wikisource.org/w/index.php?search={q}', note: '站内直连检索中文公版古典小说与文献' },
-  { id: 'site-gutenberg-en', name: 'Gutenberg 英文原著', kind: '电子书库', driver: 'gutendex', homeUrl: 'https://www.gutenberg.org/', rule: { languages: 'en' }, note: '7万+ 公版英文原著，支持站内逛书单与一键下载 EPUB/TXT' },
-  { id: 'site-fanqie', name: '番茄小说', kind: '正版原站', driver: 'link', homeUrl: 'https://fanqienovel.com/', searchUrl: 'https://fanqienovel.com/search/{q}', note: '原站有风控限制，暂支持快捷跳转' },
-  { id: 'site-qidian', name: '起点中文网', kind: '正版原站', driver: 'link', homeUrl: 'https://www.qidian.com/', searchUrl: 'https://www.qidian.com/so/{q}.html', note: '原站有防爬验证，暂支持快捷跳转' },
-];
+const SITE_DRIVERS = ['link', 'opds', 'json', 'html', 'legado'];
+const PRESET_SITES = [];
 
 const toPosix = (p) => p.split(path.sep).join('/');
 const formatOf = (f) => (path.extname(f || '').toLowerCase() === '.epub' ? 'epub' : 'txt');
@@ -473,7 +463,7 @@ class Library {
     const out = {
       id: str(s.id) || 'site-' + crypto.randomBytes(3).toString('hex'),
       name,
-      kind: SITE_KINDS.includes(s.kind) ? s.kind : (driver === 'opds' || driver === 'gutendex' ? '电子书库' : '资源站'),
+      kind: SITE_KINDS.includes(s.kind) ? s.kind : (driver === 'opds' ? '电子书库' : '资源站'),
       driver,
     };
     if (homeUrl) out.homeUrl = homeUrl;
