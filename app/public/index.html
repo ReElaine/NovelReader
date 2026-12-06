@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>NovelReader 小说库</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ctext y='14' font-size='14'%3E📚%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div id="app">
+    <header id="topbar">
+      <div class="brand">📚 NovelReader</div>
+      <nav id="tabs">
+        <button data-view="library" class="active">书库</button>
+        <button data-view="find">找书</button>
+        <button data-view="settings">设置</button>
+      </nav>
+      <div class="spacer"></div>
+      <span id="libLabel" class="muted"></span>
+      <button id="rescanBtn" title="git pull 之后点这里，读取新增的书目和正文">⟳ 重新扫描</button>
+      <button id="themeBtn" title="切换深色模式">🌙</button>
+    </header>
+
+    <section id="view-library" class="view">
+      <div class="split">
+        <div class="list-pane">
+          <div class="toolbar">
+            <input id="search" type="search" placeholder="搜索书名 / 作者 / 别名 / 标签 / 平台">
+            <select id="filter" title="筛选">
+              <option value="all">全部</option>
+              <option value="local">有正文</option>
+              <option value="nolocal">仅原站</option>
+              <option value="uncataloged">未编目</option>
+            </select>
+            <button id="newBookBtn" title="新增书目">＋</button>
+          </div>
+          <div id="tagBar" class="tagbar"></div>
+          <ul id="bookList" class="list"></ul>
+          <div id="scanErrors" class="errors"></div>
+        </div>
+        <div class="detail-pane" id="bookDetail"></div>
+      </div>
+    </section>
+
+    <section id="view-find" class="view hidden">
+      <div class="split">
+        <div class="list-pane">
+          <div class="toolbar">
+            <button id="newFindBtn" class="primary">＋ 新建待找</button>
+          </div>
+          <ul id="findList" class="list"></ul>
+        </div>
+        <div class="detail-pane" id="findDetail"></div>
+      </div>
+    </section>
+
+    <section id="view-settings" class="view hidden">
+      <div class="settings">
+        <div id="setupBanner" class="banner hidden">
+          还没有选择书库。请选择一个文件夹：已有书库直接打开；空文件夹会自动初始化为新书库。
+        </div>
+        <h2>书库</h2>
+        <div class="row">
+          <input id="libPath" type="text" placeholder="例如 D:\NovelLibrary">
+          <button id="pickBtn">浏览…</button>
+          <button id="openLibBtn" class="primary">打开书库</button>
+        </div>
+        <label class="check"><input type="checkbox" id="initLib"> 文件夹还不是书库时，初始化为新书库（创建 books/ catalog/ to-find/，不删除已有文件）</label>
+        <div id="recentLibs" class="recent"></div>
+        <div class="row"><button id="revealBtn">在资源管理器中打开书库</button></div>
+
+        <h2>阅读</h2>
+        <div class="grid">
+          <label>字号 <input id="setFont" type="range" min="12" max="40" step="1"> <span id="setFontVal"></span></label>
+          <label>行距 <input id="setLine" type="range" min="1.2" max="2.8" step="0.1"> <span id="setLineVal"></span></label>
+          <label>版心宽度 <input id="setWidth" type="range" min="480" max="1600" step="20"> <span id="setWidthVal"></span></label>
+          <label>主题
+            <select id="setTheme"><option value="light">浅色</option><option value="sepia">护眼</option><option value="dark">深色</option></select>
+          </label>
+          <label>字体
+            <select id="setFamily"><option value="serif">宋体 / 衬线</option><option value="sans">黑体 / 无衬线</option></select>
+          </label>
+        </div>
+        <h2>本地数据</h2>
+        <p class="muted">阅读进度、界面设置和缓存保存在：<code id="dataDir"></code>（不在书库里，不会被 Git 提交）。</p>
+      </div>
+    </section>
+  </div>
+
+  <div id="reader" class="hidden">
+    <header class="reader-bar">
+      <button id="rBack" title="返回书库 (Esc)">← 书库</button>
+      <button id="rTocBtn" title="目录">☰ 目录</button>
+      <div class="r-title"><span id="rBook"></span><span id="rChap" class="muted"></span></div>
+      <span id="rPercent" class="muted"></span>
+      <button id="rFontDown" title="缩小字号">A−</button>
+      <span id="rFontVal" class="muted"></span>
+      <button id="rFontUp" title="放大字号">A＋</button>
+      <button id="rTheme" title="切换深色模式">🌙</button>
+    </header>
+    <aside id="rToc" class="hidden"><ul></ul></aside>
+    <main id="rPage">
+      <article id="rContent"></article>
+      <nav class="r-nav">
+        <button id="rPrev">← 上一章</button>
+        <button id="rNext">下一章 →</button>
+      </nav>
+    </main>
+  </div>
+
+  <dialog id="modal">
+    <form id="modalForm" method="dialog">
+      <h3 id="modalTitle"></h3>
+      <div id="modalBody"></div>
+      <div class="modal-actions">
+        <button value="cancel" formnovalidate>取消</button>
+        <button value="ok" class="primary" id="modalOk">保存</button>
+      </div>
+    </form>
+  </dialog>
+  <input type="file" id="fileInput" accept=".txt,.epub" hidden>
+  <div id="toast"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,30 @@
+{
+  "id": "bk-sample-xingsha",
+  "title": "星砂旅人",
+  "author": "示例作者甲",
+  "aliases": [
+    "沙海拾灯"
+  ],
+  "tags": [
+    "奇幻",
+    "旅行",
+    "完结",
+    "示例"
+  ],
+  "status": "完结",
+  "summary": "自编示例：一个在沙海里拾到旧灯的人，一路走到灯塔。",
+  "sources": [
+    {
+      "platform": "示例平台A",
+      "url": "https://example.com/novel/xingsha",
+      "note": "示例链接"
+    },
+    {
+      "platform": "示例平台B",
+      "url": "https://example.org/book/1001"
+    }
+  ],
+  "file": "books/星砂旅人 - 示例作者甲.txt",
+  "addedAt": "2026-12-06",
+  "updatedAt": "2026-12-06"
+}

@@ -1,0 +1,39 @@
+{
+  "id": "q-sample-bingshuo",
+  "title": "西幻：反派主角，前期有冰火两个手下",
+  "status": "寻找中",
+  "genre": "西幻",
+  "platformHints": [
+    "番茄小说"
+  ],
+  "clues": [
+    {
+      "text": "主角是反派",
+      "certainty": "确定"
+    },
+    {
+      "text": "前期有冰、火两个手下",
+      "certainty": "确定"
+    },
+    {
+      "text": "女主跟着主角四处历险",
+      "certainty": "确定"
+    },
+    {
+      "text": "有黑龙",
+      "certainty": "模糊"
+    },
+    {
+      "text": "有化形情节",
+      "certainty": "模糊"
+    }
+  ],
+  "evidenceRequired": [
+    "前期有冰、火两个手下（请给出具体章节）"
+  ],
+  "excluded": [],
+  "candidates": [],
+  "notes": "可能是在番茄上看的，记不清书名。",
+  "createdAt": "2026-12-06",
+  "updatedAt": "2026-12-06"
+}

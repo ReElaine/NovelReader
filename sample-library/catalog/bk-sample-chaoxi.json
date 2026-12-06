@@ -1,0 +1,28 @@
+{
+  "id": "bk-sample-chaoxi",
+  "title": "潮汐图书馆",
+  "author": "示例作者丙",
+  "aliases": [
+    "退潮时开放"
+  ],
+  "tags": [
+    "奇幻",
+    "连载",
+    "示例"
+  ],
+  "status": "连载",
+  "summary": "自编示例：只记录了原站入口、还没有本地正文的书。",
+  "sources": [
+    {
+      "platform": "示例平台A",
+      "url": "https://example.com/novel/chaoxi"
+    },
+    {
+      "platform": "示例平台C",
+      "url": "https://example.net/b/42",
+      "note": "另一个平台的入口"
+    }
+  ],
+  "addedAt": "2026-12-06",
+  "updatedAt": "2026-12-06"
+}

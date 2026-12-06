@@ -1,0 +1,22 @@
+{
+  "id": "bk-sample-wugang",
+  "title": "雾港灯塔",
+  "author": "示例作者乙",
+  "aliases": [],
+  "tags": [
+    "治愈",
+    "完结",
+    "示例"
+  ],
+  "status": "完结",
+  "summary": "自编示例 EPUB：雾港、守塔人的日记和重新点亮的灯。",
+  "sources": [
+    {
+      "platform": "示例平台A",
+      "url": "https://example.com/novel/wugang"
+    }
+  ],
+  "file": "books/雾港灯塔 - 示例作者乙.epub",
+  "addedAt": "2026-12-06",
+  "updatedAt": "2026-12-06"
+}

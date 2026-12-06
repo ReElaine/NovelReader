@@ -1,0 +1,207 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('fs');
+const path = require('path');
+const { Readable } = require('stream');
+
+const txt = require('../app/lib/txt');
+const epub = require('../app/lib/epub');
+const finder = require('../app/lib/finder');
+const { Library, guessFromFilename } = require('../app/lib/library');
+const { createApp } = require('../app/server');
+const { buildEpub } = require('../tools/build-sample-library');
+
+const ROOT = path.join(__dirname, '..');
+const TMP = path.join(ROOT, '.tmp-test');
+
+function freshDir(name) {
+  const d = path.join(TMP, name);
+  fs.rmSync(d, { recursive: true, force: true });
+  fs.mkdirSync(d, { recursive: true });
+  return d;
+}
+
+function copySample(name) {
+  const d = freshDir(name);
+  fs.cpSync(path.join(ROOT, 'sample-library'), d, { recursive: true });
+  return d;
+}
+
+test('TXT：GBK 解码与章节识别', () => {
+  // 「第一章 你好」GBK 编码 + 正文
+  const gbk = Buffer.from([0xb5, 0xda, 0xd2, 0xbb, 0xd5, 0xc2, 0x20, 0xc4, 0xe3, 0xba, 0xc3, 0x0a, 0xd5, 0xfd, 0xce, 0xc4, 0x0a]);
+  const d = txt.decodeText(gbk);
+  assert.strictEqual(d.encoding, 'gb18030');
+  assert.ok(d.text.startsWith('第一章 你好'));
+  const lines = ['书名', '', '第1章 开始', '内容', '第二十三章：转折', '内容', '第一次见面的时候，我们都很年轻。', '番外 小故事', '内容'];
+  const r = txt.splitChapters(lines);
+  assert.deepStrictEqual(r.units.map((u) => u.title), ['开头', '第1章 开始', '第二十三章：转折', '番外 小故事']);
+  assert.ok(!txt.isHeading('第三章的内容很长，我们以后再说。'));
+  assert.ok(txt.isHeading('第一百零八章 黑龙'));
+  assert.ok(txt.isHeading('Chapter 12 The Dragon'));
+});
+
+test('TXT：没有章节标题时按长度分段', () => {
+  const lines = Array.from({ length: 300 }, (_, i) => '这是一行没有章节标题的文字，用来测试自动分段。'.repeat(2) + i);
+  const r = txt.splitChapters(lines);
+  assert.ok(r.units.length > 1);
+  assert.strictEqual(r.units[0].title, '第 1 部分');
+});
+
+test('EPUB：nav 目录、spine 与资源', () => {
+  const e = epub.parseEpub(buildEpub());
+  assert.strictEqual(e.title, '雾港灯塔');
+  assert.strictEqual(e.units.length, 5);
+  assert.strictEqual(e.units[1].title, '第一章 雾里的港口');
+  assert.ok(e.toc.some((t) => t.level === 1 && t.title === '第三章 重新点灯'));
+  assert.ok(e.zip.read('OEBPS/images/lighthouse.svg').toString().includes('<svg'));
+});
+
+test('书库：文件名猜测书名作者', () => {
+  assert.deepStrictEqual(guessFromFilename('books/星砂旅人 - 示例作者甲.txt'), { title: '星砂旅人', author: '示例作者甲' });
+  assert.deepStrictEqual(guessFromFilename('books/《某书》作者：某人.txt'), { title: '某书', author: '某人' });
+  assert.deepStrictEqual(guessFromFilename('books/子目录/单名.epub'), { title: '单名', author: '' });
+});
+
+test('找书：提示词与 AI 回复解析', () => {
+  const lib = new Library(path.join(ROOT, 'sample-library'));
+  const rec = lib.getFinding('q-sample-bingshuo');
+  const p = finder.buildPrompt(rec);
+  assert.ok(p.includes('【确定】前期有冰、火两个手下'));
+  assert.ok(p.includes('【模糊记忆，可能记错】有黑龙'));
+  assert.ok(p.includes('不要编造'));
+  assert.ok(p.includes('具体章节'));
+  const reply = '检索结果如下。\n```json\n{"candidates":[{"title":"测试书","author":"某人","sources":[{"url":"https://fanqienovel.com/page/1"}],"evidence":[{"clue":"冰火手下","chapter":"第3章","detail":"收服冰灵"}],"confidence":"中"}]}\n```';
+  const cands = finder.parseAiReply(reply);
+  assert.strictEqual(cands.length, 1);
+  assert.strictEqual(cands[0].status, '待核实');
+  assert.strictEqual(cands[0].sources[0].platform, '番茄小说');
+  assert.throws(() => finder.parseAiReply('我没找到。'), /JSON/);
+});
+
+// ---------- HTTP 端到端 ----------
+// 直接调用 HTTP handler（不占用端口），与真实服务走同一套路由
+const PORT = 17999;
+async function startApp(dataDir, libraryPath) {
+  const app = createApp({ dataDir, libraryPath });
+  app.setPort(PORT);
+  return { app, port: app, server: { close() {} } };
+}
+
+function req(app, method, url, body, headers = {}) {
+  const data = body === undefined ? null : Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify(body));
+  const hdrs = { host: `127.0.0.1:${PORT}`, 'x-novelreader': '1', ...(data && !Buffer.isBuffer(body) ? { 'content-type': 'application/json' } : {}) };
+  for (const [k, v] of Object.entries(headers)) hdrs[k.toLowerCase()] = v;
+  const reqStream = Readable.from(data ? [data] : []);
+  Object.assign(reqStream, { method, url, headers: hdrs });
+  return new Promise((resolve, reject) => {
+    const res = {
+      headersSent: false, statusCode: 200, headers: {},
+      writeHead(status, h) { this.statusCode = status; this.headers = h; this.headersSent = true; },
+      end(buf) {
+        buf = buf || Buffer.alloc(0);
+        const isJson = String(this.headers['Content-Type'] || '').includes('json');
+        const out = isJson ? JSON.parse(buf.toString('utf8')) : buf;
+        if (this.statusCode >= 400) reject(Object.assign(new Error(isJson ? out.error : String(this.statusCode)), { status: this.statusCode }));
+        else resolve(out);
+      },
+    };
+    app.handler(reqStream, res).catch(reject);
+  });
+}
+
+test('端到端：阅读、进度恢复、重新扫描、找书转正', async () => {
+  const libDir = copySample('e2e-lib');
+  const dataDir = freshDir('e2e-data');
+  let { server, port } = await startApp(dataDir, libDir);
+  try {
+    const st = await req(port, 'GET', '/api/state');
+    assert.strictEqual(st.library.books.length, 3);
+    assert.ok(!fs.existsSync(path.join(libDir, 'progress.json')));
+
+    // TXT
+    const key = 'bk-sample-xingsha';
+    const info = await req(port, 'GET', `/api/book/info?key=${key}`);
+    assert.strictEqual(info.format, 'txt');
+    const ch = await req(port, 'GET', `/api/book/txt?key=${key}&i=3`);
+    assert.strictEqual(ch.title, '第三章 失路');
+    assert.ok(ch.paragraphs.length > 10);
+    await req(port, 'POST', '/api/progress', { key, unit: 3, ratio: 0.42, title: ch.title, percent: 50 });
+
+    // EPUB
+    const einfo = await req(port, 'GET', '/api/book/info?key=bk-sample-wugang');
+    assert.strictEqual(einfo.format, 'epub');
+    const html = await req(port, 'GET', `/api/book/epub?key=bk-sample-wugang&p=${encodeURIComponent(einfo.units[2].path)}`);
+    assert.ok(html.toString('utf8').includes('守塔人的日记'));
+
+    // 安全：POST 必须带自定义头，Host 必须是本机
+    await assert.rejects(req(port, 'POST', '/api/progress', { key }, { 'X-NovelReader': '0' }), /缺少请求头/);
+    await assert.rejects(req(port, 'GET', '/api/state', undefined, { Host: 'evil.example:80' }), /Forbidden/);
+    // 静态页面
+    const page = await req(port, 'GET', '/');
+    assert.ok(page.toString('utf8').includes('NovelReader'));
+  } finally {
+    server.close();
+  }
+
+  // 重启后进度仍在（保存在阅读器数据目录，而不是书库）
+  ({ server, port } = await startApp(dataDir));
+  try {
+    const info = await req(port, 'GET', '/api/book/info?key=bk-sample-xingsha');
+    assert.strictEqual(info.progress.unit, 3);
+    assert.strictEqual(info.progress.ratio, 0.42);
+    assert.ok(fs.existsSync(path.join(dataDir, 'progress.json')));
+
+    // 模拟 git pull：新增正文 + 书目，以及一个未编目的文件
+    fs.copyFileSync(path.join(libDir, 'books', '星砂旅人 - 示例作者甲.txt'), path.join(libDir, 'books', '新到的书 - 某作者.txt'));
+    fs.writeFileSync(path.join(libDir, 'catalog', 'bk-pulled.json'), JSON.stringify({ id: 'bk-pulled', title: '拉取来的书', author: '远端', file: 'books/拉取来的书.txt' }));
+    fs.writeFileSync(path.join(libDir, 'books', '拉取来的书.txt'), '第一章 你好\n内容\n');
+    const scan = await req(port, 'GET', '/api/library/scan');
+    const keys = scan.books.map((b) => b.key);
+    assert.ok(keys.includes('bk-pulled'));
+    assert.ok(keys.includes('file:books/新到的书 - 某作者.txt'));
+    assert.strictEqual(scan.progress['bk-sample-xingsha'].unit, 3);
+
+    // 未编目文件：先读一下产生进度，再加入书目，进度迁移到新 ID
+    const fkey = 'file:books/新到的书 - 某作者.txt';
+    await req(port, 'POST', '/api/progress', { key: fkey, unit: 2, ratio: 0.1, title: '第二章 星砂', percent: 20 });
+    const saved = await req(port, 'POST', '/api/book/save', { title: '新到的书', author: '某作者', file: 'books/新到的书 - 某作者.txt', fromKey: fkey });
+    assert.strictEqual(saved.library.progress[saved.book.id].unit, 2);
+    assert.ok(!saved.library.books.some((b) => b.key === fkey));
+
+    // 导入 GBK TXT 到只有原站链接的书，转为 UTF-8
+    const gbk = Buffer.from([0xb5, 0xda, 0xd2, 0xbb, 0xd5, 0xc2, 0x0d, 0x0a, 0xd5, 0xfd, 0xce, 0xc4, 0x0d, 0x0a]);
+    const imp = await req(port, 'POST', '/api/book/import?id=bk-sample-chaoxi', gbk, { 'X-Filename': encodeURIComponent('潮汐.txt'), 'Content-Type': 'application/octet-stream' });
+    assert.strictEqual(imp.book.file, 'books/潮汐图书馆 - 示例作者丙.txt');
+    assert.strictEqual(fs.readFileSync(path.join(libDir, imp.book.file), 'utf8'), '第一章\n正文\n');
+
+    // 找书：保存 AI 回复为待核实 → 排除一个 → 转正一个
+    const reply = '```json\n' + JSON.stringify({ candidates: [
+      { title: '示例候选甲', author: '虚构作者', sources: [{ platform: '番茄小说', url: 'https://example.com/fanqie/1' }], evidence: [{ clue: '冰火手下', chapter: '第5章 冰与火', detail: '主角收服冰灵和火灵' }], confidence: '中' },
+      { title: '示例候选乙', author: '虚构作者2', sources: ['https://example.com/2'] },
+    ] }) + '\n```';
+    let r = await req(port, 'POST', '/api/find/reply', { id: 'q-sample-bingshuo', text: reply, source: '测试' });
+    assert.strictEqual(r.added, 2);
+    assert.strictEqual(r.record.status, '有候选');
+    assert.ok(r.record.candidates.every((c) => c.status === '待核实'));
+    assert.ok(!r.library.books.some((b) => b.title === '示例候选甲'));
+    const [ca, cb] = r.record.candidates;
+
+    r = await req(port, 'POST', '/api/find/reject', { id: 'q-sample-bingshuo', candidateId: cb.id, reason: '没有冰火手下' });
+    assert.ok(r.record.excluded.some((e) => e.title === '示例候选乙'));
+    const prompt2 = await req(port, 'GET', '/api/find/prompt?id=q-sample-bingshuo');
+    assert.ok(prompt2.prompt.includes('《示例候选乙》'));
+
+    await assert.rejects(req(port, 'POST', '/api/find/confirm', { id: 'q-sample-bingshuo', candidateId: ca.id }), /核对/);
+    r = await req(port, 'POST', '/api/find/confirm', { id: 'q-sample-bingshuo', candidateId: ca.id, verified: true });
+    assert.strictEqual(r.record.status, '已确认');
+    assert.strictEqual(r.record.resolvedBookId, r.book.id);
+    const cat = JSON.parse(fs.readFileSync(path.join(libDir, 'catalog', r.book.id + '.json'), 'utf8'));
+    assert.strictEqual(cat.title, '示例候选甲');
+    assert.strictEqual(cat.sources[0].url, 'https://example.com/fanqie/1');
+    assert.strictEqual(cat.foundVia, 'to-find/q-sample-bingshuo.json');
+  } finally {
+    server.close();
+  }
+});
