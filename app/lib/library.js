@@ -11,17 +11,19 @@ const { decodeText } = require('./txt');
 const BOOK_EXTS = ['.txt', '.epub'];
 const BOOK_ORDER = ['id', 'title', 'author', 'aliases', 'tags', 'status', 'summary', 'sources', 'file', 'foundVia', 'notes', 'addedAt', 'updatedAt'];
 const FIND_ORDER = ['id', 'title', 'status', 'genre', 'platformHints', 'clues', 'evidenceRequired', 'excluded', 'candidates', 'resolvedBookId', 'notes', 'aiReplies', 'createdAt', 'updatedAt'];
-const SITE_ORDER = ['id', 'name', 'kind', 'homeUrl', 'searchUrl', 'note'];
+const SITE_ORDER = ['id', 'name', 'kind', 'driver', 'homeUrl', 'feedUrl', 'searchUrl', 'rule', 'note'];
 const SITE_KINDS = ['正版原站', '资源站', '电子书库', '书评社区'];
+const SITE_DRIVERS = ['link', 'opds', 'json', 'html', 'gutendex', 'zongheng', 'jjwxc', 'sfacg', 'wikisource'];
 
 const PRESET_SITES = [
-  { id: 'site-fanqie', name: '番茄小说', kind: '正版原站', homeUrl: 'https://fanqienovel.com/', searchUrl: 'https://fanqienovel.com/search/{q}', note: '脑洞、西幻、都市爽文丰富' },
-  { id: 'site-qidian', name: '起点中文网', kind: '正版原站', homeUrl: 'https://www.qidian.com/', searchUrl: 'https://www.qidian.com/so/{q}.html', note: '玄幻、奇幻、科幻、历史主力站' },
-  { id: 'site-jjwxc', name: '晋江文学城', kind: '正版原站', homeUrl: 'https://www.jjwxc.net/', searchUrl: 'https://www.jjwxc.net/search.php?kw={q}&t=1', note: '言情、幻想、无限流' },
-  { id: 'site-zongheng', name: '纵横中文网', kind: '正版原站', homeUrl: 'https://www.zongheng.com/', searchUrl: 'https://search.zongheng.com/s?keyword={q}', note: '玄幻、武侠、奇幻' },
-  { id: 'site-qimao', name: '七猫中文网', kind: '正版原站', homeUrl: 'https://www.qimao.com/', searchUrl: 'https://www.qimao.com/search/index/?keyword={q}', note: '免费连载与完本' },
-  { id: 'site-ciweimao', name: '刺猬猫阅读', kind: '正版原站', homeUrl: 'https://www.ciweimao.com/', searchUrl: 'https://www.ciweimao.com/get-search-book-list/0-0-0-0-0-0/全部/全部/1?key={q}', note: '二次元、轻小说、同人' },
-  { id: 'site-douban', name: '豆瓣阅读', kind: '书评社区', homeUrl: 'https://read.douban.com/', searchUrl: 'https://read.douban.com/search?q={q}', note: '出版书与原创中短篇、书评检索' },
+  { id: 'site-gutenberg-zh', name: 'Gutenberg 中文公版', kind: '电子书库', driver: 'gutendex', homeUrl: 'https://www.gutenberg.org/', rule: { languages: 'zh' }, note: '免费中文古典公版电子书，支持站内逛书单与一键下载 EPUB/TXT' },
+  { id: 'site-zongheng', name: '纵横中文网', kind: '正版原站', driver: 'zongheng', homeUrl: 'https://www.zongheng.com/', searchUrl: 'https://search.zongheng.com/s?keyword={q}', note: '站内直连搜书，玄幻、武侠、奇幻' },
+  { id: 'site-jjwxc', name: '晋江文学城', kind: '正版原站', driver: 'jjwxc', homeUrl: 'https://www.jjwxc.net/', searchUrl: 'https://www.jjwxc.net/search.php?kw={q}&t=1', note: '站内直连搜书，言情、幻想、无限流' },
+  { id: 'site-sfacg', name: 'SF轻小说', kind: '正版原站', driver: 'sfacg', homeUrl: 'https://book.sfacg.com/', searchUrl: 'https://s.sfacg.com/?Key={q}&S=1&SS=0', note: '站内直连搜书，轻小说、西幻、二次元' },
+  { id: 'site-wikisource', name: '中文维基文库', kind: '电子书库', driver: 'wikisource', homeUrl: 'https://zh.wikisource.org/', searchUrl: 'https://zh.wikisource.org/w/index.php?search={q}', note: '站内直连检索中文公版古典小说与文献' },
+  { id: 'site-gutenberg-en', name: 'Gutenberg 英文原著', kind: '电子书库', driver: 'gutendex', homeUrl: 'https://www.gutenberg.org/', rule: { languages: 'en' }, note: '7万+ 公版英文原著，支持站内逛书单与一键下载 EPUB/TXT' },
+  { id: 'site-fanqie', name: '番茄小说', kind: '正版原站', driver: 'link', homeUrl: 'https://fanqienovel.com/', searchUrl: 'https://fanqienovel.com/search/{q}', note: '原站有风控限制，暂支持快捷跳转' },
+  { id: 'site-qidian', name: '起点中文网', kind: '正版原站', driver: 'link', homeUrl: 'https://www.qidian.com/', searchUrl: 'https://www.qidian.com/so/{q}.html', note: '原站有防爬验证，暂支持快捷跳转' },
 ];
 
 const toPosix = (p) => p.split(path.sep).join('/');
@@ -346,16 +348,23 @@ class Library {
   _normalizeSite(s) {
     if (!s || typeof s !== 'object') return null;
     const name = str(s.name);
+    const driver = SITE_DRIVERS.includes(s.driver) ? s.driver : 'link';
     const homeUrl = str(s.homeUrl || s.url);
+    const feedUrl = str(s.feedUrl);
     const searchUrl = str(s.searchUrl);
-    if (!name || (!homeUrl && !searchUrl)) return null;
+    if (!name) return null;
+    if (driver === 'link' && !homeUrl && !searchUrl) return null;
+    if (driver === 'opds' && !feedUrl && !homeUrl && !searchUrl) return null;
     const out = {
       id: str(s.id) || 'site-' + crypto.randomBytes(3).toString('hex'),
       name,
-      kind: SITE_KINDS.includes(s.kind) ? s.kind : '资源站',
+      kind: SITE_KINDS.includes(s.kind) ? s.kind : (driver === 'opds' || driver === 'gutendex' ? '电子书库' : '资源站'),
+      driver,
     };
     if (homeUrl) out.homeUrl = homeUrl;
+    if (feedUrl) out.feedUrl = feedUrl;
     if (searchUrl) out.searchUrl = searchUrl;
+    if (s.rule && typeof s.rule === 'object' && Object.keys(s.rule).length) out.rule = s.rule;
     const note = str(s.note);
     if (note) out.note = note;
     return ordered(out, SITE_ORDER);
@@ -382,19 +391,22 @@ class Library {
     const list = this.listSites();
     const id = str(input && input.id);
     const name = str(input && input.name);
+    const driver = SITE_DRIVERS.includes(input && input.driver) ? input.driver : 'link';
     const homeUrl = str(input && input.homeUrl);
+    const feedUrl = str(input && input.feedUrl);
     const searchUrl = str(input && input.searchUrl);
     if (!name) throw Object.assign(new Error('站点名称不能为空'), { status: 400 });
-    if (!homeUrl && !searchUrl) throw Object.assign(new Error('首页链接和搜索链接至少填写一个'), { status: 400 });
-    for (const u of [homeUrl, searchUrl].filter(Boolean)) {
+    if (driver === 'link' && !homeUrl && !searchUrl) throw Object.assign(new Error('首页链接和搜索链接至少填写一个'), { status: 400 });
+    if (driver === 'opds' && !feedUrl && !homeUrl && !searchUrl) throw Object.assign(new Error('OPDS 书源需要填写 Feed 地址'), { status: 400 });
+    if ((driver === 'json' || driver === 'html') && !searchUrl && !feedUrl) throw Object.assign(new Error('自定义书源需要填写搜索接口或书单 Feed 地址'), { status: 400 });
+    for (const u of [homeUrl, feedUrl, searchUrl].filter(Boolean)) {
       if (!/^https?:\/\//i.test(u)) throw Object.assign(new Error('站点链接必须以 http:// 或 https:// 开头'), { status: 400 });
     }
     const idx = id ? list.findIndex((x) => x.id === id) : -1;
-    const site = this._normalizeSite({
-      ...(idx >= 0 ? list[idx] : {}),
-      ...input,
-      id: idx >= 0 ? list[idx].id : (id || genId('site')),
-    });
+    const prev = idx >= 0 ? list[idx] : {};
+    const merged = { ...prev, ...input, driver, id: idx >= 0 ? prev.id : (id || genId('site')) };
+    if (input && input.rule === null) delete merged.rule;
+    const site = this._normalizeSite(merged);
     if (idx >= 0) list[idx] = site;
     else list.push(site);
     this._writeSites(list);
@@ -411,17 +423,40 @@ class Library {
 
   importPresetSites() {
     const list = this.listSites();
-    const names = new Set(list.map((s) => s.name.toLowerCase()));
     let added = 0;
+    let upgraded = 0;
     for (const p of PRESET_SITES) {
-      if (names.has(p.name.toLowerCase())) continue;
+      const hit = list.find((s) => s.name.toLowerCase() === p.name.toLowerCase());
+      if (hit) {
+        if ((!hit.driver || hit.driver === 'link') && p.driver !== 'link') {
+          Object.assign(hit, this._normalizeSite({ ...hit, driver: p.driver, rule: p.rule || hit.rule, note: p.note }));
+          upgraded++;
+        }
+        continue;
+      }
       list.push(this._normalizeSite(p));
-      names.add(p.name.toLowerCase());
       added++;
     }
-    if (added > 0) this._writeSites(list);
-    return { added, sites: list };
+    if (added > 0 || upgraded > 0) this._writeSites(list);
+    return { added, upgraded, sites: list };
+  }
+
+  importSitesJson(raw) {
+    const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    const arr = Array.isArray(parsed) ? parsed : Array.isArray(parsed && parsed.sites) ? parsed.sites : (parsed && typeof parsed === 'object' ? [parsed] : null);
+    if (!arr) throw Object.assign(new Error('书源 JSON 必须是对象或数组'), { status: 400 });
+    const list = this.listSites();
+    let added = 0;
+    for (const item of arr) {
+      const s = this._normalizeSite(item);
+      if (!s) continue;
+      const idx = list.findIndex((x) => x.id === s.id || x.name.toLowerCase() === s.name.toLowerCase());
+      if (idx >= 0) list[idx] = s;
+      else { list.push(s); added++; }
+    }
+    this._writeSites(list);
+    return { added, total: arr.length, sites: list };
   }
 }
 
-module.exports = { Library, isLibrary, initLibrary, guessFromFilename, normalizeCandidate, formatOf, normRel, PRESET_SITES, SITE_KINDS };
+module.exports = { Library, isLibrary, initLibrary, guessFromFilename, normalizeCandidate, formatOf, normRel, PRESET_SITES, SITE_KINDS, SITE_DRIVERS };

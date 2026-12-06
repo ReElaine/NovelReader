@@ -278,3 +278,133 @@ test('远端仓库托管同步（免选本地目录）+ 网络资源站', async 
   assert.ok(pulled.library.books.some((x) => x.title === '第二本新书'));
   assert.strictEqual(pulled.library.progress[bk.book.id].ratio, 0.25);
 });
+
+test('站内挑书引擎：GBK编码、OPDS 1.2/2.0 解析与一键收书入库', async () => {
+  const sources = require('../app/lib/sources');
+  assert.strictEqual(sources.encodeGbkPercent('天官赐福'), '%CC%EC%B9%D9%B4%CD%B8%A3');
+
+  const opdsXml = `<?xml version="1.0" encoding="utf-8"?>
+  <feed xmlns="http://www.w3.org/2005/Atom">
+    <entry>
+      <title>雾港灯塔</title>
+      <author><name>示例作者乙</name></author>
+      <category term="奇幻" label="奇幻"/>
+      <summary>自编 OPDS 测试简介</summary>
+      <link rel="alternate" type="text/html" href="/books/1"/>
+      <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="/dl/1.epub"/>
+      <link rel="http://opds-spec.org/acquisition" type="text/plain" href="/dl/1.txt"/>
+    </entry>
+  </feed>`;
+  const xmlItems = sources.parseOpdsXml(opdsXml, 'https://opds.example.com/feed', { id: 's1', name: '示例OPDS', kind: '电子书库' });
+  assert.strictEqual(xmlItems.length, 1);
+  assert.strictEqual(xmlItems[0].title, '雾港灯塔');
+  assert.strictEqual(xmlItems[0].author, '示例作者乙');
+  assert.strictEqual(xmlItems[0].downloads.length, 2);
+  assert.strictEqual(xmlItems[0].downloads[0].url, 'https://opds.example.com/dl/1.epub');
+
+  const opds2 = {
+    publications: [{
+      metadata: { title: '星砂旅人', author: [{ name: '示例作者甲' }], description: 'OPDS2 测试', subject: ['旅行'] },
+      links: [{ href: '/files/xingsha.epub', type: 'application/epub+zip' }],
+    }],
+  };
+  const jItems = sources.parseOpdsJson(opds2, 'https://opds2.example.com/pub', { id: 's2', name: 'OPDS2', kind: '电子书库' });
+  assert.strictEqual(jItems.length, 1);
+  assert.strictEqual(jItems[0].downloads[0].format, 'epub');
+
+  // 批量导入书源 JSON + 一键挑书入库（重复挑同一本只合并来源不重复建书）
+  const libDir = copySample('pick-lib');
+  const dataDir = freshDir('pick-data');
+  const app = await startApp(dataDir, libDir);
+  const imp = await req(app.port, 'POST', '/api/sites/import-json', {
+    json: JSON.stringify([{ name: '自建OPDS', kind: '电子书库', driver: 'opds', feedUrl: 'https://opds.example.com/opds' }]),
+  });
+  assert.ok(imp.library.sites.some((s) => s.name === '自建OPDS' && s.driver === 'opds'));
+
+  const p1 = await req(app.port, 'POST', '/api/discover/pick', {
+    title: '新挑的奇幻小说',
+    author: '作者丙',
+    status: '连载',
+    tags: ['西幻'],
+    summary: '在软件内一键挑入书库',
+    url: 'https://example.com/book/99',
+    sourceName: '示例原站',
+    sourceKind: '正版原站',
+  });
+  assert.strictEqual(p1.existed, false);
+  const p2 = await req(app.port, 'POST', '/api/discover/pick', {
+    title: '新挑的奇幻小说',
+    author: '作者丙',
+    url: 'https://example.org/book/99',
+    sourceName: '另一站点',
+    sourceKind: '资源站',
+  });
+  assert.strictEqual(p2.existed, true);
+  assert.strictEqual(p2.book.id, p1.book.id);
+  assert.strictEqual(p2.book.sources.length, 2);
+});
+
+test('软件自动更新：检查更新、脏工作区保护、一键更新与重启回调', async () => {
+  const { execFileSync } = require('child_process');
+  const { pathToFileURL } = require('url');
+  const g = (args, cwd) => execFileSync('git', args, { cwd, windowsHide: true });
+
+  const bareDir = freshDir('app-remote.git');
+  g(['init', '--bare', '-b', 'main', bareDir], ROOT);
+  const remoteUrl = pathToFileURL(bareDir).href;
+
+  // 构造模拟发版源仓库（提交 v0.1.0）
+  const devDir = freshDir('app-dev');
+  g(['init', '-b', 'main'], devDir);
+  g(['config', 'user.name', 'Dev'], devDir);
+  g(['config', 'user.email', 'dev@example.com'], devDir);
+  fs.writeFileSync(path.join(devDir, 'package.json'), JSON.stringify({ name: 'novel-reader', version: '0.1.0' }, null, 2) + '\n');
+  g(['add', '.'], devDir);
+  g(['commit', '-m', 'chore: release v0.1.0'], devDir);
+  g(['remote', 'add', 'origin', remoteUrl], devDir);
+  g(['push', '-u', 'origin', 'main'], devDir);
+
+  // 克隆一份作为模拟的「本机安装目录」
+  const instDir = freshDir('app-install');
+  fs.rmSync(instDir, { recursive: true, force: true });
+  g(['clone', remoteUrl, instDir], ROOT);
+
+  // 远端发布新版本 v0.2.0
+  fs.writeFileSync(path.join(devDir, 'package.json'), JSON.stringify({ name: 'novel-reader', version: '0.2.0' }, null, 2) + '\n');
+  fs.writeFileSync(path.join(devDir, 'CHANGELOG.txt'), 'new feature\n');
+  g(['add', '.'], devDir);
+  g(['commit', '-m', 'feat: release v0.2.0'], devDir);
+  g(['push', 'origin', 'main'], devDir);
+
+  let restarted = false;
+  const dataDir = freshDir('app-upd-data');
+  const app = createApp({ dataDir, appRoot: instDir, onRestart: () => { restarted = true; } });
+  app.setPort(PORT);
+
+  // 检查更新：应发现落后 1 个提交
+  const chk = await req(app, 'GET', '/api/app/update/check');
+  assert.strictEqual(chk.supported, true);
+  assert.strictEqual(chk.hasUpdate, true);
+  assert.strictEqual(chk.behindCount, 1);
+  assert.strictEqual(chk.commits[0].subject, 'feat: release v0.2.0');
+
+  // 如果本机有未提交改动，拒绝自动覆盖
+  fs.writeFileSync(path.join(instDir, 'local-edit.tmp'), 'dirty');
+  await assert.rejects(req(app, 'POST', '/api/app/update/apply', {}), /未提交/);
+  fs.unlinkSync(path.join(instDir, 'local-edit.tmp'));
+
+  // 清理后应用更新：应快进到 v0.2.0 并安排重启
+  const applied = await req(app, 'POST', '/api/app/update/apply', {});
+  assert.strictEqual(applied.updated, true);
+  assert.strictEqual(applied.version, '0.2.0');
+  assert.strictEqual(applied.restarting, true);
+  assert.ok(fs.existsSync(path.join(instDir, 'CHANGELOG.txt')));
+
+  await new Promise((r) => setTimeout(r, 380));
+  assert.strictEqual(restarted, true);
+
+  // 再次检查：已是最新
+  const chk2 = await req(app, 'GET', '/api/app/update/check');
+  assert.strictEqual(chk2.hasUpdate, false);
+  assert.strictEqual(chk2.version, '0.2.0');
+});

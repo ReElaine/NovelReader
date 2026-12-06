@@ -70,12 +70,27 @@ async function copyText(text) {
 }
 
 const S = {
-  settings: {}, dataDir: '', hasSample: false,
+  settings: {}, dataDir: '', hasSample: false, bootId: '', appUpdate: null,
   lib: null, books: [], findings: [], sites: [], progress: {}, git: null,
   view: 'library', selBook: null, selFind: null, tag: null, filter: 'all', siteKind: 'all',
+  siteMode: 'discover', discoverSiteId: '', discoverLoading: false, discoverResults: [], discoverStatuses: [], discoverTouched: false,
   newKeys: new Set(), knownKeys: null,
   reader: null, prompt: {},
 };
+
+const DRIVER_LABELS = {
+  gutendex: '公版电子书 · 可直下',
+  opds: 'OPDS 书库 · 可直下',
+  zongheng: '内置直连',
+  jjwxc: '内置直连',
+  sfacg: '内置直连',
+  wikisource: '内置直连',
+  json: '自定义 JSON',
+  html: '自定义 HTML',
+  link: '外链导航',
+};
+const isDirectSite = (s) => !!(s && s.driver && s.driver !== 'link');
+const isBrowsableSite = (s) => !!(s && (s.driver === 'gutendex' || s.driver === 'opds' || ((s.driver === 'json' || s.driver === 'html') && s.feedUrl)));
 
 /* ---------------- 封面与工具 ---------------- */
 function hashTone(str) {
@@ -139,6 +154,8 @@ function applySettings() {
   $('#rWidthVal').textContent = s.contentWidth + 'px';
   $('#setTheme').value = s.theme;
   $('#setFamily').value = s.fontFamily;
+  $('#setAutoCheck').checked = s.autoCheckUpdate !== false;
+  $('#setAutoApply').checked = !!s.autoApplyUpdate;
 
   $$('#themePicker .theme-tile, #rThemeSwatches .dot-swatch').forEach((el) => {
     el.classList.toggle('active', el.dataset.theme === s.theme);
@@ -222,10 +239,163 @@ function renderAll() {
   renderTags();
   renderBooks();
   renderBookDetail();
+  renderDiscover();
   renderSites();
   renderFindings();
   renderFindDetail();
   renderSettingsExtra();
+  renderAppUpdate();
+}
+
+/* ---------------- 软件自动更新 ---------------- */
+function renderAppUpdate() {
+  const u = S.appUpdate;
+  const topBtn = $('#appUpdateBtn');
+  const badge = $('#updateStatusBadge');
+  const sum = $('#updateSummary');
+  const box = $('#updateCommitsBox');
+  const applyBtn = $('#applyUpdateBtn');
+  if (!u) {
+    topBtn.classList.add('hidden');
+    badge.className = 'badge';
+    badge.textContent = '未知';
+    sum.innerHTML = '<div class="muted">正在读取版本信息…</div>';
+    box.classList.add('hidden');
+    applyBtn.classList.add('hidden');
+    return;
+  }
+
+  const hasUpdate = !!u.hasUpdate;
+  topBtn.classList.toggle('hidden', !hasUpdate);
+  if (hasUpdate) $('#appUpdateLabel').textContent = `新版本 (${u.behindCount || 1})`;
+
+  if (!u.supported) {
+    badge.className = 'badge';
+    badge.textContent = `v${u.version || '0.1.0'}`;
+    sum.innerHTML = `<div class="rs-row"><strong>NovelReader v${esc(u.version || '0.1.0')}</strong></div>
+      <div class="muted" style="font-size:12.5px">${esc(u.reason || '当前目录不支持 Git 自动更新')}</div>`;
+    box.classList.add('hidden');
+    applyBtn.classList.add('hidden');
+    return;
+  }
+
+  if (hasUpdate) {
+    badge.className = 'badge accent';
+    badge.textContent = `有 ${u.behindCount} 个新提交`;
+  } else if (u.checkedAt) {
+    badge.className = 'badge ok';
+    badge.textContent = '已是最新';
+  } else {
+    badge.className = 'badge';
+    badge.textContent = `v${u.version || '0.1.0'}`;
+  }
+
+  sum.innerHTML = `
+    <div class="rs-row">
+      <strong>NovelReader v${esc(u.version || '0.1.0')}</strong>
+      <span class="badge">${esc(u.branch || 'main')} · ${esc(u.currentHash || '—')}</span>
+    </div>
+    ${u.currentSubject ? `<div class="muted" style="font-size:12.5px">当前提交（${esc(u.currentDate || '')}）：${esc(u.currentSubject)}</div>` : ''}
+    ${u.remoteUrl ? `<div class="rs-url">${esc(u.remoteUrl)}</div>` : ''}
+    ${u.dirty ? '<div class="muted" style="font-size:12px;color:var(--warn)">检测到阅读器源码目录有未提交修改，自动更新前请先提交或还原。</div>' : ''}`;
+
+  if (hasUpdate && u.commits && u.commits.length) {
+    box.classList.remove('hidden');
+    box.innerHTML = `<div><strong>可更新内容（最新 ${esc(u.remoteHash || '')}）</strong></div>
+      <ul>${u.commits.map((c) => `<li><span class="c-hash">${esc(c.hash)}</span><span>${esc(c.subject)}</span><span class="c-date">${esc(c.date)}</span></li>`).join('')}</ul>`;
+  } else {
+    box.classList.add('hidden');
+  }
+  applyBtn.classList.toggle('hidden', !hasUpdate);
+  applyBtn.disabled = !!u.dirty;
+}
+
+async function checkAppUpdate(silent = false) {
+  const btn = $('#checkUpdateBtn');
+  if (!silent) btn.disabled = true;
+  try {
+    const res = await api('/api/app/update/check');
+    S.appUpdate = res;
+    renderAppUpdate();
+    if (res.hasUpdate) {
+      if (silent && S.settings.autoApplyUpdate && !res.dirty) {
+        toast(`发现 ${res.behindCount} 个新版本提交，正在自动更新…`);
+        await applyAppUpdate();
+      } else if (!silent) {
+        toast(`发现 ${res.behindCount} 个新提交，可点击「立即更新并重启」`);
+      }
+    } else if (!silent) {
+      toast('当前已是最新版本');
+    }
+  } catch (e) {
+    if (!silent) toast(e.message, true);
+  } finally {
+    if (!silent) btn.disabled = false;
+  }
+}
+
+async function waitForRestartAndReload(oldBootId) {
+  for (let i = 0; i < 40; i++) {
+    await new Promise((r) => setTimeout(r, 500));
+    try {
+      const r = await fetch('/api/ping', { cache: 'no-store' });
+      if (r.ok) {
+        const d = await r.json();
+        if (d && d.app === 'novelreader' && d.bootId && d.bootId !== oldBootId) {
+          window.location.reload();
+          return;
+        }
+      }
+    } catch { /* 服务正在重启，继续等待 */ }
+  }
+  toast('重启等待超时，请手动刷新页面或重新打开 start.cmd', true);
+}
+
+async function applyAppUpdate() {
+  const btns = [$('#applyUpdateBtn'), $('#appUpdateBtn')];
+  btns.forEach((b) => { if (b) b.disabled = true; });
+  toast('正在从远端拉取最新版本…');
+  try {
+    const oldBootId = S.bootId;
+    const res = await api('/api/app/update/apply', { body: {} });
+    if (!res.updated) {
+      S.appUpdate = { ...res.info, hasUpdate: false, behindCount: 0, commits: [], checkedAt: new Date().toISOString() };
+      renderAppUpdate();
+      toast('当前已经是最新版本');
+      return;
+    }
+    if (res.restarting) {
+      toast(`已更新至 ${res.currentHash}，正在自动重启并刷新界面…`);
+      await waitForRestartAndReload(oldBootId);
+    } else {
+      S.appUpdate = { ...res.info, hasUpdate: false, behindCount: 0, commits: [], checkedAt: new Date().toISOString() };
+      renderAppUpdate();
+      toast(`已更新至 ${res.currentHash}，请重启应用以生效`);
+    }
+  } finally {
+    btns.forEach((b) => { if (b) b.disabled = false; });
+  }
+}
+
+function showUpdateModal() {
+  const u = S.appUpdate;
+  if (!u || !u.hasUpdate) { switchView('settings'); return; }
+  const html = `
+    <p class="confirm-msg">检测到 NovelReader 新版本（落后 <strong>${u.behindCount}</strong> 个提交，<code>${esc(u.currentHash)}</code> → <code>${esc(u.remoteHash)}</code>）。</p>
+    ${u.commits && u.commits.length ? `<div class="update-commits"><ul>${u.commits.map((c) => `<li><span class="c-hash">${esc(c.hash)}</span><span>${esc(c.subject)}</span><span class="c-date">${esc(c.date)}</span></li>`).join('')}</ul></div>` : ''}
+    ${u.dirty ? '<p class="confirm-sub" style="margin-top:10px;color:var(--warn)">阅读器本地目录有未提交修改，无法自动覆盖；请先提交或还原本地修改。</p>' : '<p class="confirm-sub" style="margin-top:10px">更新完成后会自动重启并刷新当前页面，你的书库与阅读进度不会受影响。</p>'}`;
+  openForm('发现新版本', html, async () => {
+    if (u.dirty) throw new Error('本地源码目录有未提交修改，请先处理后再更新');
+    await applyAppUpdate();
+  }, '立即更新并重启', 'accent');
+}
+
+function resetDiscover() {
+  S.discoverSiteId = '';
+  S.discoverResults = [];
+  S.discoverStatuses = [];
+  S.discoverTouched = false;
+  S.discoverLoading = false;
 }
 
 function renderOnboarding() {
@@ -277,7 +447,7 @@ async function connectRemote(url) {
   toast('正在连接远端仓库并同步，请稍候…');
   const r = await api('/api/library/connect', { body: { url: clean } });
   S.settings = r.settings;
-  S.selBook = null; S.selFind = null; S.knownKeys = null;
+  S.selBook = null; S.selFind = null; S.knownKeys = null; resetDiscover();
   setLibrary(r.library);
   $('#remoteUrlInput').value = clean;
   renderAll();
@@ -290,7 +460,7 @@ async function createManagedLibrary() {
   if (name === null) return;
   const r = await api('/api/library/create-managed', { body: { name: name.trim() || '我的小说库' } });
   S.settings = r.settings;
-  S.selBook = null; S.selFind = null; S.knownKeys = null;
+  S.selBook = null; S.selFind = null; S.knownKeys = null; resetDiscover();
   setLibrary(r.library);
   renderAll();
   switchView('library');
@@ -300,7 +470,7 @@ async function createManagedLibrary() {
 async function openSampleLibrary() {
   const r = await api('/api/library/open-sample', { body: {} });
   S.settings = r.settings;
-  S.selBook = null; S.selFind = null; S.knownKeys = null;
+  S.selBook = null; S.selFind = null; S.knownKeys = null; resetDiscover();
   setLibrary(r.library);
   renderAll();
   switchView('library');
@@ -411,12 +581,12 @@ function renderBooks() {
 }
 
 function quickSearchChipsHtml(query, emptyHint) {
-  const searchable = S.sites.filter((s) => s.searchUrl);
-  if (!searchable.length) {
-    return emptyHint ? `<div class="muted" style="font-size:12.5px">尚未配置搜索资源站，前往 <a href="#" data-go="sites">资源站</a> 添加常用原站或资源站。</div>` : '';
+  const usable = S.sites.filter((s) => isDirectSite(s) || s.searchUrl);
+  if (!usable.length) {
+    return emptyHint ? `<div class="muted" style="font-size:12.5px">尚未配置书源，前往 <a href="#" data-go="sites">挑书</a> 一键导入内置书源或添加 OPDS / 自定义书源。</div>` : '';
   }
-  return `<div class="quick-search-chips">${searchable.map((s) =>
-    `<button type="button" class="quick-chip" data-site-search="${esc(s.id)}" data-q="${esc(query)}">${IC.search}<span>${esc(s.name)}</span></button>`
+  return `<div class="quick-search-chips">${usable.map((s) =>
+    `<button type="button" class="quick-chip" data-site-search="${esc(s.id)}" data-q="${esc(query)}">${isDirectSite(s) ? IC.search : IC.ext}<span>${esc(s.name)}</span></button>`
   ).join('')}</div>`;
 }
 
@@ -495,7 +665,210 @@ function renderBookDetail() {
     </details>`;
 }
 
-/* ---------------- 网络资源站视图 ---------------- */
+/* ---------------- 站内挑书 & 书源管理 ---------------- */
+function setSiteMode(mode) {
+  S.siteMode = mode;
+  $$('#siteModeTabs button').forEach((b) => b.classList.toggle('active', b.dataset.smode === mode));
+  $('#discoverPane').classList.toggle('hidden', mode !== 'discover');
+  $('#manageSitesPane').classList.toggle('hidden', mode !== 'manage');
+}
+
+function renderDiscover() {
+  $('#siteCountBadge').textContent = S.lib ? `(${S.sites.length})` : '';
+  const chipBar = $('#discoverSourceBar');
+  const statusEl = $('#discoverStatuses');
+  const listEl = $('#discoverList');
+
+  if (!S.lib) {
+    chipBar.innerHTML = '';
+    statusEl.innerHTML = '';
+    listEl.innerHTML = `<li class="empty-state">
+      <div class="empty-icon">${IC.globe}</div>
+      <h3>请先连接书库</h3>
+      <p>连接你的远端书库后，就能在软件内直接搜书挑书、一键入库并同步到 GitHub。</p>
+      <button class="btn primary" data-go="library">前往连接书库</button>
+    </li>`;
+    return;
+  }
+
+  const directSites = S.sites.filter(isDirectSite);
+  if (S.discoverSiteId && !directSites.some((s) => s.id === S.discoverSiteId)) S.discoverSiteId = '';
+
+  chipBar.innerHTML = directSites.length ? [
+    `<button type="button" class="source-chip ${!S.discoverSiteId ? 'active' : ''}" data-dsite="">全部直连源 <span class="chip-sub">${directSites.length}</span></button>`,
+    ...directSites.map((s) => `<button type="button" class="source-chip ${S.discoverSiteId === s.id ? 'active' : ''}" data-dsite="${esc(s.id)}">${esc(s.name)}${isBrowsableSite(s) ? ' <span class="chip-sub">可逛/直下</span>' : ''}</button>`),
+  ].join('') : '';
+
+  statusEl.innerHTML = S.discoverStatuses.map((st) =>
+    st.ok
+      ? `<span class="badge ${st.count ? 'ok' : ''}">${esc(st.name)} · ${st.count} 本</span>`
+      : `<span class="badge warn" title="${esc(st.error || '')}">${esc(st.name)} · ${esc((st.error || '不可用').slice(0, 26))}</span>`
+  ).join('');
+
+  if (S.discoverLoading) {
+    listEl.innerHTML = `<li class="loading-state"><div class="spinner"></div><div>正在从书源检索书籍…</div></li>`;
+    return;
+  }
+
+  if (!directSites.length) {
+    listEl.innerHTML = `<li class="empty-state">
+      <div class="empty-icon">${IC.sparkles}</div>
+      <h3>还没有启用站内直连书源</h3>
+      <p>一键导入内置书源（纵横中文网、晋江文学城、SF 轻小说、Gutenberg 公版电子书、维基文库），或者添加你的 OPDS / 自定义书源，就能直接在软件内搜书挑书。</p>
+      <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
+        <button class="btn primary" data-dact="enable-presets">${IC.sparkles}<span>一键启用内置书源</span></button>
+        <button class="btn" data-dact="add-opds">${IC.plus}<span>添加 OPDS / 自定义书源</span></button>
+      </div>
+    </li>`;
+    return;
+  }
+
+  if (!S.discoverResults.length) {
+    const hasBrowse = directSites.some(isBrowsableSite);
+    listEl.innerHTML = `<li class="empty-state">
+      <div class="empty-icon">${IC.search}</div>
+      <h3>${S.discoverTouched ? '没有检索到匹配的书' : '在软件内直接挑书'}</h3>
+      <p>${S.discoverTouched ? '换个关键词试试，或切换到其他书源。' : '在上方输入书名或作者即可并发搜书；也可以点「逛书单」直接浏览公版电子书库与 OPDS 书库并一键下载 EPUB/TXT。'}</p>
+      ${hasBrowse ? `<button class="btn primary" data-dact="browse-now">${IC.bookOpen}<span>立刻逛公版 / OPDS 书单</span></button>` : ''}
+    </li>`;
+    return;
+  }
+
+  listEl.innerHTML = S.discoverResults.map((it, idx) => {
+    const fmt = it.downloads[0] ? it.downloads[0].format.toUpperCase() : '原站';
+    const tone = hashTone(it.title + it.sourceId);
+    const dl0 = it.downloads[0] || null;
+    let mainBtn = '';
+    let secBtn = '';
+    if (it.existingBookId && it.existingHasFile) {
+      mainBtn = `<button class="btn primary sm" data-dact="read-book" data-bid="${esc(it.existingBookId)}">${IC.bookOpen}<span>立即阅读</span></button>`;
+      secBtn = `<button class="btn ghost sm" data-dact="goto-book" data-bid="${esc(it.existingBookId)}">在书库查看</button>`;
+    } else if (dl0) {
+      mainBtn = `<button class="btn accent sm" data-dact="pick-dl" data-idx="${idx}">${IC.upload}<span>${it.existingBookId ? `补充下载 ${dl0.label}` : `下载入库 (${dl0.label})`}</span></button>`;
+      if (!it.existingBookId) secBtn = `<button class="btn sm" data-dact="pick" data-idx="${idx}">仅收书目</button>`;
+      else secBtn = `<button class="btn ghost sm" data-dact="goto-book" data-bid="${esc(it.existingBookId)}">已在书库</button>`;
+    } else if (it.existingBookId) {
+      mainBtn = `<button class="btn sm" data-dact="goto-book" data-bid="${esc(it.existingBookId)}">${IC.check}<span>已在书库 · 查看</span></button>`;
+    } else {
+      mainBtn = `<button class="btn primary sm" data-dact="pick" data-idx="${idx}">${IC.plus}<span>加入书库</span></button>`;
+    }
+
+    return `<li class="pick-card" data-idx="${idx}">
+      <div class="pick-top" data-dact="preview" data-idx="${idx}">
+        <div class="book-cover tone-${tone}" aria-hidden="true">
+          <span class="cover-glyph">${esc(firstGlyph(it.title))}</span>
+          <span class="cover-fmt">${esc(fmt)}</span>
+        </div>
+        <div class="pick-meta">
+          <div class="pick-title">${esc(it.title)}</div>
+          <div class="pick-author">${esc(it.author || '佚名')}${it.status ? ' · ' + esc(it.status) : ''}</div>
+          <div class="pick-tags">
+            <span class="badge accent">${esc(it.sourceName)}</span>
+            ${it.downloads.map((d) => `<span class="badge ok">${esc(d.label)} 可下载</span>`).join('')}
+            ${it.tags.slice(0, 2).map((t) => `<span class="badge">${esc(t)}</span>`).join('')}
+          </div>
+        </div>
+      </div>
+      ${it.summary ? `<div class="pick-summary">${esc(it.summary)}</div>` : ''}
+      <div class="pick-actions">
+        ${mainBtn}
+        ${secBtn}
+        <span class="spacer"></span>
+        ${it.url ? `<button class="icon-btn sm" data-dact="open-ext" data-url="${esc(it.url)}" title="在浏览器查看原页">${IC.ext}</button>` : ''}
+      </div>
+    </li>`;
+  }).join('');
+}
+
+async function runDiscover(query, siteId) {
+  if (!S.lib) { toast('请先连接书库', true); return; }
+  const q = String(query ?? $('#siteQuery').value).trim();
+  const sid = siteId !== undefined ? siteId : S.discoverSiteId;
+  S.discoverSiteId = sid;
+  S.discoverLoading = true;
+  S.discoverTouched = true;
+  renderDiscover();
+  $('#discoverSearchBtn').disabled = true;
+  try {
+    const params = new URLSearchParams();
+    if (q) params.set('q', q);
+    if (sid) params.set('siteId', sid);
+    const data = await api('/api/discover/search?' + params.toString());
+    S.discoverResults = data.results || [];
+    S.discoverStatuses = data.statuses || [];
+  } finally {
+    S.discoverLoading = false;
+    $('#discoverSearchBtn').disabled = false;
+    renderDiscover();
+  }
+}
+
+async function pickResult(idx, withDownload, btnEl) {
+  const it = S.discoverResults[idx];
+  if (!it) return;
+  const dl = withDownload ? it.downloads[0] : null;
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = dl ? `正在下载 ${dl.label}…` : '加入中…';
+  }
+  try {
+    const r = await api('/api/discover/pick', {
+      body: {
+        sourceId: it.sourceId,
+        sourceName: it.sourceName,
+        sourceKind: it.sourceKind,
+        title: it.title,
+        author: it.author,
+        status: it.status,
+        tags: it.tags,
+        summary: it.summary,
+        url: it.url,
+        existingBookId: it.existingBookId,
+        ...(dl ? { downloadUrl: dl.url, downloadFormat: dl.format } : {}),
+      },
+    });
+    setLibrary(r.library);
+    // 原地更新结果卡片状态，不打断连续挑书
+    for (const row of S.discoverResults) {
+      if (row.title === it.title && (row.author || '') === (it.author || '')) {
+        row.existingBookId = r.book.id;
+        row.existingHasFile = !!(r.book.file && r.book.fileExists);
+      }
+    }
+    renderAll();
+    toast(r.downloaded ? `《${r.book.title}》正文已下载并入库，可直接阅读！` : `《${r.book.title}》已加入书库`);
+  } catch (e) {
+    renderDiscover();
+    throw e;
+  }
+}
+
+function previewResult(idx) {
+  const it = S.discoverResults[idx];
+  if (!it) return;
+  const dl0 = it.downloads[0];
+  const html = `
+    <div style="display:flex;gap:14px;align-items:flex-start;margin-bottom:14px">
+      <div class="book-cover lg tone-${hashTone(it.title + it.sourceId)}">
+        <span class="cover-glyph">${esc(firstGlyph(it.title))}</span>
+        <span class="cover-fmt">${esc(dl0 ? dl0.label : '原站')}</span>
+      </div>
+      <div style="min-width:0;flex:1">
+        <div style="font-size:18px;font-weight:650;margin-bottom:4px">${esc(it.title)}</div>
+        <div class="muted" style="font-size:13px;margin-bottom:8px">${esc(it.author || '佚名')}${it.status ? ' · ' + esc(it.status) : ''} · 来源：${esc(it.sourceName)}</div>
+        <div class="pick-tags">${it.tags.map((t) => `<span class="badge">${esc(t)}</span>`).join('')}</div>
+      </div>
+    </div>
+    ${it.summary ? `<div class="pre" style="font-size:13.5px;color:var(--text-2);margin-bottom:12px">${esc(it.summary)}</div>` : '<div class="muted" style="margin-bottom:12px">暂无简介</div>'}
+    ${it.downloads.length ? `<div class="muted" style="font-size:12.5px">可用直链：${it.downloads.map((d) => esc(d.label)).join(' / ')}</div>` : ''}`;
+  const okText = it.existingBookId && it.existingHasFile ? '立即阅读' : (dl0 ? `下载入库 (${dl0.label})` : (it.existingBookId ? '去书库查看' : '加入书库'));
+  openForm('书目预览', html, async () => {
+    if (it.existingBookId && it.existingHasFile) await openBook(it.existingBookId);
+    else if (it.existingBookId && !dl0) { S.selBook = it.existingBookId; switchView('library'); renderBooks(); renderBookDetail(); }
+    else await pickResult(idx, !!dl0);
+  }, okText, dl0 && !it.existingHasFile ? 'accent' : 'primary');
+}
+
 function visibleSites() {
   return S.sites.filter((s) => S.siteKind === 'all' || s.kind === S.siteKind);
 }
@@ -506,66 +879,115 @@ function renderSites() {
     el.innerHTML = `<li class="empty-state">
       <div class="empty-icon">${IC.globe}</div>
       <h3>请先连接书库</h3>
-      <p>资源站清单保存在你的远端书库 <code>sites.json</code> 中，连接书库后即可维护并多端同步。</p>
+      <p>书源清单保存在你的远端书库 <code>sites.json</code> 中，连接书库后即可维护并多端同步。</p>
       <button class="btn primary" data-go="library">前往连接书库</button>
     </li>`;
     return;
   }
   const list = visibleSites();
-  const q = $('#siteQuery').value.trim();
   if (!list.length) {
     el.innerHTML = `<li class="empty-state">
       <div class="empty-icon">${IC.globe}</div>
-      <h3>${S.sites.length ? '该分类下暂无资源站' : '还没有配置网络资源站'}</h3>
-      <p>${S.sites.length ? '切换到「全部」或添加一个新的站点。' : '点击「导入常用原站」一键加入番茄、起点、晋江等常用平台，或手动添加你自己的电子书资源站。'}</p>
+      <h3>${S.sites.length ? '该分类下暂无书源' : '还没有配置书源'}</h3>
+      <p>点上方「导入内置书源」一键接入纵横、晋江、SF 轻小说、Gutenberg 公版电子书等，或添加你的 OPDS / 自定义规则书源。</p>
     </li>`;
     return;
   }
   el.innerHTML = list.map((s) => {
     const tone = hashTone(s.id + s.name);
     const badgeCls = SITE_KIND_BADGE[s.kind] || '';
+    const direct = isDirectSite(s);
     return `<li class="site-card" data-sid="${esc(s.id)}">
       <div class="site-card-top">
         <div class="site-avatar tone-${tone}">${esc(firstGlyph(s.name))}</div>
         <div style="min-width:0;flex:1">
           <div class="site-card-title">${esc(s.name)} <span class="badge ${badgeCls}">${esc(s.kind)}</span></div>
-          <div class="site-card-host">${esc(hostOf(s.homeUrl || s.searchUrl))}</div>
+          <div class="site-card-host"><span class="badge ${direct ? 'ok' : ''}" style="margin-right:4px">${esc(DRIVER_LABELS[s.driver] || s.driver || '外链导航')}</span>${esc(hostOf(s.feedUrl || s.homeUrl || s.searchUrl))}</div>
         </div>
       </div>
-      <div class="site-card-note">${esc(s.note || (s.searchUrl ? '支持输入书名一键跳转搜索' : '仅配置了站点首页入口'))}</div>
+      <div class="site-card-note">${esc(s.note || (direct ? '支持在软件内直接搜书挑书' : '外部浏览器快捷入口'))}</div>
       <div class="site-card-actions">
-        ${s.searchUrl ? `<button class="btn primary sm" data-sact="search">${IC.search}<span>${q ? `搜「${esc(q.slice(0, 8))}${q.length > 8 ? '…' : ''}」` : '搜索'}</span></button>` : ''}
-        ${s.homeUrl ? `<button class="btn sm" data-sact="home">${IC.ext}<span>首页</span></button>` : ''}
+        ${direct ? `<button class="btn primary sm" data-sact="discover">${IC.search}<span>站内挑书</span></button>` : (s.searchUrl ? `<button class="btn sm" data-sact="search">${IC.ext}<span>外部搜索</span></button>` : '')}
+        ${s.homeUrl ? `<button class="btn ghost sm" data-sact="home">${IC.ext}<span>首页</span></button>` : ''}
         <span class="spacer"></span>
-        <button class="icon-btn sm" data-sact="edit" title="编辑站点">${IC.edit}</button>
-        <button class="icon-btn sm" data-sact="del" title="删除站点">${IC.trash}</button>
+        <button class="icon-btn sm" data-sact="edit" title="编辑书源">${IC.edit}</button>
+        <button class="icon-btn sm" data-sact="del" title="删除书源">${IC.trash}</button>
       </div>
     </li>`;
   }).join('');
 }
 
 function editSite(site) {
-  site = site || { kind: '资源站' };
-  openForm(site.id ? '编辑网络资源站' : '添加网络资源站', `
-    <label>站点名称 *</label><input type="text" name="name" required value="${esc(site.name || '')}" placeholder="例如：番茄小说 / 某电子书资源站">
-    <label>分类</label><select name="kind">${['正版原站', '资源站', '电子书库', '书评社区'].map((k) => `<option ${site.kind === k ? 'selected' : ''} value="${k}">${k}</option>`).join('')}</select>
-    <label>站点首页链接</label><input type="text" name="homeUrl" value="${esc(site.homeUrl || '')}" placeholder="https://example.com/">
-    <label>搜索模板链接（用 {q} 代表书名/关键词，可选）</label><input type="text" name="searchUrl" value="${esc(site.searchUrl || '')}" placeholder="https://example.com/search?q={q}">
-    <label>备注</label><input type="text" name="note" value="${esc(site.note || '')}" placeholder="例如：西幻多、可找精排 EPUB">`,
+  site = site || { kind: '电子书库', driver: 'opds' };
+  const ruleText = site.rule ? JSON.stringify(site.rule, null, 2) : '';
+  openForm(site.id ? '编辑书源' : '添加书源', `
+    <div class="form-grid-2">
+      <div><label>站点名称 *</label><input type="text" name="name" required value="${esc(site.name || '')}" placeholder="如：我的 Calibre / 某电子书库"></div>
+      <div><label>分类</label><select name="kind">${['电子书库', '正版原站', '资源站', '书评社区'].map((k) => `<option ${site.kind === k ? 'selected' : ''} value="${k}">${k}</option>`).join('')}</select></div>
+    </div>
+    <label>站内解析驱动</label>
+    <select name="driver">${[
+      ['opds', 'OPDS 1.2 / 2.0 电子书库（Calibre-Web / Kavita / Komga，可逛书单并直下 EPUB/TXT）'],
+      ['json', '自定义 JSON 接口（配置提取规则，站内直接出书卡）'],
+      ['html', '自定义 HTML 规则（正则解析页面，站内直接出书卡）'],
+      ['gutendex', '内置：Project Gutenberg 公版电子书库'],
+      ['zongheng', '内置：纵横中文网'],
+      ['jjwxc', '内置：晋江文学城'],
+      ['sfacg', '内置：SF轻小说'],
+      ['wikisource', '内置：中文维基文库'],
+      ['link', '仅外链书签（外部浏览器打开）'],
+    ].map(([v, t]) => `<option ${(site.driver || 'link') === v ? 'selected' : ''} value="${v}">${t}</option>`).join('')}</select>
+    <label>OPDS / 书单 Feed 地址（OPDS 或支持直接逛书单时填）</label>
+    <input type="text" name="feedUrl" value="${esc(site.feedUrl || '')}" placeholder="https://my-calibre.example.com/opds">
+    <label>搜索接口 / 搜索页模板（用 {q} 表示搜索词）</label>
+    <input type="text" name="searchUrl" value="${esc(site.searchUrl || '')}" placeholder="https://example.com/api/search?q={q}">
+    <label>站点首页链接（可选）</label>
+    <input type="text" name="homeUrl" value="${esc(site.homeUrl || '')}" placeholder="https://example.com/">
+    <label>解析规则 / 请求头 JSON（自定义 JSON、HTML 或需要认证头的 OPDS 时填写，可选）</label>
+    <textarea name="rule" rows="4" placeholder='JSON示例：{"listPath":"data.list","title":"name","author":"author","url":"url","downloadUrl":"epub"}&#10;OPDS认证示例：{"headers":{"Authorization":"Basic ..."}}'>${esc(ruleText)}</textarea>
+    <label>备注</label><input type="text" name="note" value="${esc(site.note || '')}" placeholder="可选说明">`,
   async (fd) => {
+    const rawRule = String(fd.get('rule') || '').trim();
+    let rule = null;
+    if (rawRule) {
+      try { rule = JSON.parse(rawRule); } catch (e) { throw new Error('解析规则不是有效的 JSON：' + e.message); }
+    }
     const payload = {
       id: site.id || undefined,
       name: fd.get('name'),
       kind: fd.get('kind'),
-      homeUrl: fd.get('homeUrl'),
+      driver: fd.get('driver'),
+      feedUrl: fd.get('feedUrl'),
       searchUrl: fd.get('searchUrl'),
+      homeUrl: fd.get('homeUrl'),
+      rule,
       note: fd.get('note'),
     };
     const r = await api('/api/sites/save', { body: payload });
     setLibrary(r.library);
     renderAll();
-    toast(`已保存资源站「${r.site.name}」`);
+    toast(`已保存书源「${r.site.name}」`);
   });
+}
+
+function importSitesJsonModal() {
+  openForm('导入书源 JSON', `
+    <label>粘贴单条或多条书源 JSON（自动合并写入 sites.json）</label>
+    <textarea name="json" rows="9" required placeholder='[
+  {
+    "name": "我的 Calibre OPDS",
+    "kind": "电子书库",
+    "driver": "opds",
+    "feedUrl": "https://your-opds.example.com/opds",
+    "searchUrl": "https://your-opds.example.com/opds/search/{q}"
+  }
+]'></textarea>`,
+  async (fd) => {
+    const r = await api('/api/sites/import-json', { body: { json: fd.get('json') } });
+    setLibrary(r.library);
+    renderAll();
+    toast(`已导入 ${r.total} 条书源配置`);
+  }, '导入');
 }
 
 /* ---------------- 现代弹窗（表单 / 确认 / 输入） ---------------- */
@@ -1056,6 +1478,10 @@ function switchView(v) {
   S.view = v;
   $$('#tabs button').forEach((b) => b.classList.toggle('active', b.dataset.view === v));
   $$('.view').forEach((el) => el.classList.toggle('hidden', el.id !== 'view-' + v));
+  // 首次切入「挑书」且已有可逛书单源时，自动载入首批书单直接可挑
+  if (v === 'sites' && S.lib && !S.discoverTouched && !S.discoverLoading && S.sites.some(isBrowsableSite)) {
+    runDiscover('', S.discoverSiteId).catch((e) => toast(e.message, true));
+  }
 }
 
 function renderSettingsExtra() {
@@ -1107,7 +1533,7 @@ function renderSettingsExtra() {
 async function openLibrary(p, init) {
   const r = await api('/api/library/open', { body: { path: p, init } });
   S.settings = r.settings;
-  S.selBook = null; S.selFind = null; S.knownKeys = null;
+  S.selBook = null; S.selFind = null; S.knownKeys = null; resetDiscover();
   setLibrary(r.library);
   renderAll();
   switchView('library');
@@ -1125,6 +1551,13 @@ function setFilter(val) {
 async function searchOnSite(siteId, query) {
   const site = S.sites.find((s) => s.id === siteId);
   if (!site) return;
+  if (isDirectSite(site)) {
+    switchView('sites');
+    setSiteMode('discover');
+    $('#siteQuery').value = query || '';
+    await runDiscover(query || '', site.id);
+    return;
+  }
   const url = buildSearchUrl(site, query);
   if (!url) { toast('该站点未配置有效链接', true); return; }
   await openUrl(url);
@@ -1138,6 +1571,11 @@ function bind() {
   $('#libPill').onclick = () => switchView('settings');
   $('#rescanBtn').onclick = guard(syncPullOrScan);
   $('#syncPushBtn').onclick = guard(syncPush);
+  $('#appUpdateBtn').onclick = () => showUpdateModal();
+  $('#checkUpdateBtn').onclick = guard(() => checkAppUpdate(false));
+  $('#applyUpdateBtn').onclick = guard(applyAppUpdate);
+  $('#setAutoCheck').onchange = (e) => updateSettings({ autoCheckUpdate: e.target.checked });
+  $('#setAutoApply').onchange = (e) => updateSettings({ autoApplyUpdate: e.target.checked });
   const toggleTheme = () => updateSettings({ theme: S.settings.theme === 'dark' ? 'light' : 'dark' });
   $('#themeBtn').onclick = toggleTheme;
   $('#rTheme').onclick = toggleTheme;
@@ -1203,27 +1641,57 @@ function bind() {
     else if (act === 'open') await openUrl(b.sources[Number(btn.dataset.i)].url);
   });
 
-  // 网络资源站视图
-  $('#newSiteBtn').onclick = () => S.lib ? editSite(null) : toast('请先连接书库', true);
-  $('#presetSitesBtn').onclick = guard(async () => {
+  // 站内挑书 & 书源管理
+  $('#siteModeTabs').onclick = (e) => { const b = e.target.closest('[data-smode]'); if (b) setSiteMode(b.dataset.smode); };
+  $('#discoverForm').onsubmit = guard(async (e) => {
+    e.preventDefault();
+    await runDiscover($('#siteQuery').value, S.discoverSiteId);
+  });
+  $('#discoverBrowseBtn').onclick = guard(async () => {
+    $('#siteQuery').value = '';
+    const browsable = S.sites.filter(isBrowsableSite);
+    if (!browsable.length) { toast('当前没有支持直接逛书单的源，请先导入内置书源或添加 OPDS 书库', true); return; }
+    const sid = S.discoverSiteId && browsable.some((s) => s.id === S.discoverSiteId) ? S.discoverSiteId : '';
+    await runDiscover('', sid);
+  });
+  $('#discoverSourceBar').onclick = guard(async (e) => {
+    const c = e.target.closest('[data-dsite]');
+    if (!c) return;
+    S.discoverSiteId = c.dataset.dsite;
+    renderDiscover();
+    const q = $('#siteQuery').value.trim();
+    const site = S.sites.find((s) => s.id === S.discoverSiteId);
+    if (q || !S.discoverSiteId || isBrowsableSite(site)) await runDiscover(q, S.discoverSiteId);
+  });
+  const enableBuiltinPresets = async (andBrowse) => {
     if (!S.lib) { toast('请先连接书库', true); return; }
     const r = await api('/api/sites/presets', { body: {} });
     setLibrary(r.library);
     renderAll();
-    toast(r.added > 0 ? `已导入 ${r.added} 个常用中文小说原站` : '常用原站已在列表中');
+    const msg = r.added || r.upgraded ? `已启用内置书源（新增 ${r.added} 个${r.upgraded ? `，升级 ${r.upgraded} 个为站内直连` : ''}）` : '内置书源均已就绪';
+    toast(msg);
+    if (andBrowse) await runDiscover('', '');
+  };
+  $('#discoverList').onclick = guard(async (e) => {
+    const go = e.target.closest('[data-go]');
+    if (go) { switchView(go.dataset.go); return; }
+    const actEl = e.target.closest('[data-dact]');
+    if (!actEl) return;
+    const act = actEl.dataset.dact;
+    if (act === 'enable-presets') await enableBuiltinPresets(true);
+    else if (act === 'add-opds') { setSiteMode('manage'); editSite({ kind: '电子书库', driver: 'opds' }); }
+    else if (act === 'browse-now') await runDiscover('', '');
+    else if (act === 'pick') await pickResult(Number(actEl.dataset.idx), false, actEl);
+    else if (act === 'pick-dl') await pickResult(Number(actEl.dataset.idx), true, actEl);
+    else if (act === 'preview') previewResult(Number(actEl.dataset.idx));
+    else if (act === 'read-book') await openBook(actEl.dataset.bid);
+    else if (act === 'goto-book') { S.selBook = actEl.dataset.bid; switchView('library'); renderBooks(); renderBookDetail(); }
+    else if (act === 'open-ext') await openUrl(actEl.dataset.url);
   });
-  $('#siteQuery').oninput = renderSites;
-  const doSearchAllSites = guard(async () => {
-    const q = $('#siteQuery').value.trim();
-    if (!q) { toast('请先输入想搜的书名或作者', true); $('#siteQuery').focus(); return; }
-    const targets = visibleSites().filter((s) => s.searchUrl);
-    if (!targets.length) { toast('当前筛选下没有配置搜索模板的站点', true); return; }
-    const batch = targets.slice(0, 5);
-    for (const s of batch) await openUrl(buildSearchUrl(s, q));
-    toast(targets.length > 5 ? `已打开前 5 个资源站搜索「${q}」` : `已在 ${batch.length} 个资源站打开「${q}」搜索`);
-  });
-  $('#searchAllSitesBtn').onclick = doSearchAllSites;
-  $('#siteQuery').onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); doSearchAllSites(); } };
+
+  $('#newSiteBtn').onclick = () => S.lib ? editSite(null) : toast('请先连接书库', true);
+  $('#presetSitesBtn').onclick = guard(() => enableBuiltinPresets(false));
+  $('#importSitesJsonBtn').onclick = () => S.lib ? importSitesJsonModal() : toast('请先连接书库', true);
   $('#siteKindGroup').onclick = (e) => {
     const b = e.target.closest('[data-kind]');
     if (!b) return;
@@ -1241,10 +1709,16 @@ function bind() {
     if (!site) return;
     const act = btn.dataset.sact;
     if (act === 'home') await openUrl(site.homeUrl);
-    else if (act === 'search') await searchOnSite(site.id, $('#siteQuery').value.trim());
+    else if (act === 'discover') {
+      setSiteMode('discover');
+      S.discoverSiteId = site.id;
+      renderDiscover();
+      if (isBrowsableSite(site) || $('#siteQuery').value.trim()) await runDiscover($('#siteQuery').value.trim(), site.id);
+      else $('#siteQuery').focus();
+    } else if (act === 'search') await searchOnSite(site.id, $('#siteQuery').value.trim());
     else if (act === 'edit') editSite(site);
     else if (act === 'del') {
-      const ok = await openConfirm('删除资源站', `确定删除「${site.name}」吗？`, '删除只会从 sites.json 移除该站点条目，不影响已有书目里的原站链接。', '删除', 'danger');
+      const ok = await openConfirm('删除书源', `确定删除「${site.name}」吗？`, '删除只会从 sites.json 移除该书源，不影响已有书目。', '删除', 'danger');
       if (!ok) return;
       const r = await api('/api/sites/delete', { body: { id: site.id } });
       setLibrary(r.library);
@@ -1414,11 +1888,16 @@ async function boot() {
   S.settings = st.settings;
   S.dataDir = st.dataDir;
   S.hasSample = !!st.hasSample;
+  S.bootId = st.bootId || '';
+  S.appUpdate = st.appInfo || null;
   applySettings();
   setLibrary(st.library);
   renderAll();
   if (!st.library && st.settings.libraryPath) {
     toast(`上次的书库不可用：${st.libraryError}`, true);
+  }
+  if (S.settings.autoCheckUpdate !== false && S.appUpdate && S.appUpdate.supported) {
+    setTimeout(() => { checkAppUpdate(true); }, 1200);
   }
 }
 

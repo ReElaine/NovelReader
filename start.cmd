@@ -8,5 +8,13 @@ if errorlevel 1 (
   exit /b 1
 )
 title NovelReader
-node app\server.js --open %*
+set "OPEN_ARG=--open"
+:run
+node app\server.js %OPEN_ARG% --managed-restart %*
+if "%ERRORLEVEL%"=="75" (
+  echo.
+  echo [NovelReader] 正在应用更新并自动重启...
+  set "OPEN_ARG="
+  goto run
+)
 if errorlevel 1 pause

@@ -3,17 +3,22 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
 const { Store } = require('./lib/store');
 const { Library, isLibrary, initLibrary, formatOf, normRel } = require('./lib/library');
 const git = require('./lib/git');
+const sources = require('./lib/sources');
+const updater = require('./lib/updater');
 const txt = require('./lib/txt');
 const epub = require('./lib/epub');
 const finder = require('./lib/finder');
 const { str, today, sanitizeFilename } = require('./lib/util');
 
+const APP_ROOT = path.resolve(__dirname, '..');
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const SAMPLE_DIR = path.resolve(__dirname, '..', 'sample-library');
+const RESTART_EXIT_CODE = 75;
 const DEFAULT_PORT = 17890;
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.xhtml': 'application/xhtml+xml; charset=utf-8', '.htm': 'text/html; charset=utf-8',
@@ -79,6 +84,8 @@ function pickFolder() {
 function createApp(opts = {}) {
   const store = new Store(opts.dataDir);
   if (opts.libraryPath) store.saveSettings({ libraryPath: path.resolve(opts.libraryPath) });
+  const appRoot = path.resolve(opts.appRoot || APP_ROOT);
+  const bootId = crypto.randomBytes(6).toString('hex');
   let lib = null;
   let lastScan = null;
   const epubCache = new Map();
@@ -134,13 +141,29 @@ function createApp(opts = {}) {
   }
 
   const routes = {
-    'GET /api/ping': () => ({ app: 'novelreader' }),
+    'GET /api/ping': () => ({ app: 'novelreader', bootId, version: updater.readVersion(appRoot) }),
 
     'GET /api/state': async () => {
       let library = null;
       let libraryError = null;
       try { library = await scanPayload(); } catch (e) { libraryError = e.message; }
-      return { settings: store.settings, dataDir: store.dir, library, libraryError, hasSample: isLibrary(SAMPLE_DIR) };
+      const appInfo = await updater.getInfo(appRoot);
+      return { settings: store.settings, dataDir: store.dir, library, libraryError, hasSample: isLibrary(SAMPLE_DIR), bootId, appInfo };
+    },
+
+    'GET /api/app/update/info': async () => updater.getInfo(appRoot),
+
+    'GET /api/app/update/check': async () => updater.checkUpdate(appRoot),
+
+    'POST /api/app/update/apply': async () => {
+      const res = await updater.applyUpdate(appRoot);
+      const willRestart = !!(res.updated && typeof opts.onRestart === 'function');
+      if (willRestart) {
+        setTimeout(() => {
+          try { opts.onRestart(); } catch (e) { console.error(e); }
+        }, 280);
+      }
+      return { ...res, restarting: willRestart };
     },
 
     'POST /api/settings': ({ body }) => ({ settings: store.saveSettings(body || {}) }),
@@ -286,7 +309,98 @@ function createApp(opts = {}) {
 
     'POST /api/sites/presets': async () => {
       const res = getLib().importPresetSites();
-      return { added: res.added, library: await scanPayload() };
+      return { added: res.added, upgraded: res.upgraded, library: await scanPayload() };
+    },
+
+    'POST /api/sites/import-json': async ({ body }) => {
+      let res;
+      try {
+        res = getLib().importSitesJson(body && body.json);
+      } catch (e) {
+        throw httpError(400, '书源 JSON 格式错误：' + e.message);
+      }
+      return { added: res.added, total: res.total, library: await scanPayload() };
+    },
+
+    'GET /api/discover/search': async ({ q }) => {
+      const l = getLib();
+      const scan = l.scan();
+      const query = str(q.get('q'));
+      const siteId = str(q.get('siteId'));
+      const data = await sources.searchSites(scan.sites, query, siteId || undefined);
+      const normKey = (t, a) => `${str(t)}|${str(a)}`.replace(/\s+/g, '').toLowerCase();
+      const byKey = new Map();
+      const byTitle = new Map();
+      for (const b of scan.books) {
+        if (!b.id) continue;
+        byKey.set(normKey(b.title, b.author), b);
+        const tk = str(b.title).replace(/\s+/g, '').toLowerCase();
+        if (!byTitle.has(tk)) byTitle.set(tk, b);
+      }
+      const results = data.results.map((it) => {
+        const hit = byKey.get(normKey(it.title, it.author)) || byTitle.get(str(it.title).replace(/\s+/g, '').toLowerCase());
+        return {
+          ...it,
+          existingBookId: hit ? hit.id : null,
+          existingHasFile: !!(hit && hit.file && hit.fileExists),
+        };
+      });
+      return { query, results, statuses: data.statuses };
+    },
+
+    'POST /api/discover/pick': async ({ body }) => {
+      const l = getLib();
+      const title = str(body && body.title);
+      if (!title) throw httpError(400, '缺少书名');
+      const author = str(body && body.author);
+      const url = str(body && body.url);
+      const sourceName = str(body && body.sourceName);
+      const sourceKind = str(body && body.sourceKind);
+      const downloadUrl = str(body && body.downloadUrl);
+      const downloadFormat = str(body && body.downloadFormat) || 'epub';
+      const sourceId = str(body && body.sourceId);
+
+      // 若书库已有同名同作者书目，合并入口而不重复建书
+      const scan = l.scan();
+      let existing = body.existingBookId ? l.getBook(str(body.existingBookId)) : null;
+      if (!existing) {
+        const k = `${title}|${author}`.replace(/\s+/g, '').toLowerCase();
+        existing = scan.books.find((b) => b.id && `${b.title}|${b.author}`.replace(/\s+/g, '').toLowerCase() === k) || null;
+      }
+
+      const incomingSource = url ? [{ platform: sourceName, url, ...(sourceKind ? { kind: sourceKind } : {}) }] : [];
+      let book;
+      if (existing) {
+        const mergedSources = [...(existing.sources || []), ...incomingSource];
+        const mergedTags = [...new Set([...(existing.tags || []), ...(Array.isArray(body.tags) ? body.tags : [])])];
+        book = l.saveBook({
+          id: existing.id,
+          sources: mergedSources,
+          tags: mergedTags,
+          summary: existing.summary || str(body.summary),
+          status: existing.status || str(body.status),
+        });
+      } else {
+        book = l.saveBook({
+          title,
+          author,
+          status: str(body.status),
+          tags: Array.isArray(body.tags) ? body.tags : [],
+          summary: str(body.summary),
+          sources: incomingSource,
+        });
+      }
+
+      let downloaded = false;
+      if (downloadUrl) {
+        const site = sourceId ? scan.sites.find((s) => s.id === sourceId) : null;
+        const headers = (site && site.rule && site.rule.headers && typeof site.rule.headers === 'object') ? site.rule.headers : {};
+        const file = await sources.downloadEbook(downloadUrl, downloadFormat, headers);
+        book = l.importFile(book.id, `${book.title}${file.ext}`, file.buf, !!book.file);
+        downloaded = true;
+      }
+
+      return { book, downloaded, existed: !!existing, library: await scanPayload() };
     },
 
     'POST /api/progress': ({ body }) => {
@@ -429,10 +543,11 @@ function ping(port) {
 }
 
 function parseArgs(argv) {
-  const a = { open: false, port: DEFAULT_PORT };
+  const a = { open: false, managedRestart: false, port: DEFAULT_PORT };
   for (let i = 0; i < argv.length; i++) {
     const k = argv[i];
     if (k === '--open') a.open = true;
+    else if (k === '--managed-restart') a.managedRestart = true;
     else if (k === '--port') a.port = Number(argv[++i]);
     else if (k === '--data') a.dataDir = argv[++i];
     else if (k === '--library') a.libraryPath = argv[++i];
@@ -441,15 +556,40 @@ function parseArgs(argv) {
 }
 
 async function main() {
-  const args = parseArgs(process.argv.slice(2));
+  const rawArgv = process.argv.slice(2);
+  const args = parseArgs(rawArgv);
   if (await ping(args.port)) {
     const url = `http://127.0.0.1:${args.port}/`;
     console.log(`NovelReader 已在运行：${url}`);
     if (args.open) openWindow(url);
     return;
   }
-  const app = createApp({ dataDir: args.dataDir, libraryPath: args.libraryPath });
-  const server = http.createServer(app.handler);
+  let server;
+  let restarting = false;
+  const triggerRestart = () => {
+    if (restarting) return;
+    restarting = true;
+    console.log('正在重启 NovelReader 以应用更新…');
+    const finish = () => {
+      if (args.managedRestart) {
+        process.exit(RESTART_EXIT_CODE);
+      } else {
+        const nextArgs = [__filename, ...rawArgv.filter((x) => x !== '--open')];
+        spawn(process.execPath, nextArgs, { cwd: APP_ROOT, detached: true, stdio: 'inherit' }).unref();
+        process.exit(0);
+      }
+    };
+    if (server) {
+      server.close(finish);
+      if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+      setTimeout(finish, 1500).unref();
+    } else {
+      finish();
+    }
+  };
+
+  const app = createApp({ dataDir: args.dataDir, libraryPath: args.libraryPath, onRestart: triggerRestart });
+  server = http.createServer(app.handler);
   server.on('error', (e) => {
     console.error(e.code === 'EADDRINUSE' ? `端口 ${args.port} 被其他程序占用，可用 --port 指定其他端口` : e);
     process.exit(1);

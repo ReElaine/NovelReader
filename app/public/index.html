@@ -23,7 +23,7 @@
 
       <nav id="tabs" class="segmented" aria-label="主导航">
         <button data-view="library" class="active">书库</button>
-        <button data-view="sites">资源站</button>
+        <button data-view="sites">挑书</button>
         <button data-view="find">找书<span id="findCountDot" class="tab-dot hidden"></span></button>
         <button data-view="settings">设置</button>
       </nav>
@@ -32,6 +32,10 @@
         <button id="libPill" class="lib-pill" title="查看或切换远端书库">
           <span id="libPillIcon"></span>
           <span id="libLabel">未连接书库</span>
+        </button>
+        <button id="appUpdateBtn" class="btn sm update-pill hidden" title="发现阅读器新版本，点击查看并一键更新">
+          <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
+          <span id="appUpdateLabel">新版本</span>
         </button>
         <button id="syncPushBtn" class="btn accent sm hidden" title="将书库改动提交并推送到远端仓库">
           <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m18 9-6-6-6 6"/><path d="M12 3v14"/><path d="M5 21h14"/></svg>
@@ -115,42 +119,61 @@
       </div>
     </section>
 
-    <!-- 网络资源站视图 -->
+    <!-- 站内挑书 & 书源管理视图 -->
     <section id="view-sites" class="view hidden">
       <div class="sites-wrap">
         <div class="sites-inner">
           <div class="sites-header">
             <div>
-              <h1>网络资源站</h1>
-              <p class="muted">维护你的正版原站、电子书库和资源站清单（随远端仓库同步），输入书名一键多站检索。</p>
+              <h1>站内挑书</h1>
+              <p class="muted">直接在阅读器内搜索与逛书源，看中一键加入书库或下载 EPUB/TXT 正文，无需跳转外部网页。</p>
             </div>
             <div class="sites-head-actions">
-              <button id="presetSitesBtn" class="btn">导入常用原站</button>
-              <button id="newSiteBtn" class="btn primary">
+              <div id="siteModeTabs" class="segmented sm">
+                <button type="button" data-smode="discover" class="active">挑书</button>
+                <button type="button" data-smode="manage">书源管理 <span id="siteCountBadge" class="muted"></span></button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 子模式 A：站内挑书（默认） -->
+          <div id="discoverPane">
+            <form id="discoverForm" class="site-search-bar">
+              <div class="search-wrap">
+                <svg class="ic search-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
+                </svg>
+                <input id="siteQuery" type="search" placeholder="输入书名、作者或关键词站内搜书；留空可直接逛公版 / OPDS 书单…">
+              </div>
+              <button type="submit" id="discoverSearchBtn" class="btn primary">站内搜书</button>
+              <button type="button" id="discoverBrowseBtn" class="btn">逛书单</button>
+            </form>
+
+            <div id="discoverSourceBar" class="source-chip-bar"></div>
+            <div id="discoverStatuses" class="discover-statuses"></div>
+            <ul id="discoverList" class="discover-grid"></ul>
+          </div>
+
+          <!-- 子模式 B：书源管理 -->
+          <div id="manageSitesPane" class="hidden">
+            <div class="site-search-bar">
+              <div id="siteKindGroup" class="pill-group" role="tablist" aria-label="站点类型筛选">
+                <button class="pill active" data-kind="all">全部</button>
+                <button class="pill" data-kind="正版原站">正版原站</button>
+                <button class="pill" data-kind="电子书库">电子书库</button>
+                <button class="pill" data-kind="资源站">资源站</button>
+                <button class="pill" data-kind="书评社区">书评社区</button>
+              </div>
+              <div class="spacer"></div>
+              <button id="presetSitesBtn" class="btn sm">导入内置书源</button>
+              <button id="importSitesJsonBtn" class="btn sm">导入书源 JSON</button>
+              <button id="newSiteBtn" class="btn primary sm">
                 <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
-                <span>添加资源站</span>
+                <span>添加书源</span>
               </button>
             </div>
+            <ul id="siteList" class="site-grid"></ul>
           </div>
-
-          <div class="site-search-bar">
-            <div class="search-wrap">
-              <svg class="ic search-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
-              </svg>
-              <input id="siteQuery" type="search" placeholder="输入书名或作者，回车或点下方站点即可跳转搜索…">
-            </div>
-            <div id="siteKindGroup" class="pill-group" role="tablist" aria-label="站点类型筛选">
-              <button class="pill active" data-kind="all">全部</button>
-              <button class="pill" data-kind="正版原站">正版原站</button>
-              <button class="pill" data-kind="资源站">资源站</button>
-              <button class="pill" data-kind="电子书库">电子书库</button>
-              <button class="pill" data-kind="书评社区">书评社区</button>
-            </div>
-            <button id="searchAllSitesBtn" class="btn accent">多站搜索</button>
-          </div>
-
-          <ul id="siteList" class="site-grid"></ul>
         </div>
       </div>
     </section>
@@ -296,6 +319,29 @@
             <div class="preview-tag">实时排版预览</div>
             <p>风从沙丘背面翻过来，带着细碎的星砂，在夜里闪着微光。她把地图摊在膝上，顺着褪色的墨线慢慢往前描。</p>
           </div>
+        </div>
+
+        <div class="setting-card">
+          <div class="setting-card-head">
+            <h2>软件更新</h2>
+            <span id="updateStatusBadge" class="badge">当前版本</span>
+          </div>
+          <div id="updateSummary" class="remote-summary"></div>
+          <div id="updateCommitsBox" class="update-commits hidden"></div>
+          <div class="sync-action-bar">
+            <button id="checkUpdateBtn" class="btn sm" type="button">检查更新</button>
+            <button id="applyUpdateBtn" class="btn accent sm hidden" type="button">立即更新并重启</button>
+          </div>
+          <label class="switch-row">
+            <input type="checkbox" id="setAutoCheck">
+            <span class="switch-ui"></span>
+            <span class="muted">启动时后台静默检查更新（断网不影响使用）</span>
+          </label>
+          <label class="switch-row">
+            <input type="checkbox" id="setAutoApply">
+            <span class="switch-ui"></span>
+            <span class="muted">检测到新版本时自动下载并重启生效（仅本地无代码改动时）</span>
+          </label>
         </div>
 
         <div class="setting-card">

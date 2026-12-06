@@ -15,6 +15,8 @@ const DEFAULTS = {
   contentWidth: 760,
   theme: 'light',
   fontFamily: 'serif',
+  autoCheckUpdate: true,
+  autoApplyUpdate: false,
 };
 
 function defaultDataDir() {
@@ -59,6 +61,8 @@ class Store {
     if ('contentWidth' in patch) s.contentWidth = clamp(patch.contentWidth, 480, 1600, DEFAULTS.contentWidth);
     if ('theme' in patch && ['light', 'dark', 'sepia'].includes(patch.theme)) s.theme = patch.theme;
     if ('fontFamily' in patch && ['serif', 'sans'].includes(patch.fontFamily)) s.fontFamily = patch.fontFamily;
+    if ('autoCheckUpdate' in patch) s.autoCheckUpdate = !!patch.autoCheckUpdate;
+    if ('autoApplyUpdate' in patch) s.autoApplyUpdate = !!patch.autoApplyUpdate;
     writeJson(this.settingsFile, s);
     return s;
   }
