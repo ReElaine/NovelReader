@@ -364,13 +364,14 @@ function createApp(opts = {}) {
       }
       let res;
       try {
-        res = getLib().importSitesJson(rawJson);
+        res = getLib().importSitesJson(rawJson, { allowSearchOnly: body?.allowSearchOnly === true });
       } catch (e) {
         throw httpError(400, '书源 JSON 格式错误：' + e.message);
       }
       return {
         added: res.added,
         updated: res.updated,
+        searchOnlyCount: res.searchOnlyCount,
         skippedCount: res.skippedCount,
         skippedSample: res.skippedSample,
         total: res.total,

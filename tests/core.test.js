@@ -580,6 +580,19 @@ test('Legado 声明式书源解析：安全过滤、CSS/Jsoup/JSONPath 规则与
     assert.strictEqual(sr.results[0].author, '自编测试');
     assert.strictEqual(sr.results[0].canPullChapters, true);
 
+    const searchOnly = { ...bundle[0], bookSourceName: '自编测试仅搜索源',
+      ruleContent: { content: '@js:result' } };
+    const partial = await req(app.port, 'POST', '/api/sites/import-json', {
+      json: JSON.stringify([searchOnly, bundle[1], bundle[2]]), allowSearchOnly: true,
+    });
+    assert.strictEqual(partial.added, 1);
+    assert.strictEqual(partial.searchOnlyCount, 1);
+    assert.strictEqual(partial.skippedCount, 2);
+    const partialSite = partial.library.sites.find((s) => s.name === searchOnly.bookSourceName);
+    const partialSearch = await req(app.port, 'GET', `/api/discover/search?q=星海&siteId=${encodeURIComponent(partialSite.id)}`);
+    assert.strictEqual(partialSearch.results[0].url, baseUrl + '/book/101');
+    assert.strictEqual(partialSearch.results[0].canPullChapters, false);
+
     const toc = await req(app.port, 'GET', `/api/discover/toc?siteId=${encodeURIComponent(site.id)}&bookUrl=${encodeURIComponent(sr.results[0].url)}`);
     assert.strictEqual(toc.chapters.length, 2);
 

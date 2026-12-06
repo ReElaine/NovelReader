@@ -1055,7 +1055,8 @@ function importSitesJsonModal() {
       <span id="siteJsonFileHint" class="muted" style="font-size:12px">也支持直接把远程链接贴进下方文本框</span>
       <input type="file" id="siteJsonFileInput" accept=".json,.txt" hidden>
     </div>
-    <textarea name="json" id="siteJsonTextarea" rows="8" placeholder='粘贴书源 JSON 原文或远程链接…'></textarea>`,
+    <textarea name="json" id="siteJsonTextarea" rows="8" placeholder='粘贴书源 JSON 原文或远程链接…'></textarea>
+    <label><input type="checkbox" name="allowSearchOnly"> 也导入可独立搜书的条目（正文在原站阅读）</label>`,
   async (fd) => {
     const url = String(fd.get('url') || '').trim();
     const json = String(fd.get('json') || '').trim();
@@ -1064,10 +1065,10 @@ function importSitesJsonModal() {
     okBtn.disabled = true;
     okBtn.textContent = url || /^https?:\/\//i.test(json) ? '正在拉取并解析…' : '正在解析…';
     try {
-      const r = await api('/api/sites/import-json', { body: { url, json } });
+      const r = await api('/api/sites/import-json', { body: { url, json, allowSearchOnly: fd.has('allowSearchOnly') } });
       setLibrary(r.library);
       renderAll();
-      const msg = `共检测 ${r.total} 条：新增 ${r.added} 条${r.updated ? `，更新 ${r.updated} 条` : ''}${r.skippedCount ? `，安全跳过 ${r.skippedCount} 条（含 JS/webView 或不完整规则）` : ''}`;
+      const msg = `共检测 ${r.total} 条：新增 ${r.added} 条${r.updated ? `，更新 ${r.updated} 条` : ''}${r.searchOnlyCount ? `，其中 ${r.searchOnlyCount} 条仅搜书` : ''}${r.skippedCount ? `，跳过 ${r.skippedCount} 条` : ''}`;
       toast(msg, r.added === 0 && r.updated === 0 && r.skippedCount > 0);
       if (r.skippedCount > 0 && r.skippedSample && r.skippedSample.length) {
         setTimeout(() => {

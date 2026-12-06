@@ -167,14 +167,15 @@ function requestViaHttpProxy(targetUrl, proxyUrl, { headers = {}, timeoutMs = 15
       const tlsSock = tls.connect({ socket, servername: target.hostname });
       tunnelSock = tlsSock;
       tlsSock.on('error', (e) => done(e));
+      const agent = new https.Agent();
+      agent.createConnection = () => tlsSock;
       const inner = https.request({
         host: target.hostname,
         port: targetPort,
         path: target.pathname + target.search,
         method: 'GET',
         headers: { Host: target.host, ...reqHeaders },
-        createConnection: () => tlsSock,
-        agent: false,
+        agent,
       }, handleRes);
       activeReq = inner;
       inner.on('error', (e) => done(e));

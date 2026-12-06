@@ -572,23 +572,26 @@ class Library {
     return [parsed];
   }
 
-  importSitesJson(raw) {
+  importSitesJson(raw, { allowSearchOnly = false } = {}) {
     const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
     const arr = this._extractSourceArray(parsed);
     if (!arr) throw Object.assign(new Error('书源 JSON 必须是对象或数组'), { status: 400 });
     const list = this.listSites();
     let added = 0;
     let updated = 0;
+    let searchOnlyCount = 0;
     const skipped = [];
     for (const item of arr) {
       let candidate = item;
+      let searchOnly = false;
       if (legado.isLegadoSource(item)) {
         const conv = legado.convertLegadoSource(item);
-        if (!conv.ok) {
+        candidate = conv.ok ? conv.site : allowSearchOnly && legado.convertLegadoSearchOnly(item);
+        if (!candidate) {
           skipped.push({ name: conv.name, reasons: conv.reasons });
           continue;
         }
-        candidate = conv.site;
+        searchOnly = !conv.ok;
       }
       const s = this._normalizeSite(candidate);
       if (!s) {
@@ -596,11 +599,16 @@ class Library {
         continue;
       }
       const idx = list.findIndex((x) => x.id === s.id || x.name.toLowerCase() === s.name.toLowerCase());
-      if (idx >= 0) { list[idx] = s; updated++; }
+      if (searchOnly && idx >= 0 && list[idx].rule?.ruleToc) {
+        skipped.push({ name: s.name, reasons: ['已存在支持目录的书源，保留原规则'] });
+        continue;
+      }
+      if (searchOnly) searchOnlyCount++;
+      if (idx >= 0) { list[idx] = { ...s, id: list[idx].id }; updated++; }
       else { list.push(s); added++; }
     }
     if (added > 0 || updated > 0) this._writeSites(list);
-    return { added, updated, skippedCount: skipped.length, skippedSample: skipped.slice(0, 12), total: arr.length, sites: list };
+    return { added, updated, searchOnlyCount, skippedCount: skipped.length, skippedSample: skipped.slice(0, 12), total: arr.length, sites: list };
   }
 }
 

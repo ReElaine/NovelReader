@@ -309,6 +309,34 @@ function convertLegadoSource(input) {
   };
 }
 
+function convertLegadoSearchOnly(input) {
+  const raw = normalizeLegadoRaw(input);
+  if (!isLegadoSource(raw) || raw.enabled === false || Number(raw.bookSourceType || 0) !== 0) return null;
+  const isStatic = (value) => !JS_RE.test(value) && !WEBVIEW_RE.test(value);
+  const searchUrl = str(raw.searchUrl);
+  const header = flattenStrings(raw.header).join('\n');
+  if (!searchUrl || !isStatic(searchUrl) || !isStatic(header)) return null;
+  const templates = searchUrl.replace(/\{\{\s*(?:key|page)\s*\}\}/g, '');
+  if (/\{\{|\}\}/.test(templates)) return null;
+  const ruleSearch = {};
+  for (const key of ['bookList', 'name', 'bookUrl', 'author', 'coverUrl', 'intro', 'kind', 'lastChapter']) {
+    const value = str(raw.ruleSearch && raw.ruleSearch[key]);
+    if (value && isStatic(value)) ruleSearch[key] = value;
+  }
+  if (!ruleSearch.bookList || !ruleSearch.name || !ruleSearch.bookUrl) return null;
+  const source = convertLegadoSource({
+    bookSourceName: raw.bookSourceName,
+    bookSourceUrl: raw.bookSourceUrl,
+    bookSourceGroup: raw.bookSourceGroup,
+    header: raw.header,
+    searchUrl,
+    ruleSearch,
+  });
+  if (!source.ok) return null;
+  source.site.note = '仅搜书 · 在原站阅读正文';
+  return source.site;
+}
+
 /* ---------------- 声明式规则求值器（CSS / Jsoup / JSONPath / 正则） ---------------- */
 function applyRegexSuffix(val, spec) {
   if (!spec) return val;
@@ -826,6 +854,7 @@ module.exports = {
   isLegadoSource,
   inspectLegadoSource,
   convertLegadoSource,
+  convertLegadoSearchOnly,
   evalElements,
   evalString,
   parseLegadoUrlSpec,
