@@ -2,125 +2,422 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <title>NovelReader 小说库</title>
+  <title>NovelReader</title>
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ctext y='14' font-size='14'%3E📚%3C/text%3E%3C/svg%3E">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%232c6e63' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
   <div id="app">
     <header id="topbar">
-      <div class="brand">📚 NovelReader</div>
-      <nav id="tabs">
+      <div class="top-left">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H19a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6.5a1 1 0 0 1 0-5H20"/>
+            </svg>
+          </span>
+          <span class="brand-name">NovelReader</span>
+        </div>
+      </div>
+
+      <nav id="tabs" class="segmented" aria-label="主导航">
         <button data-view="library" class="active">书库</button>
-        <button data-view="find">找书</button>
+        <button data-view="sites">资源站</button>
+        <button data-view="find">找书<span id="findCountDot" class="tab-dot hidden"></span></button>
         <button data-view="settings">设置</button>
       </nav>
-      <div class="spacer"></div>
-      <span id="libLabel" class="muted"></span>
-      <button id="rescanBtn" title="git pull 之后点这里，读取新增的书目和正文">⟳ 重新扫描</button>
-      <button id="themeBtn" title="切换深色模式">🌙</button>
+
+      <div class="top-right">
+        <button id="libPill" class="lib-pill" title="查看或切换远端书库">
+          <span id="libPillIcon"></span>
+          <span id="libLabel">未连接书库</span>
+        </button>
+        <button id="syncPushBtn" class="btn accent sm hidden" title="将书库改动提交并推送到远端仓库">
+          <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m18 9-6-6-6 6"/><path d="M12 3v14"/><path d="M5 21h14"/></svg>
+          <span id="syncPushLabel">推送</span>
+        </button>
+        <button id="rescanBtn" class="icon-btn" title="同步远端并刷新书库" aria-label="同步并刷新书库">
+          <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/>
+          </svg>
+        </button>
+        <button id="themeBtn" class="icon-btn" title="切换主题" aria-label="切换主题"></button>
+      </div>
     </header>
 
+    <!-- 书库视图 -->
     <section id="view-library" class="view">
-      <div class="split">
-        <div class="list-pane">
-          <div class="toolbar">
-            <input id="search" type="search" placeholder="搜索书名 / 作者 / 别名 / 标签 / 平台">
-            <select id="filter" title="筛选">
-              <option value="all">全部</option>
-              <option value="local">有正文</option>
-              <option value="nolocal">仅原站</option>
-              <option value="uncataloged">未编目</option>
-            </select>
-            <button id="newBookBtn" title="新增书目">＋</button>
+      <div class="library-shell">
+        <div class="library-main">
+          <div class="library-inner">
+            <!-- 首次未连接时的远端接入引导（免选本地目录） -->
+            <div id="onboarding" class="onboarding hidden">
+              <div class="onboard-card">
+                <div class="empty-icon">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/>
+                  </svg>
+                </div>
+                <h1>连接你的小说库</h1>
+                <p class="muted">输入你的远端 Git 仓库地址即可自动拉取并托管，无需手动选择本地目录；阅读进度与界面设置会单独保存在本机。</p>
+                <form id="onboardForm" class="onboard-form">
+                  <input id="onboardUrl" type="text" placeholder="https://github.com/用户名/novel-library.git" autocomplete="off">
+                  <button type="submit" class="btn primary lg" id="onboardConnectBtn">连接远端书库</button>
+                </form>
+                <div id="onboardRecents" class="onboard-recents"></div>
+                <div class="onboard-alt">
+                  <button type="button" id="onboardCreateBtn" class="btn ghost sm">先新建空白托管书库</button>
+                  <button type="button" id="onboardSampleBtn" class="btn ghost sm hidden">体验内置示例书库</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="libraryBody">
+              <div id="continueCard" class="continue-banner hidden"></div>
+
+              <div class="lib-controls">
+                <div class="search-wrap">
+                  <svg class="ic search-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
+                  </svg>
+                  <input id="search" type="search" placeholder="搜索书名、作者、别名、标签或平台…">
+                </div>
+
+                <div id="filterGroup" class="pill-group" role="tablist" aria-label="书目筛选">
+                  <button class="pill active" data-filter="all">全部</button>
+                  <button class="pill" data-filter="local">有正文</button>
+                  <button class="pill" data-filter="nolocal">仅原站</button>
+                  <button class="pill" data-filter="uncataloged">未编目</button>
+                </div>
+                <select id="filter" class="sr-only" aria-hidden="true" tabindex="-1">
+                  <option value="all">全部</option>
+                  <option value="local">有正文</option>
+                  <option value="nolocal">仅原站</option>
+                  <option value="uncataloged">未编目</option>
+                </select>
+
+                <button id="newBookBtn" class="btn primary">
+                  <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
+                  <span>新增书目</span>
+                </button>
+              </div>
+
+              <div id="tagBar" class="tagbar"></div>
+              <div id="scanErrors" class="errors"></div>
+              <div id="bookCountBar" class="section-meta"></div>
+              <ul id="bookList" class="book-grid"></ul>
+            </div>
           </div>
-          <div id="tagBar" class="tagbar"></div>
-          <ul id="bookList" class="list"></ul>
-          <div id="scanErrors" class="errors"></div>
         </div>
-        <div class="detail-pane" id="bookDetail"></div>
+
+        <aside id="bookDetail" class="inspector hidden" aria-label="书目详情"></aside>
       </div>
     </section>
 
+    <!-- 网络资源站视图 -->
+    <section id="view-sites" class="view hidden">
+      <div class="sites-wrap">
+        <div class="sites-inner">
+          <div class="sites-header">
+            <div>
+              <h1>网络资源站</h1>
+              <p class="muted">维护你的正版原站、电子书库和资源站清单（随远端仓库同步），输入书名一键多站检索。</p>
+            </div>
+            <div class="sites-head-actions">
+              <button id="presetSitesBtn" class="btn">导入常用原站</button>
+              <button id="newSiteBtn" class="btn primary">
+                <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
+                <span>添加资源站</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="site-search-bar">
+            <div class="search-wrap">
+              <svg class="ic search-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
+              </svg>
+              <input id="siteQuery" type="search" placeholder="输入书名或作者，回车或点下方站点即可跳转搜索…">
+            </div>
+            <div id="siteKindGroup" class="pill-group" role="tablist" aria-label="站点类型筛选">
+              <button class="pill active" data-kind="all">全部</button>
+              <button class="pill" data-kind="正版原站">正版原站</button>
+              <button class="pill" data-kind="资源站">资源站</button>
+              <button class="pill" data-kind="电子书库">电子书库</button>
+              <button class="pill" data-kind="书评社区">书评社区</button>
+            </div>
+            <button id="searchAllSitesBtn" class="btn accent">多站搜索</button>
+          </div>
+
+          <ul id="siteList" class="site-grid"></ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- 找书视图 -->
     <section id="view-find" class="view hidden">
-      <div class="split">
-        <div class="list-pane">
-          <div class="toolbar">
-            <button id="newFindBtn" class="primary">＋ 新建待找</button>
+      <div class="find-shell">
+        <aside class="find-sidebar">
+          <div class="sidebar-head">
+            <div class="sidebar-title">找书清单</div>
+            <button id="newFindBtn" class="btn primary sm">
+              <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
+              <span>新建</span>
+            </button>
           </div>
-          <ul id="findList" class="list"></ul>
-        </div>
-        <div class="detail-pane" id="findDetail"></div>
+          <ul id="findList" class="find-list"></ul>
+        </aside>
+        <div class="find-workspace" id="findDetail"></div>
       </div>
     </section>
 
+    <!-- 设置视图 -->
     <section id="view-settings" class="view hidden">
-      <div class="settings">
-        <div id="setupBanner" class="banner hidden">
-          还没有选择书库。请选择一个文件夹：已有书库直接打开；空文件夹会自动初始化为新书库。
+      <div class="settings-wrap">
+        <div id="setupBanner" class="callout warn hidden">
+          <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 8v4"/><path d="M12 16h.01"/></svg>
+          <div>当前尚未连接书库。在下方输入你的远端 Git 仓库地址即可自动拉取托管，不需要选择本地文件夹。</div>
         </div>
-        <h2>书库</h2>
-        <div class="row">
-          <input id="libPath" type="text" placeholder="例如 D:\NovelLibrary">
-          <button id="pickBtn">浏览…</button>
-          <button id="openLibBtn" class="primary">打开书库</button>
-        </div>
-        <label class="check"><input type="checkbox" id="initLib"> 文件夹还不是书库时，初始化为新书库（创建 books/ catalog/ to-find/，不删除已有文件）</label>
-        <div id="recentLibs" class="recent"></div>
-        <div class="row"><button id="revealBtn">在资源管理器中打开书库</button></div>
 
-        <h2>阅读</h2>
-        <div class="grid">
-          <label>字号 <input id="setFont" type="range" min="12" max="40" step="1"> <span id="setFontVal"></span></label>
-          <label>行距 <input id="setLine" type="range" min="1.2" max="2.8" step="0.1"> <span id="setLineVal"></span></label>
-          <label>版心宽度 <input id="setWidth" type="range" min="480" max="1600" step="20"> <span id="setWidthVal"></span></label>
-          <label>主题
-            <select id="setTheme"><option value="light">浅色</option><option value="sepia">护眼</option><option value="dark">深色</option></select>
-          </label>
-          <label>字体
-            <select id="setFamily"><option value="serif">宋体 / 衬线</option><option value="sans">黑体 / 无衬线</option></select>
-          </label>
+        <div class="settings-header">
+          <h1>偏好设置</h1>
+          <p class="muted">书库通过远端 Git 仓库托管同步，阅读进度与界面设置单独保存在本机。</p>
         </div>
-        <h2>本地数据</h2>
-        <p class="muted">阅读进度、界面设置和缓存保存在：<code id="dataDir"></code>（不在书库里，不会被 Git 提交）。</p>
+
+        <div class="setting-card">
+          <div class="setting-card-head">
+            <h2>远端书库与同步</h2>
+            <span id="gitStatusBadge" class="badge">未连接</span>
+          </div>
+
+          <div id="currentRemoteBox" class="remote-summary hidden"></div>
+
+          <div class="field-caption" style="margin-top:4px">连接或切换远端 Git 仓库（自动托管，免选本地目录）</div>
+          <div class="input-row">
+            <input id="remoteUrlInput" type="text" placeholder="https://github.com/用户名/novel-library.git">
+            <button id="connectRemoteBtn" class="btn primary">连接并同步</button>
+            <button id="bindRemoteBtn" class="btn hidden" title="将当前书库绑定到该远端仓库">绑定到此仓库</button>
+          </div>
+
+          <div class="sync-action-bar">
+            <button id="setPullBtn" class="btn sm">从远端拉取 (Pull)</button>
+            <button id="setPushBtn" class="btn sm">提交并推送 (Push)</button>
+            <span class="sync-sep"></span>
+            <button id="createManagedBtn" class="btn ghost sm">新建托管书库</button>
+            <button id="openSampleBtn" class="btn ghost sm hidden">切换到示例书库</button>
+          </div>
+
+          <div id="recentRemotesWrap" class="recent-wrap hidden">
+            <div class="field-caption">最近连接过的远端仓库</div>
+            <div id="recentRemotes" class="recent"></div>
+          </div>
+
+          <details class="tech-details" style="margin-top:16px">
+            <summary><span>高级：本地托管副本位置</span><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></summary>
+            <p class="muted" style="margin:0 0 10px;font-size:12.5px">日常使用无需关心本地路径，所有书库由阅读器自动托管在数据目录下。</p>
+            <div class="path-box" style="margin-bottom:10px">
+              <code id="libPathDisplay">—</code>
+              <button id="revealBtn" class="btn ghost sm" type="button">打开目录</button>
+            </div>
+            <div class="field-caption">如需手动关联本机已有书库目录</div>
+            <div class="input-row">
+              <input id="libPath" type="text" placeholder="本机已有书库路径">
+              <button id="pickBtn" class="btn sm">浏览…</button>
+              <button id="openLibBtn" class="btn sm">打开</button>
+            </div>
+            <label class="switch-row">
+              <input type="checkbox" id="initLib">
+              <span class="switch-ui"></span>
+              <span class="muted">若目录还不是书库，则初始化目录结构</span>
+            </label>
+            <div id="recentLibsWrap" class="recent-wrap hidden">
+              <div class="field-caption">历史本地目录</div>
+              <div id="recentLibs" class="recent"></div>
+            </div>
+          </details>
+        </div>
+
+        <div class="setting-card">
+          <div class="setting-card-head">
+            <h2>阅读排版</h2>
+          </div>
+
+          <div class="theme-picker" id="themePicker">
+            <button type="button" class="theme-tile" data-theme="light">
+              <span class="swatch swatch-light"><i>Aa</i></span>
+              <span>素纸浅色</span>
+            </button>
+            <button type="button" class="theme-tile" data-theme="sepia">
+              <span class="swatch swatch-sepia"><i>Aa</i></span>
+              <span>暖纸护眼</span>
+            </button>
+            <button type="button" class="theme-tile" data-theme="dark">
+              <span class="swatch swatch-dark"><i>Aa</i></span>
+              <span>暗夜深色</span>
+            </button>
+          </div>
+          <select id="setTheme" class="sr-only" aria-hidden="true" tabindex="-1">
+            <option value="light">浅色</option>
+            <option value="sepia">护眼</option>
+            <option value="dark">深色</option>
+          </select>
+
+          <div class="setting-rows">
+            <div class="setting-row">
+              <div class="setting-label">正文字体</div>
+              <div class="segmented sm" id="familyPicker">
+                <button type="button" data-family="serif">宋体 · 衬线</button>
+                <button type="button" data-family="sans">黑体 · 无衬线</button>
+              </div>
+              <select id="setFamily" class="sr-only" aria-hidden="true" tabindex="-1">
+                <option value="serif">宋体 / 衬线</option>
+                <option value="sans">黑体 / 无衬线</option>
+              </select>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-label">字号 <span id="setFontVal" class="val-pill"></span></div>
+              <input id="setFont" class="slider" type="range" min="12" max="40" step="1">
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-label">行距 <span id="setLineVal" class="val-pill"></span></div>
+              <input id="setLine" class="slider" type="range" min="1.2" max="2.8" step="0.1">
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-label">版心宽度 <span id="setWidthVal" class="val-pill"></span></div>
+              <input id="setWidth" class="slider" type="range" min="480" max="1600" step="20">
+            </div>
+          </div>
+
+          <div class="read-preview" aria-label="排版预览">
+            <div class="preview-tag">实时排版预览</div>
+            <p>风从沙丘背面翻过来，带着细碎的星砂，在夜里闪着微光。她把地图摊在膝上，顺着褪色的墨线慢慢往前描。</p>
+          </div>
+        </div>
+
+        <div class="setting-card">
+          <div class="setting-card-head">
+            <h2>本机阅读数据</h2>
+          </div>
+          <p class="muted" style="margin:0 0 10px">阅读进度、界面设置与章节缓存保存在独立数据目录，不会提交进你的书库仓库：</p>
+          <div class="path-box">
+            <code id="dataDir"></code>
+            <button id="copyDataDirBtn" class="btn ghost sm" type="button">复制路径</button>
+          </div>
+        </div>
       </div>
     </section>
   </div>
 
+  <!-- 沉浸式阅读器 -->
   <div id="reader" class="hidden">
     <header class="reader-bar">
-      <button id="rBack" title="返回书库 (Esc)">← 书库</button>
-      <button id="rTocBtn" title="目录">☰ 目录</button>
-      <div class="r-title"><span id="rBook"></span><span id="rChap" class="muted"></span></div>
-      <span id="rPercent" class="muted"></span>
-      <button id="rFontDown" title="缩小字号">A−</button>
-      <span id="rFontVal" class="muted"></span>
-      <button id="rFontUp" title="放大字号">A＋</button>
-      <button id="rTheme" title="切换深色模式">🌙</button>
+      <div class="r-left">
+        <button id="rBack" class="btn ghost sm" title="返回书库 (Esc)">
+          <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+          <span>书库</span>
+        </button>
+        <button id="rTocBtn" class="icon-btn" title="目录 (T)" aria-label="打开目录">
+          <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+        </button>
+      </div>
+
+      <div class="r-title">
+        <span id="rBook"></span>
+        <span class="r-sep">·</span>
+        <span id="rChap" class="muted"></span>
+      </div>
+
+      <div class="r-right">
+        <span id="rPercent" class="r-percent">0.0%</span>
+        <button id="rAaBtn" class="btn ghost sm" title="阅读外观与排版">Aa</button>
+        <button id="rTheme" class="icon-btn" title="切换深色模式" aria-label="切换深色模式"></button>
+      </div>
+      <div class="r-progress-track"><div id="rProgressFill" class="r-progress-fill"></div></div>
     </header>
-    <aside id="rToc" class="hidden"><ul></ul></aside>
+
+    <!-- 排版浮层 -->
+    <div id="rPopover" class="reader-popover hidden" role="dialog" aria-label="排版设置">
+      <div class="pop-row">
+        <span class="pop-label">字号</span>
+        <div class="stepper">
+          <button id="rFontDown" title="缩小字号">A−</button>
+          <span id="rFontVal">20</span>
+          <button id="rFontUp" title="放大字号">A＋</button>
+        </div>
+      </div>
+      <div class="pop-row">
+        <span class="pop-label">主题</span>
+        <div class="pop-themes" id="rThemeSwatches">
+          <button type="button" class="dot-swatch light" data-theme="light" title="素纸浅色"></button>
+          <button type="button" class="dot-swatch sepia" data-theme="sepia" title="暖纸护眼"></button>
+          <button type="button" class="dot-swatch dark" data-theme="dark" title="暗夜深色"></button>
+        </div>
+      </div>
+      <div class="pop-row">
+        <span class="pop-label">字体</span>
+        <div class="segmented sm" id="rFamilySwatches">
+          <button type="button" data-family="serif">衬线</button>
+          <button type="button" data-family="sans">无衬线</button>
+        </div>
+      </div>
+      <div class="pop-row col">
+        <div class="pop-head"><span class="pop-label">行距</span><span id="rLineVal" class="muted"></span></div>
+        <input id="rLineSlider" class="slider" type="range" min="1.2" max="2.8" step="0.1">
+      </div>
+      <div class="pop-row col">
+        <div class="pop-head"><span class="pop-label">版心宽度</span><span id="rWidthVal" class="muted"></span></div>
+        <input id="rWidthSlider" class="slider" type="range" min="480" max="1600" step="20">
+      </div>
+    </div>
+
+    <div id="rTocBackdrop" class="toc-backdrop hidden"></div>
+    <aside id="rToc" class="hidden" aria-label="章节目录">
+      <div class="toc-header">
+        <span>目录</span>
+        <span id="rTocCount" class="muted"></span>
+      </div>
+      <ul></ul>
+    </aside>
+
     <main id="rPage">
       <article id="rContent"></article>
       <nav class="r-nav">
-        <button id="rPrev">← 上一章</button>
-        <button id="rNext">下一章 →</button>
+        <button id="rPrev" class="btn">
+          <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+          <span>上一章</span>
+        </button>
+        <span class="r-nav-hint muted">← / → 切换章节</span>
+        <button id="rNext" class="btn">
+          <span>下一章</span>
+          <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>
+        </button>
       </nav>
     </main>
   </div>
 
+  <!-- 通用弹窗 -->
   <dialog id="modal">
     <form id="modalForm" method="dialog">
-      <h3 id="modalTitle"></h3>
+      <div class="modal-head">
+        <h3 id="modalTitle"></h3>
+        <button type="button" id="modalCloseBtn" class="icon-btn sm" aria-label="关闭">
+          <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+        </button>
+      </div>
       <div id="modalBody"></div>
       <div class="modal-actions">
-        <button value="cancel" formnovalidate>取消</button>
-        <button value="ok" class="primary" id="modalOk">保存</button>
+        <button type="button" id="modalCancelBtn" class="btn">取消</button>
+        <button type="submit" value="ok" class="btn primary" id="modalOk">保存</button>
       </div>
     </form>
   </dialog>
+
   <input type="file" id="fileInput" accept=".txt,.epub" hidden>
-  <div id="toast"></div>
+  <div id="toast" role="status" aria-live="polite"></div>
   <script src="/app.js"></script>
 </body>
 </html>

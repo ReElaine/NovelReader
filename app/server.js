@@ -6,12 +6,14 @@ const path = require('path');
 const { spawn, execFile } = require('child_process');
 const { Store } = require('./lib/store');
 const { Library, isLibrary, initLibrary, formatOf, normRel } = require('./lib/library');
+const git = require('./lib/git');
 const txt = require('./lib/txt');
 const epub = require('./lib/epub');
 const finder = require('./lib/finder');
-const { str, today } = require('./lib/util');
+const { str, today, sanitizeFilename } = require('./lib/util');
 
 const PUBLIC_DIR = path.join(__dirname, 'public');
+const SAMPLE_DIR = path.resolve(__dirname, '..', 'sample-library');
 const DEFAULT_PORT = 17890;
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.xhtml': 'application/xhtml+xml; charset=utf-8', '.htm': 'text/html; charset=utf-8',
@@ -86,10 +88,10 @@ function createApp(opts = {}) {
     if (lib) return lib;
     const p = store.settings.libraryPath;
     if (p && isLibrary(p)) return (lib = new Library(p));
-    throw httpError(409, '尚未选择书库，请先在「设置」里选择书库文件夹');
+    throw httpError(409, '尚未连接书库，请先输入远端 Git 仓库地址或新建书库');
   }
 
-  function scanPayload() {
+  async function scanPayload() {
     const l = getLib();
     lastScan = l.scan();
     const prog = store.getProgress(lastScan.libraryId);
@@ -97,7 +99,8 @@ function createApp(opts = {}) {
     for (const b of lastScan.books) {
       if (b.id && b.file && !prog[b.id] && prog['file:' + b.file]) store.moveProgress(lastScan.libraryId, 'file:' + b.file, b.id);
     }
-    return { ...lastScan, progress: store.getProgress(lastScan.libraryId) };
+    const gitStatus = await git.getStatus(l.root);
+    return { ...lastScan, progress: store.getProgress(lastScan.libraryId), git: gitStatus };
   }
 
   function findBook(key) {
@@ -133,16 +136,76 @@ function createApp(opts = {}) {
   const routes = {
     'GET /api/ping': () => ({ app: 'novelreader' }),
 
-    'GET /api/state': () => {
+    'GET /api/state': async () => {
       let library = null;
       let libraryError = null;
-      try { library = scanPayload(); } catch (e) { libraryError = e.message; }
-      return { settings: store.settings, dataDir: store.dir, library, libraryError };
+      try { library = await scanPayload(); } catch (e) { libraryError = e.message; }
+      return { settings: store.settings, dataDir: store.dir, library, libraryError, hasSample: isLibrary(SAMPLE_DIR) };
     },
 
     'POST /api/settings': ({ body }) => ({ settings: store.saveSettings(body || {}) }),
 
-    'POST /api/library/open': ({ body }) => {
+    'POST /api/library/connect': async ({ body }) => {
+      const url = git.validateRemoteUrl(body && body.url);
+      const res = await git.cloneRemote(url, store.librariesDir);
+      let note = res.cloned ? '已从远端仓库克隆并打开书库' : '已连接到本地同步副本';
+      if (!isLibrary(res.dir)) {
+        initLibrary(res.dir, str(body && body.name) || res.name);
+        note = '远端仓库为空，已自动初始化书库结构，可随时点击推送';
+      } else if (!res.cloned) {
+        try {
+          const pr = await git.pull(res.dir);
+          note = pr.note;
+        } catch (e) {
+          note = '已打开本地副本（同步提醒：' + e.message + '）';
+        }
+      }
+      lib = new Library(res.dir);
+      store.saveSettings({ libraryPath: res.dir, remoteUrl: url });
+      return { settings: store.settings, library: await scanPayload(), note };
+    },
+
+    'POST /api/library/create-managed': async ({ body }) => {
+      const name = str(body && body.name) || '我的小说库';
+      const remoteUrl = str(body && body.remoteUrl);
+      const dirName = sanitizeFilename(name) + '-' + Date.now().toString(36).slice(-4);
+      const dir = path.join(store.librariesDir, dirName);
+      initLibrary(dir, name);
+      await git.ensureRepo(dir);
+      let boundUrl = '';
+      if (remoteUrl) boundUrl = await git.bindRemote(dir, remoteUrl);
+      lib = new Library(dir);
+      store.saveSettings({ libraryPath: dir, ...(boundUrl ? { remoteUrl: boundUrl } : {}) });
+      return { settings: store.settings, library: await scanPayload() };
+    },
+
+    'POST /api/library/open-sample': async () => {
+      if (!isLibrary(SAMPLE_DIR)) throw httpError(404, '未找到内置示例书库');
+      lib = new Library(SAMPLE_DIR);
+      store.saveSettings({ libraryPath: SAMPLE_DIR });
+      return { settings: store.settings, library: await scanPayload() };
+    },
+
+    'POST /api/library/bind-remote': async ({ body }) => {
+      const root = getLib().root;
+      const url = await git.bindRemote(root, body && body.url);
+      store.saveSettings({ remoteUrl: url });
+      return { settings: store.settings, library: await scanPayload(), url };
+    },
+
+    'POST /api/library/sync/pull': async () => {
+      const root = getLib().root;
+      const res = await git.pull(root);
+      return { library: await scanPayload(), note: res.note };
+    },
+
+    'POST /api/library/sync/push': async ({ body }) => {
+      const root = getLib().root;
+      const res = await git.push(root, body && body.message);
+      return { library: await scanPayload(), note: res.note, committed: res.committed };
+    },
+
+    'POST /api/library/open': async ({ body }) => {
       const raw = str(body && body.path).replace(/^"|"$/g, '');
       if (!raw) throw httpError(400, '请输入书库路径');
       const p = path.resolve(raw);
@@ -153,8 +216,9 @@ function createApp(opts = {}) {
         else throw httpError(400, '这个文件夹里没有 books/、catalog/ 或 library.json。勾选「初始化为新书库」会在其中创建书库结构（不会删除已有文件）。');
       }
       lib = new Library(p);
-      store.saveSettings({ libraryPath: p });
-      return { settings: store.settings, library: scanPayload() };
+      const st = await git.getStatus(p);
+      store.saveSettings({ libraryPath: p, ...(st.remoteUrl ? { remoteUrl: st.remoteUrl } : {}) });
+      return { settings: store.settings, library: await scanPayload() };
     },
 
     'POST /api/library/pick': async () => ({ path: await pickFolder() }),
@@ -165,7 +229,7 @@ function createApp(opts = {}) {
       return { ok: true };
     },
 
-    'GET /api/library/scan': () => scanPayload(),
+    'GET /api/library/scan': async () => scanPayload(),
 
     'GET /api/book/info': ({ q }) => {
       const b = findBook(q.get('key'));
@@ -197,12 +261,12 @@ function createApp(opts = {}) {
       return undefined;
     },
 
-    'POST /api/book/save': ({ body }) => {
+    'POST /api/book/save': async ({ body }) => {
       const l = getLib();
       const fromKey = str(body.fromKey);
       const book = l.saveBook(body);
       if (fromKey && fromKey !== book.id) store.moveProgress(l.id, fromKey, book.id);
-      return { book, library: scanPayload() };
+      return { book, library: await scanPayload() };
     },
 
     'POST /api/book/import': async ({ q, req }) => {
@@ -210,7 +274,19 @@ function createApp(opts = {}) {
       const name = decodeURIComponent(req.headers['x-filename'] || '');
       const buf = await readBody(req, 512 * 1024 * 1024);
       const book = getLib().importFile(id, name, buf, q.get('replace') === '1');
-      return { book, library: scanPayload() };
+      return { book, library: await scanPayload() };
+    },
+
+    'POST /api/sites/save': async ({ body }) => ({ site: getLib().saveSite(body), library: await scanPayload() }),
+
+    'POST /api/sites/delete': async ({ body }) => {
+      getLib().deleteSite(str(body && body.id));
+      return { library: await scanPayload() };
+    },
+
+    'POST /api/sites/presets': async () => {
+      const res = getLib().importPresetSites();
+      return { added: res.added, library: await scanPayload() };
     },
 
     'POST /api/progress': ({ body }) => {
@@ -226,31 +302,31 @@ function createApp(opts = {}) {
       return { ok: true };
     },
 
-    'POST /api/find/save': ({ body }) => ({ record: getLib().saveFinding(body), library: scanPayload() }),
+    'POST /api/find/save': async ({ body }) => ({ record: getLib().saveFinding(body), library: await scanPayload() }),
 
     'GET /api/find/prompt': ({ q }) => ({ prompt: finder.buildPrompt(getLib().getFinding(q.get('id'))) }),
 
-    'POST /api/find/reply': ({ body }) => {
+    'POST /api/find/reply': async ({ body }) => {
       const l = getLib();
       const rec = l.getFinding(body.id);
       const cands = finder.parseAiReply(body.text);
       const stat = finder.mergeCandidates(rec, cands);
       rec.aiReplies = [...(Array.isArray(rec.aiReplies) ? rec.aiReplies : []), { at: today(), source: str(body.source) || 'AI', text: String(body.text) }];
       const saved = l.saveFinding(rec);
-      return { record: saved, ...stat, library: scanPayload() };
+      return { record: saved, ...stat, library: await scanPayload() };
     },
 
-    'POST /api/find/candidate': ({ body }) => {
+    'POST /api/find/candidate': async ({ body }) => {
       const l = getLib();
       const rec = l.getFinding(body.id);
       const c = { ...(body.candidate || {}), status: '待核实', origin: 'manual' };
       if (!str(c.title)) throw httpError(400, '候选书名不能为空');
       const stat = finder.mergeCandidates(rec, [require('./lib/library').normalizeCandidate(c, 'manual')]);
       if (stat.skipped) throw httpError(409, '这部作品已在排除列表里');
-      return { record: l.saveFinding(rec), library: scanPayload() };
+      return { record: l.saveFinding(rec), library: await scanPayload() };
     },
 
-    'POST /api/find/reject': ({ body }) => {
+    'POST /api/find/reject': async ({ body }) => {
       const l = getLib();
       const rec = l.getFinding(body.id);
       const c = rec.candidates.find((x) => x.id === body.candidateId);
@@ -260,10 +336,10 @@ function createApp(opts = {}) {
       if (!rec.excluded.some((e) => e.title === c.title && (e.author || '') === c.author)) {
         rec.excluded.push({ title: c.title, author: c.author, reason: c.rejectReason || '核对后不符' });
       }
-      return { record: l.saveFinding(rec), library: scanPayload() };
+      return { record: l.saveFinding(rec), library: await scanPayload() };
     },
 
-    'POST /api/find/confirm': ({ body }) => {
+    'POST /api/find/confirm': async ({ body }) => {
       const l = getLib();
       if (body.verified !== true) throw httpError(400, '请先亲自核对原站和章节证据，再确认');
       const rec = l.getFinding(body.id);
@@ -281,7 +357,7 @@ function createApp(opts = {}) {
       c.status = '已确认';
       rec.status = '已确认';
       rec.resolvedBookId = book.id;
-      return { record: l.saveFinding(rec), book, library: scanPayload() };
+      return { record: l.saveFinding(rec), book, library: await scanPayload() };
     },
   };
 

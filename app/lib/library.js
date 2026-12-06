@@ -11,6 +11,18 @@ const { decodeText } = require('./txt');
 const BOOK_EXTS = ['.txt', '.epub'];
 const BOOK_ORDER = ['id', 'title', 'author', 'aliases', 'tags', 'status', 'summary', 'sources', 'file', 'foundVia', 'notes', 'addedAt', 'updatedAt'];
 const FIND_ORDER = ['id', 'title', 'status', 'genre', 'platformHints', 'clues', 'evidenceRequired', 'excluded', 'candidates', 'resolvedBookId', 'notes', 'aiReplies', 'createdAt', 'updatedAt'];
+const SITE_ORDER = ['id', 'name', 'kind', 'homeUrl', 'searchUrl', 'note'];
+const SITE_KINDS = ['正版原站', '资源站', '电子书库', '书评社区'];
+
+const PRESET_SITES = [
+  { id: 'site-fanqie', name: '番茄小说', kind: '正版原站', homeUrl: 'https://fanqienovel.com/', searchUrl: 'https://fanqienovel.com/search/{q}', note: '脑洞、西幻、都市爽文丰富' },
+  { id: 'site-qidian', name: '起点中文网', kind: '正版原站', homeUrl: 'https://www.qidian.com/', searchUrl: 'https://www.qidian.com/so/{q}.html', note: '玄幻、奇幻、科幻、历史主力站' },
+  { id: 'site-jjwxc', name: '晋江文学城', kind: '正版原站', homeUrl: 'https://www.jjwxc.net/', searchUrl: 'https://www.jjwxc.net/search.php?kw={q}&t=1', note: '言情、幻想、无限流' },
+  { id: 'site-zongheng', name: '纵横中文网', kind: '正版原站', homeUrl: 'https://www.zongheng.com/', searchUrl: 'https://search.zongheng.com/s?keyword={q}', note: '玄幻、武侠、奇幻' },
+  { id: 'site-qimao', name: '七猫中文网', kind: '正版原站', homeUrl: 'https://www.qimao.com/', searchUrl: 'https://www.qimao.com/search/index/?keyword={q}', note: '免费连载与完本' },
+  { id: 'site-ciweimao', name: '刺猬猫阅读', kind: '正版原站', homeUrl: 'https://www.ciweimao.com/', searchUrl: 'https://www.ciweimao.com/get-search-book-list/0-0-0-0-0-0/全部/全部/1?key={q}', note: '二次元、轻小说、同人' },
+  { id: 'site-douban', name: '豆瓣阅读', kind: '书评社区', homeUrl: 'https://read.douban.com/', searchUrl: 'https://read.douban.com/search?q={q}', note: '出版书与原创中短篇、书评检索' },
+];
 
 const toPosix = (p) => p.split(path.sep).join('/');
 const formatOf = (f) => (path.extname(f || '').toLowerCase() === '.epub' ? 'epub' : 'txt');
@@ -43,9 +55,10 @@ const LIB_README = `# 我的小说库
 - \`books/\`：正文。纯文字用 UTF-8 TXT，排版好的 EPUB 保留原文件。一本书保留一个主版本。
 - \`catalog/\`：每本书一个 JSON 书目文件（\`<id>.json\`），记录书名、作者、别名、标签、原站链接和本地正文路径。
 - \`to-find/\`：还没确认的小说：剧情线索、AI 候选、证据链接和已排除作品。
+- \`sites.json\`：常用正版原站与网络资源站清单（支持 \`{q}\` 一键搜书，随仓库同步）。
 - 所有路径都是相对本文件夹的路径，使用 \`/\` 分隔。
 
-换电脑：\`git clone\` / \`git pull\` 后，在阅读器里选择本文件夹或点「重新扫描」。
+换电脑：在阅读器里输入本仓库的远端 Git 地址，一键连接同步即可。
 `;
 
 const LIB_GITATTRIBUTES = `*.json text eol=lf
@@ -65,7 +78,7 @@ function initLibrary(root, name) {
       name: name || path.basename(path.resolve(root)),
     });
   }
-  const files = { 'README.md': LIB_README, '.gitattributes': LIB_GITATTRIBUTES };
+  const files = { 'README.md': LIB_README, '.gitattributes': LIB_GITATTRIBUTES, 'sites.json': '[]\n' };
   for (const [f, c] of Object.entries(files)) {
     const p = path.join(root, f);
     if (!fs.existsSync(p)) writeFileAtomic(p, c);
@@ -225,6 +238,7 @@ class Library {
       name: this.meta.name || path.basename(this.root),
       books,
       findings: this.listFindings(errors),
+      sites: this.listSites(errors),
       errors,
     };
   }
@@ -328,6 +342,86 @@ class Library {
     writeJson(path.join(this.root, rel), ordered(out, FIND_ORDER));
     return rec;
   }
+
+  _normalizeSite(s) {
+    if (!s || typeof s !== 'object') return null;
+    const name = str(s.name);
+    const homeUrl = str(s.homeUrl || s.url);
+    const searchUrl = str(s.searchUrl);
+    if (!name || (!homeUrl && !searchUrl)) return null;
+    const out = {
+      id: str(s.id) || 'site-' + crypto.randomBytes(3).toString('hex'),
+      name,
+      kind: SITE_KINDS.includes(s.kind) ? s.kind : '资源站',
+    };
+    if (homeUrl) out.homeUrl = homeUrl;
+    if (searchUrl) out.searchUrl = searchUrl;
+    const note = str(s.note);
+    if (note) out.note = note;
+    return ordered(out, SITE_ORDER);
+  }
+
+  listSites(errors = []) {
+    const file = path.join(this.root, 'sites.json');
+    if (!fs.existsSync(file)) return [];
+    try {
+      const raw = JSON.parse(stripBom(fs.readFileSync(file, 'utf8')));
+      const list = Array.isArray(raw) ? raw : Array.isArray(raw && raw.sites) ? raw.sites : [];
+      return list.map((s) => this._normalizeSite(s)).filter(Boolean);
+    } catch (e) {
+      errors.push(`sites.json：JSON 解析失败（${e.message}）`);
+      return [];
+    }
+  }
+
+  _writeSites(list) {
+    writeJson(path.join(this.root, 'sites.json'), list.map((s) => ordered(s, SITE_ORDER)));
+  }
+
+  saveSite(input) {
+    const list = this.listSites();
+    const id = str(input && input.id);
+    const name = str(input && input.name);
+    const homeUrl = str(input && input.homeUrl);
+    const searchUrl = str(input && input.searchUrl);
+    if (!name) throw Object.assign(new Error('站点名称不能为空'), { status: 400 });
+    if (!homeUrl && !searchUrl) throw Object.assign(new Error('首页链接和搜索链接至少填写一个'), { status: 400 });
+    for (const u of [homeUrl, searchUrl].filter(Boolean)) {
+      if (!/^https?:\/\//i.test(u)) throw Object.assign(new Error('站点链接必须以 http:// 或 https:// 开头'), { status: 400 });
+    }
+    const idx = id ? list.findIndex((x) => x.id === id) : -1;
+    const site = this._normalizeSite({
+      ...(idx >= 0 ? list[idx] : {}),
+      ...input,
+      id: idx >= 0 ? list[idx].id : (id || genId('site')),
+    });
+    if (idx >= 0) list[idx] = site;
+    else list.push(site);
+    this._writeSites(list);
+    return site;
+  }
+
+  deleteSite(id) {
+    const list = this.listSites();
+    const next = list.filter((x) => x.id !== id);
+    if (next.length === list.length) throw Object.assign(new Error('资源站不存在：' + id), { status: 404 });
+    this._writeSites(next);
+    return next;
+  }
+
+  importPresetSites() {
+    const list = this.listSites();
+    const names = new Set(list.map((s) => s.name.toLowerCase()));
+    let added = 0;
+    for (const p of PRESET_SITES) {
+      if (names.has(p.name.toLowerCase())) continue;
+      list.push(this._normalizeSite(p));
+      names.add(p.name.toLowerCase());
+      added++;
+    }
+    if (added > 0) this._writeSites(list);
+    return { added, sites: list };
+  }
 }
 
-module.exports = { Library, isLibrary, initLibrary, guessFromFilename, normalizeCandidate, formatOf, normRel };
+module.exports = { Library, isLibrary, initLibrary, guessFromFilename, normalizeCandidate, formatOf, normRel, PRESET_SITES, SITE_KINDS };

@@ -97,6 +97,8 @@ function normSources(v) {
     if (!url || seen.has(url)) continue;
     seen.add(url);
     const o = { platform: String(s.platform || s.site || '').trim() || guessPlatform(url), url };
+    const kind = String(s.kind || '').trim();
+    if (kind) o.kind = kind;
     const note = String(s.note || '').trim();
     if (note) o.note = note;
     out.push(o);

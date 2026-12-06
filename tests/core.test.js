@@ -205,3 +205,76 @@ test('端到端：阅读、进度恢复、重新扫描、找书转正', async ()
     server.close();
   }
 });
+
+test('远端仓库托管同步（免选本地目录）+ 网络资源站', async () => {
+  const { execFileSync } = require('child_process');
+  const { pathToFileURL } = require('url');
+  const git = require('../app/lib/git');
+
+  assert.throws(() => git.validateRemoteUrl('--upload-pack=evil'), /无效/);
+  assert.throws(() => git.validateRemoteUrl('not-a-url'), /有效/);
+
+  const bareDir = freshDir('remote-bare.git');
+  execFileSync('git', ['init', '--bare', bareDir], { windowsHide: true });
+  const remoteUrl = pathToFileURL(bareDir).href;
+
+  // 设备 A：首次启动，免选本地目录，直接连接空远端仓库并自动初始化
+  const dataA = freshDir('sync-data-a');
+  const a = await startApp(dataA);
+  const st0 = await req(a.port, 'GET', '/api/state');
+  assert.strictEqual(st0.library, null);
+  assert.strictEqual(st0.hasSample, true);
+
+  const connA = await req(a.port, 'POST', '/api/library/connect', { url: remoteUrl });
+  assert.ok(connA.library.root.startsWith(path.join(dataA, 'libraries')));
+  assert.strictEqual(connA.library.git.remoteUrl, remoteUrl);
+  assert.ok(connA.library.git.dirtyCount > 0);
+
+  // 添加资源站 + 导入常用预设 + 新增一本书
+  const s1 = await req(a.port, 'POST', '/api/sites/save', {
+    name: '自建测试资源站',
+    kind: '资源站',
+    homeUrl: 'https://example.org/',
+    searchUrl: 'https://example.org/search?q={q}',
+    note: '找精排 EPUB',
+  });
+  assert.strictEqual(s1.library.sites.length, 1);
+  const pre = await req(a.port, 'POST', '/api/sites/presets', {});
+  assert.ok(pre.added >= 5);
+  const bk = await req(a.port, 'POST', '/api/book/save', {
+    title: '远端同步测试书',
+    author: '同步作者',
+    sources: [{ platform: '示例站', url: 'https://example.com/1', kind: '正版原站' }],
+  });
+  assert.strictEqual(bk.book.sources[0].kind, '正版原站');
+
+  // 推送到远端（确保测试仓库有 git 作者信息）
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: connA.library.root, windowsHide: true });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: connA.library.root, windowsHide: true });
+  const pushed = await req(a.port, 'POST', '/api/library/sync/push', {});
+  assert.strictEqual(pushed.committed, true);
+  assert.strictEqual(pushed.library.git.dirtyCount, 0);
+
+  // 设备 B：换一台新电脑，全新 dataDir，只输入远端地址一键同步拿到全部书目与资源站
+  const dataB = freshDir('sync-data-b');
+  const b = await startApp(dataB);
+  const connB = await req(b.port, 'POST', '/api/library/connect', { url: remoteUrl });
+  assert.ok(connB.library.books.some((x) => x.title === '远端同步测试书'));
+  assert.ok(connB.library.sites.some((x) => x.name === '自建测试资源站'));
+  // 确保进度和设置文件没有混进托管书库目录
+  assert.ok(!fs.existsSync(path.join(connB.library.root, 'progress.json')));
+  assert.ok(!fs.existsSync(path.join(connB.library.root, 'settings.json')));
+
+  // 在设备 B 删除一个资源站测试
+  const del = await req(b.port, 'POST', '/api/sites/delete', { id: s1.site.id });
+  assert.ok(!del.library.sites.some((x) => x.id === s1.site.id));
+
+  // 设备 A 再加一本书并推送，设备 B 记录阅读进度后点 Pull，拉取到新书且原进度不丢
+  await req(b.port, 'POST', '/api/progress', { key: bk.book.id, unit: 1, ratio: 0.25, title: '第一章', percent: 25 });
+  await req(a.port, 'POST', '/api/book/save', { title: '第二本新书', author: '作者二' });
+  await req(a.port, 'POST', '/api/library/sync/push', {});
+
+  const pulled = await req(b.port, 'POST', '/api/library/sync/pull', {});
+  assert.ok(pulled.library.books.some((x) => x.title === '第二本新书'));
+  assert.strictEqual(pulled.library.progress[bk.book.id].ratio, 0.25);
+});

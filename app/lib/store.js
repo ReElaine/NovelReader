@@ -7,6 +7,8 @@ const { readJson, writeJson, nowIso } = require('./util');
 
 const DEFAULTS = {
   libraryPath: '',
+  remoteUrl: '',
+  recentRemotes: [],
   recentLibraries: [],
   fontSize: 20,
   lineHeight: 1.8,
@@ -29,7 +31,9 @@ class Store {
   constructor(dir) {
     this.dir = path.resolve(dir || process.env.NOVELREADER_DATA || defaultDataDir());
     this.cacheDir = path.join(this.dir, 'cache');
+    this.librariesDir = path.join(this.dir, 'libraries');
     fs.mkdirSync(this.cacheDir, { recursive: true });
+    fs.mkdirSync(this.librariesDir, { recursive: true });
     this.settingsFile = path.join(this.dir, 'settings.json');
     this.progressFile = path.join(this.dir, 'progress.json');
     this.settings = { ...DEFAULTS, ...readJson(this.settingsFile, {}) };
@@ -42,6 +46,12 @@ class Store {
       s.libraryPath = String(patch.libraryPath || '');
       if (s.libraryPath) {
         s.recentLibraries = [s.libraryPath, ...s.recentLibraries.filter((p) => p.toLowerCase() !== s.libraryPath.toLowerCase())].slice(0, 8);
+      }
+    }
+    if ('remoteUrl' in patch) {
+      s.remoteUrl = String(patch.remoteUrl || '').trim();
+      if (s.remoteUrl) {
+        s.recentRemotes = [s.remoteUrl, ...s.recentRemotes.filter((u) => u.toLowerCase() !== s.remoteUrl.toLowerCase())].slice(0, 8);
       }
     }
     if ('fontSize' in patch) s.fontSize = clamp(patch.fontSize, 12, 40, DEFAULTS.fontSize);
