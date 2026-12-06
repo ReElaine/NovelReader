@@ -556,9 +556,25 @@ class Library {
     return { added, upgraded, sites: list };
   }
 
+  _extractSourceArray(parsed, depth = 0) {
+    if (depth > 3 || parsed === null || parsed === undefined) return null;
+    if (typeof parsed === 'string') {
+      try { return this._extractSourceArray(JSON.parse(parsed), depth + 1); } catch { return null; }
+    }
+    if (Array.isArray(parsed)) return parsed;
+    if (typeof parsed !== 'object') return null;
+    for (const k of ['sites', 'bookSources', 'sources', 'list', 'items', 'rows', 'data', 'result']) {
+      if (parsed[k] !== undefined) {
+        const inner = this._extractSourceArray(parsed[k], depth + 1);
+        if (Array.isArray(inner)) return inner;
+      }
+    }
+    return [parsed];
+  }
+
   importSitesJson(raw) {
     const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
-    const arr = Array.isArray(parsed) ? parsed : Array.isArray(parsed && parsed.sites) ? parsed.sites : (parsed && typeof parsed === 'object' ? [parsed] : null);
+    const arr = this._extractSourceArray(parsed);
     if (!arr) throw Object.assign(new Error('书源 JSON 必须是对象或数组'), { status: 400 });
     const list = this.listSites();
     let added = 0;

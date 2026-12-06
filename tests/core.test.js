@@ -474,20 +474,43 @@ test('Legado 声明式书源解析：安全过滤、CSS/Jsoup/JSONPath 规则与
     const u = new URL(mreq.url, 'http://127.0.0.1');
     if (u.pathname === '/bundle.json') {
       mres.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      mres.end(JSON.stringify([
-        {
-          bookSourceName: '远程链接自编源',
-          bookSourceUrl: `http://127.0.0.1:${mockServer.address().port}`,
-          searchUrl: '/search?q={{key}}',
-          ruleSearch: { bookList: 'div.results div.book', name: 'a.name@text', author: 'span.author@text', bookUrl: 'a.name@href' },
+      mres.end(JSON.stringify({
+        code: 0,
+        data: {
+          list: [
+            {
+              bookSourceName: '远程链接自编源',
+              bookSourceUrl: `http://127.0.0.1:${mockServer.address().port}`,
+              searchUrl: '/search?q={{key}}',
+              ruleSearch: { bookList: 'div.results div.book', name: 'a.name@text', author: 'span.author@text', bookUrl: 'a.name@href', coverUrl: '@js:java.ajax("x")' },
+            },
+            {
+              bookSourceName: 'Legado2扁平测试源',
+              bookSourceUrl: `http://127.0.0.1:${mockServer.address().port}`,
+              ruleSearchUrl: '/search?q={{key}}',
+              ruleSearchList: 'div.results div.book',
+              ruleSearchName: 'a.name@text',
+              ruleSearchAuthor: 'span.author@text',
+              ruleSearchNoteUrl: 'a.name@href',
+              ruleChapterList: 'id.chapters@tag.li',
+              ruleChapterName: 'tag.a@text',
+              ruleContentUrl: 'tag.a@href',
+              ruleBookContent: 'id.content@text',
+            },
+            {
+              bookSourceName: '远程含脚本源',
+              bookSourceUrl: 'https://unsafe2.example.com',
+              searchUrl: '/s?q={{key}}',
+              ruleSearch: { bookList: 'div', name: '<js>1+1</js>' },
+            },
+          ],
         },
-        {
-          bookSourceName: '远程含脚本源',
-          bookSourceUrl: 'https://unsafe2.example.com',
-          searchUrl: '/s?q={{key}}',
-          ruleSearch: { bookList: 'div', name: '<js>1+1</js>' },
-        },
-      ]));
+      }));
+      return;
+    }
+    if (u.pathname === '/html-page') {
+      mres.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      mres.end('<!doctype html><html><body>Just a webpage</body></html>');
       return;
     }
     mres.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -586,18 +609,25 @@ test('Legado 声明式书源解析：安全过滤、CSS/Jsoup/JSONPath 规则与
     assert.ok(binfo.units.some((u) => u.title === '第一章 启程'));
     assert.ok(binfo.units.some((u) => u.title === '第二章 星河'));
 
-    // 3. 测试从远程 JSON 链接拉取导入（及清空书源）
+    // 3. 测试从远程包裹 JSON 链接（{code,data:{list:[...]}} + Legado 2.0 扁平字段 + 可选字段安全剥离）导入
     const urlImp = await req(app.port, 'POST', '/api/sites/import-json', { url: `${baseUrl}/bundle.json` });
-    assert.strictEqual(urlImp.added, 1);
+    assert.strictEqual(urlImp.added, 2);
     assert.strictEqual(urlImp.skippedCount, 1);
-    assert.ok(urlImp.library.sites.some((s) => s.name === '远程链接自编源'));
+    const sRemote = urlImp.library.sites.find((s) => s.name === '远程链接自编源');
+    assert.ok(sRemote);
+    assert.strictEqual(sRemote.rule.ruleSearch.coverUrl, undefined); // 含脚本的可选字段已安全剥离
+    const sV2 = urlImp.library.sites.find((s) => s.name === 'Legado2扁平测试源');
+    assert.ok(sV2 && sV2.rule.ruleToc && sV2.rule.ruleContent);
+
+    // 远程返回 HTML 网页时给出明确提示
+    await assert.rejects(req(app.port, 'POST', '/api/sites/import-json', { url: `${baseUrl}/html-page` }), /网页（HTML）/);
 
     // 把 URL 直接填在 json 字段里也能自动识别
     const urlImp2 = await req(app.port, 'POST', '/api/sites/import-json', { json: `${baseUrl}/bundle.json` });
-    assert.strictEqual(urlImp2.updated, 1);
+    assert.strictEqual(urlImp2.updated, 2);
 
     const cleared = await req(app.port, 'POST', '/api/sites/clear', { driver: 'legado' });
-    assert.ok(cleared.removed >= 2);
+    assert.ok(cleared.removed >= 3);
     assert.ok(!cleared.library.sites.some((s) => s.driver === 'legado'));
   } finally {
     mockServer.close();

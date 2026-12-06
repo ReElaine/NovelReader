@@ -187,29 +187,93 @@ function isLegadoSource(obj) {
   return !!(obj && typeof obj === 'object' && obj.bookSourceName && obj.bookSourceUrl);
 }
 
-function inspectLegadoSource(raw) {
+// 兼容 Legado 2.0 扁平字段（ruleSearchUrl/ruleSearchList/ruleChapterList/ruleBookContent）→ 标准化为 3.0 结构
+function normalizeLegadoRaw(raw) {
+  if (!raw || typeof raw !== 'object') return raw;
+  const searchUrl = str(raw.searchUrl || raw.ruleSearchUrl);
+  let ruleSearch = raw.ruleSearch;
+  if (!ruleSearch && (raw.ruleSearchList || raw.ruleSearchName)) {
+    ruleSearch = {
+      bookList: raw.ruleSearchList,
+      name: raw.ruleSearchName,
+      author: raw.ruleSearchAuthor,
+      kind: raw.ruleSearchKind,
+      lastChapter: raw.ruleSearchLastChapter,
+      coverUrl: raw.ruleSearchCoverUrl,
+      bookUrl: raw.ruleSearchNoteUrl,
+      intro: raw.ruleSearchIntroduce,
+    };
+  }
+  let ruleBookInfo = raw.ruleBookInfo;
+  if (!ruleBookInfo && (raw.ruleChapterUrl || raw.ruleIntroduce || raw.ruleBookName)) {
+    ruleBookInfo = {
+      name: raw.ruleBookName,
+      author: raw.ruleBookAuthor,
+      intro: raw.ruleIntroduce,
+      tocUrl: raw.ruleChapterUrl,
+    };
+  }
+  let ruleToc = raw.ruleToc;
+  if (!ruleToc && (raw.ruleChapterList || raw.ruleChapterName)) {
+    ruleToc = {
+      chapterList: raw.ruleChapterList,
+      chapterName: raw.ruleChapterName,
+      chapterUrl: raw.ruleContentUrl,
+    };
+  }
+  let ruleContent = raw.ruleContent;
+  if (!ruleContent && raw.ruleBookContent) {
+    ruleContent = {
+      content: raw.ruleBookContent,
+      replaceRegex: raw.ruleContentReplace,
+    };
+  }
+  return { ...raw, searchUrl, ruleSearch, ruleBookInfo, ruleToc, ruleContent };
+}
+
+function stripOptionalJsFields(obj, requiredKeys = []) {
+  if (!obj || typeof obj !== 'object') return undefined;
+  const out = {};
+  for (const [k, v] of Object.entries(obj)) {
+    const s = str(v);
+    if (!s) continue;
+    if (!requiredKeys.includes(k) && JS_RE.test(s)) continue; // 非核心展示字段含脚本时安全剔除，不执行
+    out[k] = s;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+function inspectLegadoSource(input) {
+  const raw = normalizeLegadoRaw(input);
   const reasons = [];
   if (!isLegadoSource(raw)) return { ok: false, reasons: ['不是标准 Legado 书源对象（缺少 bookSourceName 或 bookSourceUrl）'] };
   if (raw.enabled === false) reasons.push('书源本身标记为已禁用');
   if (raw.bookSourceType && Number(raw.bookSourceType) !== 0) reasons.push('非文本小说类书源（仅支持小说类型 0）');
-  const blob = flattenStrings({
+  if (!str(raw.searchUrl)) reasons.push('缺少 searchUrl');
+  if (!raw.ruleSearch || !str(raw.ruleSearch.bookList) || !str(raw.ruleSearch.name)) reasons.push('缺少 ruleSearch 书单规则');
+
+  const coreBlob = flattenStrings({
     searchUrl: raw.searchUrl,
     header: raw.header,
-    ruleSearch: raw.ruleSearch,
-    ruleBookInfo: raw.ruleBookInfo,
-    ruleToc: raw.ruleToc,
-    ruleContent: raw.ruleContent,
+    rsList: raw.ruleSearch && raw.ruleSearch.bookList,
+    rsName: raw.ruleSearch && raw.ruleSearch.name,
+    rsUrl: raw.ruleSearch && raw.ruleSearch.bookUrl,
+    tocUrl: raw.ruleBookInfo && raw.ruleBookInfo.tocUrl,
+    tocList: raw.ruleToc && raw.ruleToc.chapterList,
+    tocName: raw.ruleToc && raw.ruleToc.chapterName,
+    tocChUrl: raw.ruleToc && raw.ruleToc.chapterUrl,
+    content: raw.ruleContent && raw.ruleContent.content,
   }).join('\n');
-  if (JS_RE.test(blob)) reasons.push('包含 <js>/@js: 动态脚本（出于安全不执行不可信脚本）');
-  if (WEBVIEW_RE.test(blob)) reasons.push('依赖 webView 无头浏览器（不绕过站点反爬验证）');
-  if (!str(raw.searchUrl) && !str(raw.exploreUrl)) reasons.push('缺少 searchUrl');
-  if (!raw.ruleSearch || !str(raw.ruleSearch.bookList) || !str(raw.ruleSearch.name)) reasons.push('缺少 ruleSearch 书单规则');
-  return { ok: reasons.length === 0, reasons };
+
+  if (JS_RE.test(coreBlob)) reasons.push('核心规则含 <js>/@js: 动态脚本（出于安全不执行远程脚本）');
+  if (WEBVIEW_RE.test(coreBlob)) reasons.push('依赖 webView 无头浏览器（不绕过站点反爬验证）');
+  return { ok: reasons.length === 0, reasons, normalized: raw };
 }
 
-function convertLegadoSource(raw) {
-  const check = inspectLegadoSource(raw);
-  if (!check.ok) return { ok: false, name: str(raw && raw.bookSourceName) || '未命名书源', reasons: check.reasons };
+function convertLegadoSource(input) {
+  const check = inspectLegadoSource(input);
+  if (!check.ok) return { ok: false, name: str(input && input.bookSourceName) || '未命名书源', reasons: check.reasons };
+  const raw = check.normalized;
   let headers = {};
   if (raw.header) {
     if (typeof raw.header === 'string') {
@@ -218,19 +282,17 @@ function convertLegadoSource(raw) {
       headers = raw.header;
     }
   }
-  const cleanRuleObj = (o) => {
-    if (!o || typeof o !== 'object') return undefined;
-    const out = {};
-    for (const [k, v] of Object.entries(o)) if (str(v)) out[k] = str(v);
-    return Object.keys(out).length ? out : undefined;
-  };
+  const ruleSearch = stripOptionalJsFields(raw.ruleSearch, ['bookList', 'name', 'bookUrl']);
+  const ruleBookInfo = stripOptionalJsFields(raw.ruleBookInfo, ['tocUrl']);
+  const ruleToc = stripOptionalJsFields(raw.ruleToc, ['chapterList', 'chapterName', 'chapterUrl']);
+  const ruleContent = stripOptionalJsFields(raw.ruleContent, ['content']);
   const rule = {
     bookSourceUrl: str(raw.bookSourceUrl),
     ...(Object.keys(headers).length ? { headers } : {}),
-    ruleSearch: cleanRuleObj(raw.ruleSearch),
-    ...(cleanRuleObj(raw.ruleBookInfo) ? { ruleBookInfo: cleanRuleObj(raw.ruleBookInfo) } : {}),
-    ...(cleanRuleObj(raw.ruleToc) ? { ruleToc: cleanRuleObj(raw.ruleToc) } : {}),
-    ...(cleanRuleObj(raw.ruleContent) ? { ruleContent: cleanRuleObj(raw.ruleContent) } : {}),
+    ruleSearch,
+    ...(ruleBookInfo ? { ruleBookInfo } : {}),
+    ...(ruleToc ? { ruleToc } : {}),
+    ...(ruleContent ? { ruleContent } : {}),
   };
   const group = str(raw.bookSourceGroup);
   return {

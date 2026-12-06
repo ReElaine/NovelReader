@@ -441,10 +441,21 @@ async function searchSites(sites, query, siteId) {
 
 /** 从远程 HTTP/HTTPS URL 拉取书源 JSON 原文（自动支持系统代理，绝不执行脚本） */
 async function fetchJsonText(url) {
-  const r = await httpFetch(url, { ua: APP_UA, timeoutMs: 25000, maxBytes: 12 * 1024 * 1024 });
+  const r = await httpFetch(url, {
+    ua: BROWSER_UA,
+    headers: { Accept: 'application/json, text/plain;q=0.9, */*;q=0.5' },
+    timeoutMs: 25000,
+    maxBytes: 12 * 1024 * 1024,
+  });
+  if (r.status === 403 || r.status === 429) {
+    throw new Error(`远程书源接口拒绝访问（HTTP ${r.status}，可能启用了防爬验证或限流）`);
+  }
   if (r.status >= 400) throw new Error(`拉取书源链接失败（HTTP ${r.status}）`);
   const text = r.buf.toString('utf8').replace(/^\uFEFF/, '').trim();
   if (!text) throw new Error('远程链接返回内容为空');
+  if (/^<!doctype html|^<html/i.test(text) || (r.contentType.toLowerCase().includes('text/html') && !text.startsWith('[') && !text.startsWith('{'))) {
+    throw new Error('远程链接返回的是网页（HTML）而不是 JSON，可能是网页地址、需要浏览器验证，或链接已失效');
+  }
   return text;
 }
 
