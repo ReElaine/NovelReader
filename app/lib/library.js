@@ -538,6 +538,14 @@ class Library {
     return next;
   }
 
+  clearSites(driver) {
+    const list = this.listSites();
+    const next = driver ? list.filter((x) => x.driver !== driver) : [];
+    const removed = list.length - next.length;
+    this._writeSites(next);
+    return { removed, sites: next };
+  }
+
   importPresetSites() {
     const list = this.listSites();
     let added = 0;

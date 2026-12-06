@@ -348,9 +348,23 @@ function createApp(opts = {}) {
     },
 
     'POST /api/sites/import-json': async ({ body }) => {
+      let rawJson = body && body.json;
+      let url = str(body && body.url);
+      // 如果用户直接把 http(s) 链接贴进了 JSON 框，也自动识别为远程 JSON URL
+      if (!url && typeof rawJson === 'string' && /^https?:\/\/\S+$/i.test(rawJson.trim())) {
+        url = rawJson.trim();
+        rawJson = '';
+      }
+      if (url) {
+        try {
+          rawJson = await sources.fetchJsonText(url);
+        } catch (e) {
+          throw httpError(502, e.message);
+        }
+      }
       let res;
       try {
-        res = getLib().importSitesJson(body && body.json);
+        res = getLib().importSitesJson(rawJson);
       } catch (e) {
         throw httpError(400, '书源 JSON 格式错误：' + e.message);
       }
@@ -362,6 +376,11 @@ function createApp(opts = {}) {
         total: res.total,
         library: await scanPayload(),
       };
+    },
+
+    'POST /api/sites/clear': async ({ body }) => {
+      const res = getLib().clearSites(str(body && body.driver) || undefined);
+      return { removed: res.removed, library: await scanPayload() };
     },
 
     'GET /api/discover/toc': async ({ q }) => {

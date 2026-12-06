@@ -474,6 +474,24 @@ test('Legado 声明式书源解析：安全过滤、CSS/Jsoup/JSONPath 规则与
   // 2. 启动本地模拟站点，测试导入过滤 + 搜索 + 预览目录 + 试读章节 + 合并存 UTF-8 TXT
   const mockServer = http.createServer((mreq, mres) => {
     const u = new URL(mreq.url, 'http://127.0.0.1');
+    if (u.pathname === '/bundle.json') {
+      mres.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      mres.end(JSON.stringify([
+        {
+          bookSourceName: '远程链接自编源',
+          bookSourceUrl: `http://127.0.0.1:${mockServer.address().port}`,
+          searchUrl: '/search?q={{key}}',
+          ruleSearch: { bookList: 'div.results div.book', name: 'a.name@text', author: 'span.author@text', bookUrl: 'a.name@href' },
+        },
+        {
+          bookSourceName: '远程含脚本源',
+          bookSourceUrl: 'https://unsafe2.example.com',
+          searchUrl: '/s?q={{key}}',
+          ruleSearch: { bookList: 'div', name: '<js>1+1</js>' },
+        },
+      ]));
+      return;
+    }
     mres.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     if (u.pathname === '/search') {
       mres.end(`<div class="results"><div class="book">
@@ -569,6 +587,20 @@ test('Legado 声明式书源解析：安全过滤、CSS/Jsoup/JSONPath 规则与
     const binfo = await req(app.port, 'GET', '/api/book/info?key=' + encodeURIComponent(picked.book.id));
     assert.ok(binfo.units.some((u) => u.title === '第一章 启程'));
     assert.ok(binfo.units.some((u) => u.title === '第二章 星河'));
+
+    // 3. 测试从远程 JSON 链接拉取导入（及清空书源）
+    const urlImp = await req(app.port, 'POST', '/api/sites/import-json', { url: `${baseUrl}/bundle.json` });
+    assert.strictEqual(urlImp.added, 1);
+    assert.strictEqual(urlImp.skippedCount, 1);
+    assert.ok(urlImp.library.sites.some((s) => s.name === '远程链接自编源'));
+
+    // 把 URL 直接填在 json 字段里也能自动识别
+    const urlImp2 = await req(app.port, 'POST', '/api/sites/import-json', { json: `${baseUrl}/bundle.json` });
+    assert.strictEqual(urlImp2.updated, 1);
+
+    const cleared = await req(app.port, 'POST', '/api/sites/clear', { driver: 'legado' });
+    assert.ok(cleared.removed >= 2);
+    assert.ok(!cleared.library.sites.some((s) => s.driver === 'legado'));
   } finally {
     mockServer.close();
   }

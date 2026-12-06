@@ -531,25 +531,37 @@ async function queryOneSite(site, query) {
   return [];
 }
 
-/** 并发检索多个站内书源，返回 { results, statuses } */
+/** 并发检索多个站内书源（受控并发，防止导入大批书源时打爆网络），返回 { results, statuses } */
 async function searchSites(sites, query, siteId) {
   const targets = (sites || []).filter((s) => (!siteId || s.id === siteId) && canDirectSearch(s));
   const q = str(query);
-  const active = q ? targets : targets.filter(canBrowse);
-  if (!active.length) {
+  const pool = q ? targets : targets.filter(canBrowse);
+  if (!pool.length) {
     return {
       results: [],
       statuses: targets.map((s) => ({ id: s.id, name: s.name, ok: true, count: 0, note: '请输入关键词检索' })),
     };
   }
-  const settled = await Promise.all(active.map(async (s) => {
-    try {
-      const list = await queryOneSite(s, q);
-      return { site: s, ok: true, list };
-    } catch (e) {
-      return { site: s, ok: false, list: [], error: e.message || String(e) };
+  const MAX_MULTI = 12;
+  const truncatedCount = !siteId && pool.length > MAX_MULTI ? pool.length - MAX_MULTI : 0;
+  const active = truncatedCount ? pool.slice(0, MAX_MULTI) : pool;
+
+  const settled = new Array(active.length);
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < active.length) {
+      const idx = cursor++;
+      const s = active[idx];
+      try {
+        const list = await queryOneSite(s, q);
+        settled[idx] = { site: s, ok: true, list };
+      } catch (e) {
+        settled[idx] = { site: s, ok: false, list: [], error: e.message || String(e) };
+      }
     }
-  }));
+  };
+  await Promise.all(Array.from({ length: Math.min(5, active.length) }, worker));
+
   const results = [];
   const statuses = [];
   for (const r of settled) {
@@ -563,7 +575,19 @@ async function searchSites(sites, query, siteId) {
     });
     results.push(...r.list);
   }
+  if (truncatedCount > 0) {
+    statuses.push({ id: '_more', name: `另有 ${truncatedCount} 个书源未参与全搜`, ok: true, count: 0 });
+  }
   return { results, statuses };
+}
+
+/** 从远程 HTTP/HTTPS URL 拉取书源 JSON 原文（自动支持系统代理，绝不执行脚本） */
+async function fetchJsonText(url) {
+  const r = await httpFetch(url, { ua: APP_UA, timeoutMs: 25000, maxBytes: 12 * 1024 * 1024 });
+  if (r.status >= 400) throw new Error(`拉取书源链接失败（HTTP ${r.status}）`);
+  const text = r.buf.toString('utf8').replace(/^\uFEFF/, '').trim();
+  if (!text) throw new Error('远程链接返回内容为空');
+  return text;
 }
 
 /** 安全下载 EPUB 或 TXT 直链并校验内容格式 */
@@ -594,6 +618,7 @@ module.exports = {
   canBrowse,
   searchSites,
   downloadEbook,
+  fetchJsonText,
   fetchLegadoToc: (site, bookUrl) => legado.fetchLegadoToc(site, bookUrl, encodeGbkPercent),
   fetchLegadoChapter: (site, chapterUrl) => legado.fetchLegadoChapter(site, chapterUrl),
   pullLegadoBookToTxt: (site, opts) => legado.pullLegadoBookToTxt(site, opts, encodeGbkPercent),

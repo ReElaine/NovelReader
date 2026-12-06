@@ -1055,30 +1055,44 @@ function editSite(site) {
 }
 
 function importSitesJsonModal() {
-  openForm('导入书源 JSON（支持 Legado 3.0 声明式格式）', `
-    <p class="form-hint" style="margin:0 0 10px">支持直接导入标准 <strong>Legado（阅读 3.0）书源 JSON</strong>（单条对象或整包数组）以及 NovelReader 书源 JSON。出于安全与合规考虑，引擎会<strong>自动跳过含 &lt;js&gt;/@js: 脚本或 webView 的书源</strong>，仅导入纯声明式规则。</p>
+  openForm('导入书源（链接 / 文件 / JSON）', `
+    <p class="form-hint" style="margin:0 0 12px">支持标准 <strong>Legado 3.0 书源 JSON</strong>（单条或数组）以及 OPDS / 自定义书源 JSON。导入时会自动走本机代理并<strong>跳过含 &lt;js&gt;/@js: 脚本或 webView 的条目</strong>，只保留安全的声明式规则。</p>
+    <label>方式一：粘贴远程 JSON 链接（https://…）</label>
+    <input type="text" name="url" id="siteJsonUrl" placeholder="https://example.com/my-sources.json（填写此项即可直接导入，下方可留空）">
+    <label>方式二：从本地 .json 文件读取，或直接粘贴 JSON 内容</label>
     <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
-      <button type="button" id="pickSiteJsonFileBtn" class="btn sm">${IC.upload}<span>从本地 .json 文件读取…</span></button>
-      <span id="siteJsonFileHint" class="muted" style="font-size:12px">或直接在下方粘贴 JSON 内容</span>
+      <button type="button" id="pickSiteJsonFileBtn" class="btn sm">${IC.upload}<span>选择本地 .json 文件…</span></button>
+      <span id="siteJsonFileHint" class="muted" style="font-size:12px">也支持直接把远程链接贴进下方文本框</span>
       <input type="file" id="siteJsonFileInput" accept=".json,.txt" hidden>
     </div>
-    <textarea name="json" id="siteJsonTextarea" rows="10" required placeholder='粘贴 Legado 3.0 书源 JSON 或 OPDS/自定义书源 JSON…'></textarea>`,
+    <textarea name="json" id="siteJsonTextarea" rows="8" placeholder='粘贴书源 JSON 原文或远程链接…'></textarea>`,
   async (fd) => {
-    const r = await api('/api/sites/import-json', { body: { json: fd.get('json') } });
-    setLibrary(r.library);
-    renderAll();
-    const msg = `导入完成：新增 ${r.added} 条${r.updated ? `，更新 ${r.updated} 条` : ''}${r.skippedCount ? `，自动跳过 ${r.skippedCount} 条（含 JS/webView 或不完整规则）` : ''}`;
-    toast(msg, r.added === 0 && r.updated === 0 && r.skippedCount > 0);
-    if (r.skippedCount > 0 && r.skippedSample && r.skippedSample.length) {
-      setTimeout(() => {
-        openConfirm(
-          '书源导入汇总',
-          msg,
-          '部分已跳过条目原因：\n' + r.skippedSample.map((s) => `• ${s.name}：${s.reasons.join('；')}`).join('\n'),
-          '知道了',
-          'primary'
-        );
-      }, 120);
+    const url = String(fd.get('url') || '').trim();
+    const json = String(fd.get('json') || '').trim();
+    if (!url && !json) throw new Error('请填写远程链接，或粘贴/选择书源 JSON 内容');
+    const okBtn = $('#modalOk');
+    okBtn.disabled = true;
+    okBtn.textContent = url || /^https?:\/\//i.test(json) ? '正在拉取并解析…' : '正在解析…';
+    try {
+      const r = await api('/api/sites/import-json', { body: { url, json } });
+      setLibrary(r.library);
+      renderAll();
+      const msg = `共检测 ${r.total} 条：新增 ${r.added} 条${r.updated ? `，更新 ${r.updated} 条` : ''}${r.skippedCount ? `，安全跳过 ${r.skippedCount} 条（含 JS/webView 或不完整规则）` : ''}`;
+      toast(msg, r.added === 0 && r.updated === 0 && r.skippedCount > 0);
+      if (r.skippedCount > 0 && r.skippedSample && r.skippedSample.length) {
+        setTimeout(() => {
+          openConfirm(
+            '书源导入汇总',
+            msg,
+            '部分已跳过条目原因：\n' + r.skippedSample.map((s) => `• ${s.name}：${s.reasons.join('；')}`).join('\n'),
+            '知道了',
+            'primary'
+          );
+        }, 120);
+      }
+    } finally {
+      okBtn.disabled = false;
+      okBtn.textContent = '导入书源';
     }
   }, '导入书源', 'primary', true);
 
@@ -2031,6 +2045,17 @@ function bind() {
   $('#newSiteBtn').onclick = () => S.lib ? editSite(null) : toast('请先连接书库', true);
   $('#presetSitesBtn').onclick = guard(() => enableBuiltinPresets(false));
   $('#importSitesJsonBtn').onclick = () => S.lib ? importSitesJsonModal() : toast('请先连接书库', true);
+  $('#clearSitesBtn').onclick = guard(async () => {
+    if (!S.lib) { toast('请先连接书库', true); return; }
+    if (!S.sites.length) { toast('书源列表已经是空的'); return; }
+    const ok = await openConfirm('清空全部书源', `确定移除当前全部 ${S.sites.length} 个书源吗？`, '只清空 sites.json，不影响你书库里已经保存的书目和本地正文。', '全部清空', 'danger');
+    if (!ok) return;
+    const r = await api('/api/sites/clear', { body: {} });
+    setLibrary(r.library);
+    resetDiscover();
+    renderAll();
+    toast(`已清空 ${r.removed} 个书源`);
+  });
   $('#siteKindGroup').onclick = (e) => {
     const b = e.target.closest('[data-kind]');
     if (!b) return;
