@@ -354,7 +354,35 @@ function createApp(opts = {}) {
       } catch (e) {
         throw httpError(400, '书源 JSON 格式错误：' + e.message);
       }
-      return { added: res.added, total: res.total, library: await scanPayload() };
+      return {
+        added: res.added,
+        updated: res.updated,
+        skippedCount: res.skippedCount,
+        skippedSample: res.skippedSample,
+        total: res.total,
+        library: await scanPayload(),
+      };
+    },
+
+    'GET /api/discover/toc': async ({ q }) => {
+      const l = getLib();
+      const siteId = str(q.get('siteId'));
+      const bookUrl = str(q.get('bookUrl'));
+      const site = l.listSites().find((s) => s.id === siteId);
+      if (!site || site.driver !== 'legado') throw httpError(404, '未找到对应的 Legado 书源');
+      if (!/^https?:\/\//i.test(bookUrl)) throw httpError(400, '无效的书籍链接');
+      return sources.fetchLegadoToc(site, bookUrl);
+    },
+
+    'GET /api/discover/chapter': async ({ q }) => {
+      const l = getLib();
+      const siteId = str(q.get('siteId'));
+      const chapterUrl = str(q.get('chapterUrl'));
+      const site = l.listSites().find((s) => s.id === siteId);
+      if (!site || site.driver !== 'legado') throw httpError(404, '未找到对应的 Legado 书源');
+      if (!/^https?:\/\//i.test(chapterUrl)) throw httpError(400, '无效的章节链接');
+      const text = await sources.fetchLegadoChapter(site, chapterUrl);
+      return { text };
     },
 
     'GET /api/discover/search': async ({ q }) => {
@@ -427,15 +455,33 @@ function createApp(opts = {}) {
       }
 
       let downloaded = false;
+      let chapterStats = null;
       if (downloadUrl) {
         const site = sourceId ? scan.sites.find((s) => s.id === sourceId) : null;
         const headers = (site && site.rule && site.rule.headers && typeof site.rule.headers === 'object') ? site.rule.headers : {};
         const file = await sources.downloadEbook(downloadUrl, downloadFormat, headers);
         book = l.importFile(book.id, `${book.title}${file.ext}`, file.buf, !!book.file);
         downloaded = true;
+      } else if (body.pullChapters && url && sourceId) {
+        const site = scan.sites.find((s) => s.id === sourceId);
+        if (!site || site.driver !== 'legado') throw httpError(400, '该书源不支持章节拉取');
+        const pulled = await sources.pullLegadoBookToTxt(site, {
+          title: book.title,
+          author: book.author,
+          bookUrl: url,
+          maxChapters: Number(body.maxChapters) || 200,
+        });
+        book = l.importFile(book.id, `${book.title}.txt`, pulled.buf, !!book.file);
+        downloaded = true;
+        chapterStats = {
+          total: pulled.totalChapters,
+          fetched: pulled.fetchedChapters,
+          failed: pulled.failedChapters,
+          truncated: pulled.truncated,
+        };
       }
 
-      return { book, downloaded, existed: !!existing, library: await scanPayload() };
+      return { book, downloaded, existed: !!existing, chapterStats, library: await scanPayload() };
     },
 
     'POST /api/progress': ({ body }) => {

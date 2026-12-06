@@ -87,6 +87,7 @@ const S = {
 const DRIVER_LABELS = {
   gutendex: '公版电子书 · 可直下',
   opds: 'OPDS 书库 · 可直下',
+  legado: 'Legado 声明式',
   zongheng: '内置直连',
   jjwxc: '内置直连',
   sfacg: '内置直连',
@@ -743,7 +744,7 @@ function renderDiscover() {
   }
 
   listEl.innerHTML = S.discoverResults.map((it, idx) => {
-    const fmt = it.downloads[0] ? it.downloads[0].format.toUpperCase() : '原站';
+    const fmt = it.downloads[0] ? it.downloads[0].format.toUpperCase() : (it.canPullChapters ? 'TXT' : '原站');
     const tone = hashTone(it.title + it.sourceId);
     const dl0 = it.downloads[0] || null;
     let mainBtn = '';
@@ -755,6 +756,9 @@ function renderDiscover() {
       mainBtn = `<button class="btn accent sm" data-dact="pick-dl" data-idx="${idx}">${IC.upload}<span>${it.existingBookId ? `补充下载 ${dl0.label}` : `下载入库 (${dl0.label})`}</span></button>`;
       if (!it.existingBookId) secBtn = `<button class="btn sm" data-dact="pick" data-idx="${idx}">仅收书目</button>`;
       else secBtn = `<button class="btn ghost sm" data-dact="goto-book" data-bid="${esc(it.existingBookId)}">已在书库</button>`;
+    } else if (it.canPullChapters) {
+      mainBtn = `<button class="btn accent sm" data-dact="pick-chapters" data-idx="${idx}">${IC.upload}<span>${it.existingBookId ? '拉取正文补全' : '拉取正文存 TXT'}</span></button>`;
+      secBtn = `<button class="btn sm" data-dact="preview-toc" data-idx="${idx}">预览目录</button>`;
     } else if (it.existingBookId) {
       mainBtn = `<button class="btn sm" data-dact="goto-book" data-bid="${esc(it.existingBookId)}">${IC.check}<span>已在书库 · 查看</span></button>`;
     } else {
@@ -773,6 +777,7 @@ function renderDiscover() {
           <div class="pick-tags">
             <span class="badge accent">${esc(it.sourceName)}</span>
             ${it.downloads.map((d) => `<span class="badge ok">${esc(d.label)} 可下载</span>`).join('')}
+            ${it.canPullChapters ? '<span class="badge ok">可拉取章节</span>' : ''}
             ${it.tags.slice(0, 2).map((t) => `<span class="badge">${esc(t)}</span>`).join('')}
           </div>
         </div>
@@ -811,13 +816,14 @@ async function runDiscover(query, siteId) {
   }
 }
 
-async function pickResult(idx, withDownload, btnEl) {
+async function pickResult(idx, withDownload, btnEl, opts = {}) {
   const it = S.discoverResults[idx];
   if (!it) return;
   const dl = withDownload ? it.downloads[0] : null;
+  const pullChapters = !!opts.pullChapters;
   if (btnEl) {
     btnEl.disabled = true;
-    btnEl.textContent = dl ? `正在下载 ${dl.label}…` : '加入中…';
+    btnEl.textContent = pullChapters ? '正在拉取章节…' : (dl ? `正在下载 ${dl.label}…` : '加入中…');
   }
   try {
     const r = await api('/api/discover/pick', {
@@ -833,10 +839,10 @@ async function pickResult(idx, withDownload, btnEl) {
         url: it.url,
         existingBookId: it.existingBookId,
         ...(dl ? { downloadUrl: dl.url, downloadFormat: dl.format } : {}),
+        ...(pullChapters ? { pullChapters: true, maxChapters: opts.maxChapters || 200 } : {}),
       },
     });
     setLibrary(r.library);
-    // 原地更新结果卡片状态，不打断连续挑书
     for (const row of S.discoverResults) {
       if (row.title === it.title && (row.author || '') === (it.author || '')) {
         row.existingBookId = r.book.id;
@@ -844,10 +850,79 @@ async function pickResult(idx, withDownload, btnEl) {
       }
     }
     renderAll();
-    toast(r.downloaded ? `《${r.book.title}》正文已下载并入库，可直接阅读！` : `《${r.book.title}》已加入书库`);
+    if (r.chapterStats) {
+      const cs = r.chapterStats;
+      toast(`《${r.book.title}》已拉取 ${cs.fetched}/${cs.total} 章存为 UTF-8 TXT${cs.truncated ? '（已按上限截断）' : ''}，可直接阅读！`);
+    } else {
+      toast(r.downloaded ? `《${r.book.title}》正文已下载并入库，可直接阅读！` : `《${r.book.title}》已加入书库`);
+    }
   } catch (e) {
     renderDiscover();
     throw e;
+  }
+}
+
+async function previewLegadoToc(idx) {
+  const it = S.discoverResults[idx];
+  if (!it || !it.url) return;
+  openForm(
+    `目录预览 · 《${it.title}》`,
+    `<div id="tocPreviewWrap" class="toc-preview-wrap">
+      <div class="loading-state" style="padding:28px"><div class="spinner"></div><div>正在按书源规则解析目录…</div></div>
+    </div>`,
+    async (fd) => {
+      const maxChapters = Number(fd.get('maxChapters') || 200);
+      await pickResult(idx, false, null, { pullChapters: true, maxChapters });
+    },
+    '拉取正文存 TXT',
+    'accent',
+    true
+  );
+  $('#modalOk').disabled = true;
+  try {
+    const data = await api(`/api/discover/toc?siteId=${encodeURIComponent(it.sourceId)}&bookUrl=${encodeURIComponent(it.url)}`);
+    const chs = data.chapters || [];
+    const wrap = $('#tocPreviewWrap');
+    if (!wrap) return;
+    if (!chs.length) {
+      wrap.innerHTML = '<div class="callout warn">未能从该页解析出任何章节，请检查书源的 ruleToc 规则。</div>';
+      return;
+    }
+    $('#modalOk').disabled = false;
+    wrap.innerHTML = `
+      <div class="toc-preview-head">
+        <span>共解析到 <strong>${chs.length}</strong> 章（点击任意章节可试读验证正文规则）</span>
+        <label style="margin:0;display:inline-flex;align-items:center;gap:6px">单次最多拉取
+          <select name="maxChapters" style="width:auto;padding:4px 8px">
+            <option value="50">前 50 章</option>
+            <option value="200" selected>前 200 章</option>
+            <option value="500">前 500 章</option>
+            <option value="1000">前 1000 章</option>
+          </select>
+        </label>
+      </div>
+      <div class="toc-preview-grid">
+        <ul class="toc-preview-list" id="tocPreviewList">
+          ${chs.slice(0, 300).map((c, i) => `<li data-ch-i="${i}">${esc(c.title)}</li>`).join('')}
+          ${chs.length > 300 ? `<li class="muted" style="cursor:default">… 其余 ${chs.length - 300} 章已省略显示</li>` : ''}
+        </ul>
+        <div class="toc-preview-reader" id="tocPreviewReader">
+          <div class="muted" style="padding:20px;text-align:center">点击左侧任意章节试读正文</div>
+        </div>
+      </div>`;
+    $('#tocPreviewList').onclick = guard(async (e) => {
+      const li = e.target.closest('li[data-ch-i]');
+      if (!li) return;
+      const ch = chs[Number(li.dataset.chI)];
+      $$('#tocPreviewList li').forEach((n) => n.classList.toggle('current', n === li));
+      const box = $('#tocPreviewReader');
+      box.innerHTML = '<div class="muted" style="padding:20px;text-align:center">正在拉取章节正文…</div>';
+      const r = await api(`/api/discover/chapter?siteId=${encodeURIComponent(it.sourceId)}&chapterUrl=${encodeURIComponent(ch.url)}`);
+      box.innerHTML = `<h4>${esc(ch.title)}</h4><div class="pre">${esc(r.text || '（正文解析为空）')}</div>`;
+    });
+  } catch (e) {
+    const wrap = $('#tocPreviewWrap');
+    if (wrap) wrap.innerHTML = `<div class="callout warn">${esc(e.message)}</div>`;
   }
 }
 
@@ -936,6 +1011,7 @@ function editSite(site) {
     <label>站内解析驱动</label>
     <select name="driver">${[
       ['opds', 'OPDS 1.2 / 2.0 电子书库（Calibre-Web / Kavita / Komga，可逛书单并直下 EPUB/TXT）'],
+      ['legado', 'Legado 3.0 声明式书源（支持 CSS/Jsoup/JSONPath，不执行 JS 脚本）'],
       ['json', '自定义 JSON 接口（配置提取规则，站内直接出书卡）'],
       ['html', '自定义 HTML 规则（正则解析页面，站内直接出书卡）'],
       ['gutendex', '内置：Project Gutenberg 公版电子书库'],
@@ -979,23 +1055,40 @@ function editSite(site) {
 }
 
 function importSitesJsonModal() {
-  openForm('导入书源 JSON', `
-    <label>粘贴单条或多条书源 JSON（自动合并写入 sites.json）</label>
-    <textarea name="json" rows="9" required placeholder='[
-  {
-    "name": "我的 Calibre OPDS",
-    "kind": "电子书库",
-    "driver": "opds",
-    "feedUrl": "https://your-opds.example.com/opds",
-    "searchUrl": "https://your-opds.example.com/opds/search/{q}"
-  }
-]'></textarea>`,
+  openForm('导入书源 JSON（支持 Legado 3.0 声明式格式）', `
+    <p class="form-hint" style="margin:0 0 10px">支持直接导入标准 <strong>Legado（阅读 3.0）书源 JSON</strong>（单条对象或整包数组）以及 NovelReader 书源 JSON。出于安全与合规考虑，引擎会<strong>自动跳过含 &lt;js&gt;/@js: 脚本或 webView 的书源</strong>，仅导入纯声明式规则。</p>
+    <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
+      <button type="button" id="pickSiteJsonFileBtn" class="btn sm">${IC.upload}<span>从本地 .json 文件读取…</span></button>
+      <span id="siteJsonFileHint" class="muted" style="font-size:12px">或直接在下方粘贴 JSON 内容</span>
+      <input type="file" id="siteJsonFileInput" accept=".json,.txt" hidden>
+    </div>
+    <textarea name="json" id="siteJsonTextarea" rows="10" required placeholder='粘贴 Legado 3.0 书源 JSON 或 OPDS/自定义书源 JSON…'></textarea>`,
   async (fd) => {
     const r = await api('/api/sites/import-json', { body: { json: fd.get('json') } });
     setLibrary(r.library);
     renderAll();
-    toast(`已导入 ${r.total} 条书源配置`);
-  }, '导入');
+    const msg = `导入完成：新增 ${r.added} 条${r.updated ? `，更新 ${r.updated} 条` : ''}${r.skippedCount ? `，自动跳过 ${r.skippedCount} 条（含 JS/webView 或不完整规则）` : ''}`;
+    toast(msg, r.added === 0 && r.updated === 0 && r.skippedCount > 0);
+    if (r.skippedCount > 0 && r.skippedSample && r.skippedSample.length) {
+      setTimeout(() => {
+        openConfirm(
+          '书源导入汇总',
+          msg,
+          '部分已跳过条目原因：\n' + r.skippedSample.map((s) => `• ${s.name}：${s.reasons.join('；')}`).join('\n'),
+          '知道了',
+          'primary'
+        );
+      }, 120);
+    }
+  }, '导入书源', 'primary', true);
+
+  $('#pickSiteJsonFileBtn').onclick = () => $('#siteJsonFileInput').click();
+  $('#siteJsonFileInput').onchange = async (e) => {
+    const f = e.target.files && e.target.files[0];
+    if (!f) return;
+    $('#siteJsonTextarea').value = await f.text();
+    $('#siteJsonFileHint').textContent = `已加载 ${f.name}（${formatBytes(f.size)}）`;
+  };
 }
 
 /* ---------------- 现代弹窗（表单 / 确认 / 输入） ---------------- */
@@ -1927,6 +2020,8 @@ function bind() {
     else if (act === 'browse-now') await runDiscover('', '');
     else if (act === 'pick') await pickResult(Number(actEl.dataset.idx), false, actEl);
     else if (act === 'pick-dl') await pickResult(Number(actEl.dataset.idx), true, actEl);
+    else if (act === 'pick-chapters') await previewLegadoToc(Number(actEl.dataset.idx));
+    else if (act === 'preview-toc') await previewLegadoToc(Number(actEl.dataset.idx));
     else if (act === 'preview') previewResult(Number(actEl.dataset.idx));
     else if (act === 'read-book') await openBook(actEl.dataset.bid);
     else if (act === 'goto-book') { S.selBook = actEl.dataset.bid; switchView('library'); renderBooks(); renderBookDetail(); }

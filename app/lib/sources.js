@@ -3,6 +3,7 @@
 // 遵循公开访问原则：遇到验证码/反爬拦截时直接报告状态，绝不尝试绕过。
 const { str, toList } = require('./util');
 const { getProxyUrl, fetchWithProxy } = require('./proxy');
+const legado = require('./legado');
 
 const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const APP_UA = 'NovelReader/0.2 (Personal local ebook reader)';
@@ -510,7 +511,7 @@ const BUILTIN_DRIVERS = {
 
 function canDirectSearch(site) {
   const d = site && site.driver;
-  return !!(d && (d === 'opds' || d === 'json' || d === 'html' || BUILTIN_DRIVERS[d]));
+  return !!(d && (d === 'opds' || d === 'json' || d === 'html' || d === 'legado' || BUILTIN_DRIVERS[d]));
 }
 
 function canBrowse(site) {
@@ -526,6 +527,7 @@ async function queryOneSite(site, query) {
   if (d === 'opds') return runOpds(site, query);
   if (d === 'json') return runCustomJson(site, query);
   if (d === 'html') return runCustomHtml(site, query);
+  if (d === 'legado') return legado.searchLegado(site, query, encodeGbkPercent);
   return [];
 }
 
@@ -592,5 +594,8 @@ module.exports = {
   canBrowse,
   searchSites,
   downloadEbook,
+  fetchLegadoToc: (site, bookUrl) => legado.fetchLegadoToc(site, bookUrl, encodeGbkPercent),
+  fetchLegadoChapter: (site, chapterUrl) => legado.fetchLegadoChapter(site, chapterUrl),
+  pullLegadoBookToTxt: (site, opts) => legado.pullLegadoBookToTxt(site, opts, encodeGbkPercent),
   BUILTIN_DRIVERS: Object.keys(BUILTIN_DRIVERS),
 };

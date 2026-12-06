@@ -8,13 +8,14 @@ const {
 } = require('./util');
 const { decodeText, splitChapters, isHeading } = require('./txt');
 const { parseEpub } = require('./epub');
+const legado = require('./legado');
 
 const BOOK_EXTS = ['.txt', '.epub'];
 const BOOK_ORDER = ['id', 'title', 'author', 'aliases', 'tags', 'status', 'summary', 'sources', 'file', 'foundVia', 'notes', 'addedAt', 'updatedAt'];
 const FIND_ORDER = ['id', 'title', 'status', 'genre', 'platformHints', 'clues', 'evidenceRequired', 'excluded', 'candidates', 'resolvedBookId', 'notes', 'aiReplies', 'createdAt', 'updatedAt'];
 const SITE_ORDER = ['id', 'name', 'kind', 'driver', 'homeUrl', 'feedUrl', 'searchUrl', 'rule', 'note'];
 const SITE_KINDS = ['正版原站', '资源站', '电子书库', '书评社区'];
-const SITE_DRIVERS = ['link', 'opds', 'json', 'html', 'gutendex', 'zongheng', 'jjwxc', 'sfacg', 'wikisource'];
+const SITE_DRIVERS = ['link', 'opds', 'json', 'html', 'legado', 'gutendex', 'zongheng', 'jjwxc', 'sfacg', 'wikisource'];
 
 const PRESET_SITES = [
   { id: 'site-gutenberg-zh', name: 'Gutenberg 中文公版', kind: '电子书库', driver: 'gutendex', homeUrl: 'https://www.gutenberg.org/', rule: { languages: 'zh' }, note: '免费中文古典公版电子书，支持站内逛书单与一键下载 EPUB/TXT' },
@@ -513,7 +514,9 @@ class Library {
     if (driver === 'link' && !homeUrl && !searchUrl) throw Object.assign(new Error('首页链接和搜索链接至少填写一个'), { status: 400 });
     if (driver === 'opds' && !feedUrl && !homeUrl && !searchUrl) throw Object.assign(new Error('OPDS 书源需要填写 Feed 地址'), { status: 400 });
     if ((driver === 'json' || driver === 'html') && !searchUrl && !feedUrl) throw Object.assign(new Error('自定义书源需要填写搜索接口或书单 Feed 地址'), { status: 400 });
-    for (const u of [homeUrl, feedUrl, searchUrl].filter(Boolean)) {
+    if (driver === 'legado' && !homeUrl) throw Object.assign(new Error('Legado 书源需要填写站点根地址（bookSourceUrl）'), { status: 400 });
+    const urlsToCheck = driver === 'legado' ? [homeUrl, feedUrl].filter(Boolean) : [homeUrl, feedUrl, searchUrl].filter(Boolean);
+    for (const u of urlsToCheck) {
       if (!/^https?:\/\//i.test(u)) throw Object.assign(new Error('站点链接必须以 http:// 或 https:// 开头'), { status: 400 });
     }
     const idx = id ? list.findIndex((x) => x.id === id) : -1;
@@ -561,15 +564,29 @@ class Library {
     if (!arr) throw Object.assign(new Error('书源 JSON 必须是对象或数组'), { status: 400 });
     const list = this.listSites();
     let added = 0;
+    let updated = 0;
+    const skipped = [];
     for (const item of arr) {
-      const s = this._normalizeSite(item);
-      if (!s) continue;
+      let candidate = item;
+      if (legado.isLegadoSource(item)) {
+        const conv = legado.convertLegadoSource(item);
+        if (!conv.ok) {
+          skipped.push({ name: conv.name, reasons: conv.reasons });
+          continue;
+        }
+        candidate = conv.site;
+      }
+      const s = this._normalizeSite(candidate);
+      if (!s) {
+        skipped.push({ name: str(item && (item.name || item.bookSourceName)) || '未知项', reasons: ['缺少名称或有效地址'] });
+        continue;
+      }
       const idx = list.findIndex((x) => x.id === s.id || x.name.toLowerCase() === s.name.toLowerCase());
-      if (idx >= 0) list[idx] = s;
+      if (idx >= 0) { list[idx] = s; updated++; }
       else { list.push(s); added++; }
     }
-    this._writeSites(list);
-    return { added, total: arr.length, sites: list };
+    if (added > 0 || updated > 0) this._writeSites(list);
+    return { added, updated, skippedCount: skipped.length, skippedSample: skipped.slice(0, 12), total: arr.length, sites: list };
   }
 }
 

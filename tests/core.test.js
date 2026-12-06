@@ -446,3 +446,130 @@ test('一步导入 TXT / EPUB：智能清洗书名、提取作者简介、GBK转
   assert.strictEqual(qe.book.author, '示例作者乙');
   assert.strictEqual(qe.chapterCount, 5);
 });
+
+test('Legado 声明式书源解析：安全过滤、CSS/Jsoup/JSONPath 规则与全链路拉取存 TXT', async () => {
+  const http = require('http');
+  const legado = require('../app/lib/legado');
+  const sources = require('../app/lib/sources');
+
+  // 1. 规则求值器单元测试
+  const doc = {
+    isJson: false,
+    baseUrl: 'https://demo.example.com/',
+    node: legado.parseHtml('<div class="list"><div class="item"><h3><a href="/b/1">星砂[广告]</a></h3><span class="au">作者：甲</span></div><div class="item"><h3><a href="/b/2">雾港</a></h3></div></div>'),
+  };
+  const items = legado.evalElements(doc, 'class.list@class.item');
+  assert.strictEqual(items.length, 2);
+  assert.strictEqual(legado.evalString(items[0], 'tag.h3@tag.a@text##\\[广告\\]##'), '星砂');
+  assert.strictEqual(legado.evalString(items[0], 'span.missing||span.au@text##作者：##'), '甲');
+  assert.strictEqual(legado.evalElements(doc, 'div.item!0').length, 1);
+
+  const jCtx = { isJson: true, data: { data: { list: [{ name: '测试书', id: 7 }] } } };
+  assert.strictEqual(legado.evalString(jCtx, '$.data.list[0].name'), '测试书');
+
+  const postSpec = legado.parseLegadoUrlSpec('/s.php,{"method":"POST","body":"kw={{key}}&p={{page}}","charset":"gbk"}', 'https://demo.example.com', { key: '天官', page: 2 }, sources.encodeGbkPercent);
+  assert.strictEqual(postSpec.method, 'POST');
+  assert.strictEqual(postSpec.body, 'kw=%CC%EC%B9%D9&p=2');
+
+  // 2. 启动本地模拟站点，测试导入过滤 + 搜索 + 预览目录 + 试读章节 + 合并存 UTF-8 TXT
+  const mockServer = http.createServer((mreq, mres) => {
+    const u = new URL(mreq.url, 'http://127.0.0.1');
+    mres.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    if (u.pathname === '/search') {
+      mres.end(`<div class="results"><div class="book">
+        <a class="name" href="/book/101">星海示例传</a>
+        <span class="author">作者：自编测试</span>
+        <span class="kind">西幻,完结</span>
+        <p class="intro">一段用来测试 Legado 声明式规则的自编简介。</p>
+      </div></div>`);
+    } else if (u.pathname === '/book/101') {
+      mres.end(`<div class="info"><a class="toc-link" href="/toc/101">查看目录</a></div>`);
+    } else if (u.pathname === '/toc/101') {
+      mres.end(`<ul id="chapters"><li><a href="/ch/1">第一章 启程</a></li><li><a href="/ch/2">第二章 星河</a></li></ul>`);
+    } else if (u.pathname === '/ch/1') {
+      mres.end(`<div id="content"><p>第一段文字。</p><p>去广告标记第二段文字。</p></div>`);
+    } else if (u.pathname === '/ch/2') {
+      mres.end(`<div id="content"><p>第二章正文内容。</p></div>`);
+    } else {
+      mres.end('not found');
+    }
+  });
+  await new Promise((r) => mockServer.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${mockServer.address().port}`;
+  try {
+    const libDir = copySample('legado-lib');
+    const dataDir = freshDir('legado-data');
+    const app = await startApp(dataDir, libDir);
+
+    const bundle = [
+      {
+        bookSourceName: '自编测试声明式源',
+        bookSourceUrl: baseUrl,
+        bookSourceGroup: '自编测试',
+        searchUrl: '/search?q={{key}}',
+        ruleSearch: { bookList: 'div.results div.book', name: 'a.name@text', author: 'span.author@text', kind: 'span.kind@text', intro: 'p.intro@text', bookUrl: 'a.name@href' },
+        ruleBookInfo: { tocUrl: 'a.toc-link@href' },
+        ruleToc: { chapterList: 'id.chapters@tag.li', chapterName: 'tag.a@text', chapterUrl: 'tag.a@href' },
+        ruleContent: { content: 'id.content@text', replaceRegex: '##去广告标记##' },
+      },
+      {
+        bookSourceName: '带脚本的不安全源',
+        bookSourceUrl: 'https://unsafe.example.com',
+        searchUrl: '/s?q={{key}}',
+        ruleSearch: { bookList: 'div.a', name: '@js:result.toUpperCase()' },
+      },
+      {
+        bookSourceName: '需要WebView的源',
+        bookSourceUrl: 'https://wv.example.com',
+        searchUrl: '/s?q={{key}},{"webView":true}',
+        ruleSearch: { bookList: 'div.a', name: 'a@text' },
+      },
+    ];
+
+    const imp = await req(app.port, 'POST', '/api/sites/import-json', { json: JSON.stringify(bundle) });
+    assert.strictEqual(imp.added, 1);
+    assert.strictEqual(imp.skippedCount, 2);
+    assert.ok(imp.skippedSample.some((x) => x.reasons.join('').includes('脚本')));
+    assert.ok(imp.skippedSample.some((x) => x.reasons.join('').includes('webView')));
+
+    const site = imp.library.sites.find((s) => s.name === '自编测试声明式源');
+    assert.strictEqual(site.driver, 'legado');
+
+    const sr = await req(app.port, 'GET', `/api/discover/search?q=${encodeURIComponent('星海')}&siteId=${encodeURIComponent(site.id)}`);
+    assert.strictEqual(sr.results.length, 1);
+    assert.strictEqual(sr.results[0].title, '星海示例传');
+    assert.strictEqual(sr.results[0].author, '自编测试');
+    assert.strictEqual(sr.results[0].canPullChapters, true);
+
+    const toc = await req(app.port, 'GET', `/api/discover/toc?siteId=${encodeURIComponent(site.id)}&bookUrl=${encodeURIComponent(sr.results[0].url)}`);
+    assert.strictEqual(toc.chapters.length, 2);
+
+    const ch1 = await req(app.port, 'GET', `/api/discover/chapter?siteId=${encodeURIComponent(site.id)}&chapterUrl=${encodeURIComponent(toc.chapters[0].url)}`);
+    assert.ok(ch1.text.includes('第一段文字'));
+    assert.ok(!ch1.text.includes('去广告标记'));
+
+    const picked = await req(app.port, 'POST', '/api/discover/pick', {
+      sourceId: site.id,
+      sourceName: site.name,
+      sourceKind: site.kind,
+      title: sr.results[0].title,
+      author: sr.results[0].author,
+      status: sr.results[0].status,
+      tags: sr.results[0].tags,
+      summary: sr.results[0].summary,
+      url: sr.results[0].url,
+      pullChapters: true,
+      maxChapters: 50,
+    });
+    assert.strictEqual(picked.downloaded, true);
+    assert.strictEqual(picked.chapterStats.fetched, 2);
+    assert.strictEqual(picked.book.file, 'books/星海示例传 - 自编测试.txt');
+
+    // 验证合并后的 TXT 可以直接用内置阅读器按章打开
+    const binfo = await req(app.port, 'GET', '/api/book/info?key=' + encodeURIComponent(picked.book.id));
+    assert.ok(binfo.units.some((u) => u.title === '第一章 启程'));
+    assert.ok(binfo.units.some((u) => u.title === '第二章 星河'));
+  } finally {
+    mockServer.close();
+  }
+});
