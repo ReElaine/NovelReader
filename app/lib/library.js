@@ -11,9 +11,9 @@ const { parseEpub } = require('./epub');
 const legado = require('./legado');
 
 const BOOK_EXTS = ['.txt', '.epub'];
-const BOOK_ORDER = ['id', 'title', 'author', 'aliases', 'tags', 'status', 'summary', 'sources', 'file', 'foundVia', 'notes', 'addedAt', 'updatedAt'];
+const BOOK_ORDER = ['id', 'title', 'author', 'aliases', 'tags', 'status', 'summary', 'coverUrl', 'sources', 'file', 'foundVia', 'notes', 'addedAt', 'updatedAt'];
 const FIND_ORDER = ['id', 'title', 'status', 'genre', 'platformHints', 'clues', 'evidenceRequired', 'excluded', 'candidates', 'resolvedBookId', 'notes', 'aiReplies', 'createdAt', 'updatedAt'];
-const SITE_ORDER = ['id', 'name', 'kind', 'driver', 'homeUrl', 'feedUrl', 'searchUrl', 'rule', 'note'];
+const SITE_ORDER = ['id', 'name', 'kind', 'driver', 'hasScript', 'homeUrl', 'feedUrl', 'searchUrl', 'rule', 'note'];
 const SITE_KINDS = ['正版原站', '资源站', '电子书库', '书评社区'];
 const SITE_DRIVERS = ['link', 'opds', 'json', 'html', 'legado'];
 const PRESET_SITES = [];
@@ -148,6 +148,9 @@ function normalizeBook(data, catalogPath) {
     tags: toList(data.tags),
     sources: normSources(data.sources),
   };
+  const cu = str(data.coverUrl);
+  if (cu && /^https?:\/\//i.test(cu)) b.coverUrl = cu;
+  else delete b.coverUrl;
   if (data.file) b.file = normRel(data.file);
   else delete b.file;
   b.catalogPath = catalogPath;
@@ -307,6 +310,23 @@ class Library {
     const title = str(input.title ?? prev.title);
     if (!title) throw Object.assign(new Error('书名不能为空'), { status: 400 });
     const merged = { ...prev, ...input };
+    let nextSources = merged.sources;
+    if (input.sources !== undefined && Array.isArray(prev.sources)) {
+      const prevByUrl = new Map(prev.sources.filter((x) => x && x.url).map((x) => [str(x.url), x]));
+      const rawArr = Array.isArray(merged.sources) ? merged.sources : merged.sources ? [merged.sources] : [];
+      nextSources = rawArr.map((item) => {
+        const entry = typeof item === 'string' ? { url: item } : (item && typeof item === 'object' ? { ...item } : null);
+        if (!entry) return entry;
+        const old = prevByUrl.get(str(entry.url || entry.link));
+        if (old) {
+          if (!str(entry.sourceId) && str(old.sourceId)) entry.sourceId = str(old.sourceId);
+          if ((!Array.isArray(entry.downloads) || !entry.downloads.length) && Array.isArray(old.downloads) && old.downloads.length) {
+            entry.downloads = old.downloads;
+          }
+        }
+        return entry;
+      });
+    }
     const book = {
       ...merged,
       id,
@@ -316,14 +336,15 @@ class Library {
       tags: toList(merged.tags),
       status: str(merged.status) || undefined,
       summary: str(merged.summary) || undefined,
-      sources: normSources(merged.sources),
+      coverUrl: (str(merged.coverUrl) && /^https?:\/\//i.test(str(merged.coverUrl))) ? str(merged.coverUrl) : undefined,
+      sources: normSources(nextSources),
       file: merged.file ? normRel(merged.file) : undefined,
       foundVia: str(merged.foundVia) || undefined,
       notes: str(merged.notes) || undefined,
       addedAt: prev.addedAt || today(),
       updatedAt: today(),
     };
-    for (const k of ['key', 'catalogPath', 'fileExists', 'format', 'uncataloged', 'fromKey']) delete book[k];
+    for (const k of ['key', 'catalogPath', 'fileExists', 'format', 'uncataloged', 'fromKey', 'canReadOnline', 'onlineSourceId', 'onlineSourceName', 'onlineBookUrl', 'directDownloads']) delete book[k];
     if (book.file) this.resolveRel(book.file);
     writeJson(path.join(this.root, rel), ordered(book, BOOK_ORDER));
     return normalizeBook(book, rel);
@@ -470,6 +491,7 @@ class Library {
     if (feedUrl) out.feedUrl = feedUrl;
     if (searchUrl) out.searchUrl = searchUrl;
     if (s.rule && typeof s.rule === 'object' && Object.keys(s.rule).length) out.rule = s.rule;
+    if (s.hasScript === true || (driver === 'legado' && legado.sourceHasScript(out))) out.hasScript = true;
     const note = str(s.note);
     if (note) out.note = note;
     return ordered(out, SITE_ORDER);
@@ -572,7 +594,7 @@ class Library {
     return [parsed];
   }
 
-  importSitesJson(raw, { allowSearchOnly = false } = {}) {
+  importSitesJson(raw, { allowSearchOnly = false, allowScripts = false } = {}) {
     const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
     const arr = this._extractSourceArray(parsed);
     if (!arr) throw Object.assign(new Error('书源 JSON 必须是对象或数组'), { status: 400 });
@@ -580,12 +602,13 @@ class Library {
     let added = 0;
     let updated = 0;
     let searchOnlyCount = 0;
+    let scriptSourceCount = 0;
     const skipped = [];
     for (const item of arr) {
       let candidate = item;
       let searchOnly = false;
       if (legado.isLegadoSource(item)) {
-        const conv = legado.convertLegadoSource(item);
+        const conv = legado.convertLegadoSource(item, { allowScripts });
         candidate = conv.ok ? conv.site : allowSearchOnly && legado.convertLegadoSearchOnly(item);
         if (!candidate) {
           skipped.push({ name: conv.name, reasons: conv.reasons });
@@ -598,17 +621,22 @@ class Library {
         skipped.push({ name: str(item && (item.name || item.bookSourceName)) || '未知项', reasons: ['缺少名称或有效地址'] });
         continue;
       }
+      if (!allowScripts && s.hasScript) {
+        skipped.push({ name: s.name, reasons: ['包含动态脚本（请在「设置 → 书源与安全」开启脚本开关后再导入）'] });
+        continue;
+      }
       const idx = list.findIndex((x) => x.id === s.id || x.name.toLowerCase() === s.name.toLowerCase());
       if (searchOnly && idx >= 0 && list[idx].rule?.ruleToc) {
         skipped.push({ name: s.name, reasons: ['已存在支持目录的书源，保留原规则'] });
         continue;
       }
       if (searchOnly) searchOnlyCount++;
+      if (s.hasScript) scriptSourceCount++;
       if (idx >= 0) { list[idx] = { ...s, id: list[idx].id }; updated++; }
       else { list.push(s); added++; }
     }
     if (added > 0 || updated > 0) this._writeSites(list);
-    return { added, updated, searchOnlyCount, skippedCount: skipped.length, skippedSample: skipped.slice(0, 12), total: arr.length, sites: list };
+    return { added, updated, searchOnlyCount, scriptSourceCount, skippedCount: skipped.length, skippedSample: skipped.slice(0, 12), total: arr.length, sites: list };
   }
 }
 

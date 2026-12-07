@@ -4,28 +4,31 @@
   <meta charset="utf-8">
   <title>NovelReader</title>
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%232c6e63' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20'/%3E%3C/svg%3E">
+  <meta name="theme-color" id="themeColorMeta" content="#f6f5f9">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%235e50c4' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20'/%3E%3Cpath d='M13 7l.7 1.6 1.6.7-1.6.7-.7 1.6-.7-1.6-1.6-.7 1.6-.7z'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
   <div id="app">
     <header id="topbar">
-      <div class="top-left">
-        <div class="brand">
-          <span class="brand-mark" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H19a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6.5a1 1 0 0 1 0-5H20"/>
-            </svg>
-          </span>
-          <span class="brand-name">NovelReader</span>
-        </div>
-      </div>
-
       <nav id="tabs" class="segmented" aria-label="主导航">
-        <button data-view="library" class="active">书库</button>
-        <button data-view="sites">挑书</button>
-        <button data-view="find">找书<span id="findCountDot" class="tab-dot hidden"></span></button>
-        <button data-view="settings">设置</button>
+        <button data-view="library" class="active">
+          <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H19a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6.5a1 1 0 0 1 0-5H20"/></svg>
+          <span>书库</span>
+        </button>
+        <button data-view="sites">
+          <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.5"/><path d="M15.8 8.2 14 14l-5.8 1.8L10 10z"/></svg>
+          <span>挑书</span>
+        </button>
+        <button data-view="find">
+          <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.8 4.4L18.2 9l-4.4 1.6L12 15l-1.8-4.4L5.8 9l4.4-1.6z"/><path d="M18.5 15.5l.8 1.7 1.7.8-1.7.8-.8 1.7-.8-1.7-1.7-.8 1.7-.8z"/></svg>
+          <span>找书</span><span id="findCountDot" class="tab-dot hidden"></span>
+        </button>
+        <button data-view="settings">
+          <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/><circle cx="9" cy="7" r="2" fill="var(--surface)"/><circle cx="15" cy="12" r="2" fill="var(--surface)"/><circle cx="10" cy="17" r="2" fill="var(--surface)"/></svg>
+          <span>设置</span>
+        </button>
       </nav>
 
       <div class="top-right">
@@ -47,6 +50,18 @@
           </svg>
         </button>
         <button id="themeBtn" class="icon-btn" title="切换主题" aria-label="切换主题"></button>
+        <div class="win-controls" aria-label="窗口控制">
+          <button type="button" class="win-btn" data-win="min" title="最小化" aria-label="最小化">
+            <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><line x1="2" y1="6" x2="10" y2="6"/></svg>
+          </button>
+          <button type="button" class="win-btn" data-win="max" title="最大化 / 还原" aria-label="最大化">
+            <svg class="ic-max" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1"/></svg>
+            <svg class="ic-restore" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="2" y="3.8" width="6.2" height="6.2" rx="0.8"/><path d="M4.2 3.8V2.5a.8.8 0 0 1 .8-.8h4.5a.8.8 0 0 1 .8.8V7a.8.8 0 0 1-.8.8H8.2"/></svg>
+          </button>
+          <button type="button" class="win-btn win-close" data-win="close" title="关闭" aria-label="关闭">
+            <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"><path d="M2.5 2.5 9.5 9.5"/><path d="M9.5 2.5 2.5 9.5"/></svg>
+          </button>
+        </div>
       </div>
     </header>
 
@@ -90,14 +105,14 @@
 
                 <div id="filterGroup" class="pill-group" role="tablist" aria-label="书目筛选">
                   <button class="pill active" data-filter="all">全部</button>
-                  <button class="pill" data-filter="local">有正文</button>
-                  <button class="pill" data-filter="nolocal">仅原站</button>
+                  <button class="pill" data-filter="local">本地正文</button>
+                  <button class="pill" data-filter="nolocal">在线 / 仅原站</button>
                   <button class="pill" data-filter="uncataloged">未编目</button>
                 </div>
                 <select id="filter" class="sr-only" aria-hidden="true" tabindex="-1">
                   <option value="all">全部</option>
-                  <option value="local">有正文</option>
-                  <option value="nolocal">仅原站</option>
+                  <option value="local">本地正文</option>
+                  <option value="nolocal">在线 / 仅原站</option>
                   <option value="uncataloged">未编目</option>
                 </select>
 
@@ -130,7 +145,7 @@
           <div class="sites-header">
             <div>
               <h1>站内挑书</h1>
-              <p class="muted">直接在阅读器内搜索与逛书源，看中一键加入书库或下载 EPUB/TXT 正文，无需跳转外部网页。</p>
+              <p class="muted">直接在软件内搜索或逛推荐分类，看中一键加入书架；回到书库即可在线阅读或下载 TXT。</p>
             </div>
             <div class="sites-head-actions">
               <div id="siteModeTabs" class="segmented sm">
@@ -147,15 +162,17 @@
                 <svg class="ic search-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                   <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
                 </svg>
-                <input id="siteQuery" type="search" placeholder="输入书名、作者或关键词站内搜书；留空可直接逛公版 / OPDS 书单…">
+                <input id="siteQuery" type="search" placeholder="输入书名、作者或关键词站内搜书；留空可逛推荐 / 分类 / 排行或 OPDS 书单…">
               </div>
               <button type="submit" id="discoverSearchBtn" class="btn primary">站内搜书</button>
-              <button type="button" id="discoverBrowseBtn" class="btn">逛书单</button>
+              <button type="button" id="discoverBrowseBtn" class="btn">推荐 / 逛书单</button>
             </form>
 
             <div id="discoverSourceBar" class="source-chip-bar"></div>
+            <div id="discoverExploreBar" class="explore-bar hidden"></div>
             <div id="discoverStatuses" class="discover-statuses"></div>
             <ul id="discoverList" class="discover-grid"></ul>
+            <div id="discoverPager" class="discover-pager hidden"></div>
           </div>
 
           <!-- 子模式 B：书源管理 -->
@@ -272,15 +289,15 @@
 
           <div class="theme-picker" id="themePicker">
             <button type="button" class="theme-tile" data-theme="light">
-              <span class="swatch swatch-light"><i>Aa</i></span>
+              <span class="swatch swatch-light"><em>Aa</em><span class="swatch-lines"><i></i><i></i><i></i></span></span>
               <span>素纸浅色</span>
             </button>
             <button type="button" class="theme-tile" data-theme="sepia">
-              <span class="swatch swatch-sepia"><i>Aa</i></span>
+              <span class="swatch swatch-sepia"><em>Aa</em><span class="swatch-lines"><i></i><i></i><i></i></span></span>
               <span>暖纸护眼</span>
             </button>
             <button type="button" class="theme-tile" data-theme="dark">
-              <span class="swatch swatch-dark"><i>Aa</i></span>
+              <span class="swatch swatch-dark"><em>Aa</em><span class="swatch-lines"><i></i><i></i><i></i></span></span>
               <span>暗夜深色</span>
             </button>
           </div>
@@ -323,6 +340,21 @@
             <div class="preview-tag">实时排版预览</div>
             <p>风从沙丘背面翻过来，带着细碎的星砂，在夜里闪着微光。她把地图摊在膝上，顺着褪色的墨线慢慢往前描。</p>
           </div>
+        </div>
+
+        <div class="setting-card">
+          <div class="setting-card-head">
+            <h2>书源与安全</h2>
+            <span id="scriptStatusBadge" class="badge ok">已关闭</span>
+          </div>
+          <label class="switch-row">
+            <input type="checkbox" id="setEnableScripts">
+            <span class="switch-ui"></span>
+            <span>启用 Legado 书源脚本（支持 <code>&lt;js&gt;</code> / <code>@js:</code> / <code>{{表达式}}</code>）</span>
+          </label>
+          <p class="muted" style="margin:10px 0 0;font-size:12.5px;line-height:1.65">
+            默认关闭，且仅保存在本机，不会随书库同步到 Git。开启后允许导入并执行含脚本的 Legado 书源：脚本运行在隔离沙盒中（无本地文件与系统命令权限、禁止 <code>eval</code>/<code>Function</code> 逃逸、2.5 秒超时、<code>java.ajax</code> 禁止访问本机与局域网、始终拒绝 <code>webView</code> 与验证码绕过）。请仅导入可信来源的书源。
+          </p>
         </div>
 
         <div class="setting-card">
@@ -385,6 +417,18 @@
         <span id="rPercent" class="r-percent">0.0%</span>
         <button id="rAaBtn" class="btn ghost sm" title="阅读外观与排版">Aa</button>
         <button id="rTheme" class="icon-btn" title="切换深色模式" aria-label="切换深色模式"></button>
+        <div class="win-controls" aria-label="窗口控制">
+          <button type="button" class="win-btn" data-win="min" title="最小化" aria-label="最小化">
+            <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><line x1="2" y1="6" x2="10" y2="6"/></svg>
+          </button>
+          <button type="button" class="win-btn" data-win="max" title="最大化 / 还原" aria-label="最大化">
+            <svg class="ic-max" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1"/></svg>
+            <svg class="ic-restore" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="2" y="3.8" width="6.2" height="6.2" rx="0.8"/><path d="M4.2 3.8V2.5a.8.8 0 0 1 .8-.8h4.5a.8.8 0 0 1 .8.8V7a.8.8 0 0 1-.8.8H8.2"/></svg>
+          </button>
+          <button type="button" class="win-btn win-close" data-win="close" title="关闭" aria-label="关闭">
+            <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"><path d="M2.5 2.5 9.5 9.5"/><path d="M9.5 2.5 2.5 9.5"/></svg>
+          </button>
+        </div>
       </div>
       <div class="r-progress-track"><div id="rProgressFill" class="r-progress-fill"></div></div>
     </header>
@@ -428,7 +472,10 @@
     <aside id="rToc" class="hidden" aria-label="章节目录">
       <div class="toc-header">
         <span>目录</span>
-        <span id="rTocCount" class="muted"></span>
+        <span class="toc-head-right">
+          <span id="rTocCount" class="muted"></span>
+          <button type="button" id="rTocRefreshBtn" class="btn ghost sm hidden" title="重新从书源拉取最新目录">刷新</button>
+        </span>
       </div>
       <ul></ul>
     </aside>

@@ -80,7 +80,7 @@ function decodeBody(buf, encoding) {
   return buf;
 }
 
-function requestViaHttpProxy(targetUrl, proxyUrl, { headers = {}, timeoutMs = 15000, maxBytes = 8 * 1024 * 1024 } = {}) {
+function requestViaHttpProxy(targetUrl, proxyUrl, { method = 'GET', body, headers = {}, timeoutMs = 15000, maxBytes = 8 * 1024 * 1024 } = {}) {
   const target = new URL(targetUrl);
   const proxy = new URL(proxyUrl);
   const proxyPort = Number(proxy.port) || (proxy.protocol === 'https:' ? 443 : 80);
@@ -88,6 +88,10 @@ function requestViaHttpProxy(targetUrl, proxyUrl, { headers = {}, timeoutMs = 15
   const proxyAuth = proxy.username
     ? 'Basic ' + Buffer.from(`${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password || '')}`).toString('base64')
     : '';
+  const verb = String(method || 'GET').toUpperCase();
+  const bodyBuf = (verb !== 'GET' && verb !== 'HEAD' && body !== undefined)
+    ? (Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8'))
+    : null;
 
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -123,6 +127,7 @@ function requestViaHttpProxy(targetUrl, proxyUrl, { headers = {}, timeoutMs = 15
         done(null, {
           status: res.statusCode || 0,
           headers: res.headers,
+          setCookies: Array.isArray(res.headers['set-cookie']) ? res.headers['set-cookie'] : (res.headers['set-cookie'] ? [res.headers['set-cookie']] : []),
           contentType: String(res.headers['content-type'] || ''),
           location: res.headers.location ? String(res.headers.location) : '',
           buf,
@@ -132,6 +137,9 @@ function requestViaHttpProxy(targetUrl, proxyUrl, { headers = {}, timeoutMs = 15
     };
 
     const reqHeaders = { 'Accept-Encoding': 'gzip, deflate, br', ...headers };
+    if (bodyBuf && !Object.keys(reqHeaders).some((k) => k.toLowerCase() === 'content-length')) {
+      reqHeaders['Content-Length'] = bodyBuf.length;
+    }
 
     if (target.protocol === 'http:') {
       if (proxyAuth) reqHeaders['Proxy-Authorization'] = proxyAuth;
@@ -139,11 +147,12 @@ function requestViaHttpProxy(targetUrl, proxyUrl, { headers = {}, timeoutMs = 15
       activeReq = http.request({
         host: proxy.hostname,
         port: proxyPort,
-        method: 'GET',
+        method: verb,
         path: target.href,
         headers: reqHeaders,
       }, handleRes);
       activeReq.on('error', (e) => done(e));
+      if (bodyBuf) activeReq.write(bodyBuf);
       activeReq.end();
       return;
     }
@@ -173,12 +182,13 @@ function requestViaHttpProxy(targetUrl, proxyUrl, { headers = {}, timeoutMs = 15
         host: target.hostname,
         port: targetPort,
         path: target.pathname + target.search,
-        method: 'GET',
+        method: verb,
         headers: { Host: target.host, ...reqHeaders },
         agent,
       }, handleRes);
       activeReq = inner;
       inner.on('error', (e) => done(e));
+      if (bodyBuf) inner.write(bodyBuf);
       inner.end();
     });
     conn.on('error', (e) => done(e));
@@ -190,13 +200,20 @@ async function fetchWithProxy(url, opts = {}) {
   const proxy = getProxyUrl();
   if (!proxy) return null;
   let cur = url;
+  let curOpts = { ...opts };
+  const allCookies = [];
   for (let hop = 0; hop < 6; hop++) {
-    const r = await requestViaHttpProxy(cur, proxy, opts);
+    const r = await requestViaHttpProxy(cur, proxy, curOpts);
+    if (r.setCookies && r.setCookies.length) allCookies.push(...r.setCookies);
     if (r.status >= 300 && r.status < 400 && r.location) {
       cur = new URL(r.location, cur).href;
+      if (typeof opts.onRedirect === 'function') opts.onRedirect(cur);
+      if (r.status === 301 || r.status === 302 || r.status === 303) {
+        curOpts = { ...curOpts, method: 'GET', body: undefined };
+      }
       continue;
     }
-    return { status: r.status, url: cur, contentType: r.contentType, buf: r.buf };
+    return { status: r.status, url: cur, headers: r.headers, setCookies: allCookies, contentType: r.contentType, buf: r.buf };
   }
   throw new Error('重定向次数过多');
 }

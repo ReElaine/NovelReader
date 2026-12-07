@@ -17,6 +17,7 @@ const DEFAULTS = {
   fontFamily: 'serif',
   autoCheckUpdate: true,
   autoApplyUpdate: false,
+  enableSourceScripts: false,
 };
 
 function defaultDataDir() {
@@ -63,6 +64,7 @@ class Store {
     if ('fontFamily' in patch && ['serif', 'sans'].includes(patch.fontFamily)) s.fontFamily = patch.fontFamily;
     if ('autoCheckUpdate' in patch) s.autoCheckUpdate = !!patch.autoCheckUpdate;
     if ('autoApplyUpdate' in patch) s.autoApplyUpdate = !!patch.autoApplyUpdate;
+    if ('enableSourceScripts' in patch) s.enableSourceScripts = !!patch.enableSourceScripts;
     writeJson(this.settingsFile, s);
     return s;
   }

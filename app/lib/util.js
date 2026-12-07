@@ -86,24 +86,56 @@ function toList(v) {
   return [];
 }
 
-function normSources(v) {
-  const arr = Array.isArray(v) ? v : v ? [v] : [];
+function normDownloads(v) {
+  const arr = Array.isArray(v) ? v : [];
   const out = [];
   const seen = new Set();
+  for (const d of arr) {
+    if (!d || typeof d !== 'object') continue;
+    const url = str(d.url);
+    if (!/^https?:\/\//i.test(url) || seen.has(url)) continue;
+    seen.add(url);
+    const fmt = str(d.format).toLowerCase() === 'epub' ? 'epub' : 'txt';
+    const label = str(d.label);
+    out.push({ format: fmt, url, ...(label ? { label } : {}) });
+  }
+  return out;
+}
+
+function normSources(v) {
+  const arr = Array.isArray(v) ? v : v ? [v] : [];
+  const byUrl = new Map();
   for (let s of arr) {
     if (typeof s === 'string') s = { url: s };
     if (!s || typeof s !== 'object') continue;
     const url = String(s.url || s.link || '').trim();
-    if (!url || seen.has(url)) continue;
-    seen.add(url);
-    const o = { platform: String(s.platform || s.site || '').trim() || guessPlatform(url), url };
+    if (!url) continue;
+    const platform = String(s.platform || s.site || '').trim() || guessPlatform(url);
     const kind = String(s.kind || '').trim();
-    if (kind) o.kind = kind;
     const note = String(s.note || '').trim();
+    const sourceId = str(s.sourceId);
+    const downloads = normDownloads(s.downloads);
+
+    const prev = byUrl.get(url);
+    if (prev) {
+      if (!prev.kind && kind) prev.kind = kind;
+      if (!prev.note && note) prev.note = note;
+      if (!prev.sourceId && sourceId) prev.sourceId = sourceId;
+      if (downloads.length) {
+        const mergedDl = normDownloads([...(prev.downloads || []), ...downloads]);
+        if (mergedDl.length) prev.downloads = mergedDl;
+      }
+      continue;
+    }
+
+    const o = { platform, url };
+    if (kind) o.kind = kind;
     if (note) o.note = note;
-    out.push(o);
+    if (sourceId) o.sourceId = sourceId;
+    if (downloads.length) o.downloads = downloads;
+    byUrl.set(url, o);
   }
-  return out;
+  return [...byUrl.values()];
 }
 
 function str(v) {

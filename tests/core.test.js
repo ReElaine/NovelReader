@@ -469,6 +469,16 @@ test('Legado 声明式书源解析：安全过滤、CSS/Jsoup/JSONPath 规则与
   assert.strictEqual(postSpec.method, 'POST');
   assert.strictEqual(postSpec.body, 'kw=%CC%EC%B9%D9&p=2');
 
+  // 单引号 URL 参数解析 & @onclick@js 属性提取
+  const looseSpec = legado.parseLegadoUrlSpec("/s.php,{'method':'POST','body':'kw={{key}}','charset':'gbk','headers':{'Referer':'https://demo.example.com/'}}", 'https://demo.example.com', { key: '天官', page: 1 }, sources.encodeGbkPercent);
+  assert.strictEqual(looseSpec.method, 'POST');
+  assert.strictEqual(looseSpec.body, 'kw=%CC%EC%B9%D9');
+  assert.strictEqual(looseSpec.headers.Referer, 'https://demo.example.com/');
+
+  const clickDoc = { isJson: false, baseUrl: 'https://demo.example.com/', node: legado.parseHtml('<div class="v-list-item" onclick="go(\'/book/99\')">书名</div>') };
+  const clickEls = legado.evalElements(clickDoc, '.v-list-item');
+  assert.strictEqual(legado.evalString(clickEls[0], "@onclick@js:result.match(/\\('(.*?)'\\)/)[1]", { allowScripts: true }), '/book/99');
+
   // 2. 启动本地模拟站点，测试导入过滤 + 搜索 + 预览目录 + 试读章节 + 合并存 UTF-8 TXT
   const mockServer = http.createServer((mreq, mres) => {
     const u = new URL(mreq.url, 'http://127.0.0.1');
@@ -513,6 +523,11 @@ test('Legado 声明式书源解析：安全过滤、CSS/Jsoup/JSONPath 规则与
       mres.end('<!doctype html><html><body>Just a webpage</body></html>');
       return;
     }
+    if (u.pathname === '/err502') {
+      mres.writeHead(502, { 'Content-Type': 'text/html; charset=utf-8' });
+      mres.end('<html><title>502 Bad Gateway</title></html>');
+      return;
+    }
     mres.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     if (u.pathname === '/search') {
       mres.end(`<div class="results"><div class="book">
@@ -526,7 +541,7 @@ test('Legado 声明式书源解析：安全过滤、CSS/Jsoup/JSONPath 规则与
     } else if (u.pathname === '/toc/101') {
       mres.end(`<ul id="chapters"><li><a href="/ch/1">第一章 启程</a></li><li><a href="/ch/2">第二章 星河</a></li></ul>`);
     } else if (u.pathname === '/ch/1') {
-      mres.end(`<div id="content"><p>第一段文字。</p><p>去广告标记第二段文字。</p></div>`);
+      mres.end(`<div id="content"><p>&emsp;&emsp;第一段文字&mdash;&mdash;测试&hellip;</p><p>去广告标记&ensp;第二段文字。</p></div>`);
     } else if (u.pathname === '/ch/2') {
       mres.end(`<div id="content"><p>第二章正文内容。</p></div>`);
     } else {
@@ -597,7 +612,8 @@ test('Legado 声明式书源解析：安全过滤、CSS/Jsoup/JSONPath 规则与
     assert.strictEqual(toc.chapters.length, 2);
 
     const ch1 = await req(app.port, 'GET', `/api/discover/chapter?siteId=${encodeURIComponent(site.id)}&chapterUrl=${encodeURIComponent(toc.chapters[0].url)}`);
-    assert.ok(ch1.text.includes('第一段文字'));
+    assert.strictEqual(ch1.text, '第一段文字——测试…\n\n第二段文字。');
+    assert.ok(!ch1.text.includes('&emsp;'));
     assert.ok(!ch1.text.includes('去广告标记'));
 
     const picked = await req(app.port, 'POST', '/api/discover/pick', {
@@ -639,9 +655,514 @@ test('Legado 声明式书源解析：安全过滤、CSS/Jsoup/JSONPath 规则与
     const urlImp2 = await req(app.port, 'POST', '/api/sites/import-json', { json: `${baseUrl}/bundle.json` });
     assert.strictEqual(urlImp2.updated, 2);
 
+    // 站点返回 HTTP 502 时，搜索状态应明确报错而非静默返回 0 本
+    const errSite = await req(app.port, 'POST', '/api/sites/import-json', {
+      json: JSON.stringify([{ bookSourceName: '故障测试源', bookSourceUrl: baseUrl, searchUrl: '/err502?q={{key}}', ruleSearch: { bookList: 'div.a', name: 'a@text', bookUrl: 'a@href' } }]),
+    });
+    const s502 = errSite.library.sites.find((s) => s.name === '故障测试源');
+    const sr502 = await req(app.port, 'GET', `/api/discover/search?q=x&siteId=${encodeURIComponent(s502.id)}`);
+    assert.strictEqual(sr502.statuses[0].ok, false);
+    assert.match(sr502.statuses[0].error, /HTTP 502/);
+
     const cleared = await req(app.port, 'POST', '/api/sites/clear', { driver: 'legado' });
     assert.ok(cleared.removed >= 3);
     assert.ok(!cleared.library.sites.some((s) => s.driver === 'legado'));
+  } finally {
+    mockServer.close();
+  }
+});
+
+test('书源脚本沙盒安全：禁止逃逸、超时终止与内网 SSRF 防护', () => {
+  const { runScript, isPrivateHost, aesCipher } = require('../app/lib/script-sandbox');
+  const sources = require('../app/lib/sources');
+
+  // 基础隔离：不暴露 Node 宿主全局
+  assert.strictEqual(runScript('typeof process + "," + typeof require + "," + typeof global'), 'undefined,undefined,undefined');
+
+  // 阻断各种原型链逃逸（宿主 Function / eval / 宿主 Error / 宿主 API .constructor）
+  const escapes = [
+    'eval("1+1")',
+    'new Function("return 1")()',
+    'this.constructor.constructor("return process")()',
+    'Object.constructor.constructor("return process")()',
+    'java.md5Encode.constructor("return process")()',
+    'source.getKey.constructor("return process")()',
+    'try { java.ajax("http://127.0.0.1/"); } catch (e) { e.constructor.constructor("return process")(); }',
+  ];
+  for (const payload of escapes) {
+    assert.throws(() => runScript(payload), /disallowed|EvalError|TypeError|安全限制/);
+  }
+
+  // 死循环硬超时（含返回值恶意 getter 死循环）
+  assert.throws(() => runScript('while (true) {}', { timeoutMs: 120 }), /timed out/i);
+  assert.throws(() => runScript('({ get x() { while (true) {} } })', { timeoutMs: 150 }), /timed out/i);
+
+  // SSRF 校验：覆盖本机 / 私有网段 / IPv6 / IPv4-mapped IPv6
+  for (const h of ['localhost', 'a.localhost', '127.0.0.1', '10.0.0.5', '172.16.1.1', '192.168.0.1', '169.254.169.254', '::1', '::ffff:127.0.0.1']) {
+    assert.strictEqual(isPrivateHost(h), true, `${h} 应被识别为内网/本机`);
+  }
+  assert.strictEqual(isPrivateHost('example.com'), false);
+  assert.throws(() => runScript('java.ajax("http://127.0.0.1:17890/api/ping")'), /安全限制/);
+  assert.throws(() => runScript('java.ajax("file:///C:/Windows/win.ini")'), /http\/https/);
+
+  // 工具 API 与单次请求配额上限
+  const vars = new Map();
+  assert.strictEqual(runScript('java.put("k", "v"); java.get("k")', { vars }), 'v');
+  assert.strictEqual(runScript('java.encodeURI("天官赐福", "gbk")', { encodeGbk: sources.encodeGbkPercent }), '%CC%EC%B9%D9%B4%CD%B8%A3');
+  assert.strictEqual(runScript('java.base64Decode(java.base64Encode("你好世界"))'), '你好世界');
+  assert.strictEqual(runScript('java.md5Encode("abc")'), '900150983cd24fb0d6963f7d28e17f72');
+  const enc = aesCipher(true, '密文正文测试', '1234567890123456', 'AES/CBC/PKCS5Padding', 'abcdef1234567890');
+  assert.strictEqual(
+    runScript('java.aesDecodeToString(result, "1234567890123456", "AES/CBC/PKCS5Padding", "abcdef1234567890")', { result: enc }),
+    '密文正文测试'
+  );
+  const aesRes = runScript('var c = java.createSymmetricCrypto("AES/CBC/PKCS5Padding", "1234567890123456", "abcdef1234567890"); c.decryptStr(c.encryptBase64("对称加密"))');
+  assert.strictEqual(aesRes, '对称加密');
+
+  // java.getCookie / cookie.getKey / Set-Cookie 自动同步 / java.post(.body 与字符串强转)
+  const cookieMap = new Map();
+  const ckHttp = ({ url, method }) => ({
+    text: JSON.stringify({ ok: true, method, url }),
+    url,
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+    setCookies: ['sid=abc123; Path=/', 'tk=xyz999; HttpOnly'],
+  });
+  const ckOut = runScript(
+    'var r = java.post("https://ck.example.com/login", "a=1", {}); java.getCookie("https://ck.example.com", "sid") + "|" + cookie.getKey("https://ck.example.com", "tk") + "|" + JSON.parse(r).method + "|" + JSON.parse(r.body()).ok',
+    { syncHttp: ckHttp, cookieMap }
+  );
+  assert.strictEqual(ckOut, 'abc123|xyz999|POST|true');
+  assert.strictEqual(runScript('java.getCookie("https://ck.example.com/other", "sid")', { cookieMap }), 'abc123');
+  assert.strictEqual(runScript('java.htmlFormat("<p>第一行</p><br><span>第二行</span>")'), '第一行\n第二行');
+  assert.strictEqual(runScript('java.hexDecodeToString(java.hexEncodeToString("星光"))'), '星光');
+  assert.throws(() => runScript('java.getCookie.constructor("return process")()'), /disallowed|EvalError|TypeError/);
+
+  // Jsoup getElement / Elements.size / .get / .remove 与 JSONPath 过滤谓词
+  const legadoMod = require('../app/lib/legado');
+  const htmlDoc = { isJson: false, baseUrl: 'https://h.example.com', node: legadoMod.parseHtml('<div id="c"><p class="dp">正<i>杂音</i>文一</p><p class="dp">正文二</p></div>') };
+  const jsoupOut = runScript(
+    'var e = java.getElement("id.c"); var ps = e.select("p.dp"); var out = []; for (var i = 0; i < ps.size(); i++) { var p = ps.get(i); p.select("i").remove(); out.push(p.text().trim()); } out.join("|");',
+    {
+      initialCtx: htmlDoc,
+      evalRuleElements: (c, r) => legadoMod.evalElements(c, r),
+    }
+  );
+  assert.strictEqual(jsoupOut, '正文一|正文二');
+
+  // JSONPath 过滤谓词 & 递归下降 & 倒序前缀 & Jsoup 自匹配
+  const fpCtx = { isJson: true, data: { portions: [{ title: '卷一', leafNode: false }, { title: '第一章', leafNode: true }, { title: '第二章', leafNode: true }] } };
+  const leaves = legadoMod.evalElements(fpCtx, '$.portions[?(@.leafNode == true)]');
+  assert.deepStrictEqual(leaves.map((x) => x.data.title), ['第一章', '第二章']);
+  const revLeaves = legadoMod.evalElements(fpCtx, '-$.portions[?(@.leafNode == true)]');
+  assert.deepStrictEqual(revLeaves.map((x) => x.data.title), ['第二章', '第一章']);
+  const selfNode = legadoMod.evalElements({ isJson: false, baseUrl: 'https://a.example.com', node: legadoMod.parseHtml('<a href="/b/1">自匹配书名</a>') }, 'tag.a');
+  assert.strictEqual(legadoMod.evalString(selfNode[0], 'tag.a@text'), '自匹配书名');
+
+  const ajaxBudget = { count: 0 };
+  const mockHttp = ({ url }) => `ok:${url}`;
+  assert.strictEqual(
+    runScript('for (var i = 1; i <= 12; i++) java.ajax("https://a.example.com/" + i); "done"', { syncHttp: mockHttp, ajaxBudget }),
+    'done'
+  );
+  assert.throws(
+    () => runScript('java.ajax("https://a.example.com/13")', { syncHttp: mockHttp, ajaxBudget }),
+    /最多允许/
+  );
+});
+
+test('Legado 书源脚本开关：默认关闭、开启后端到端执行与关闭后运行时拒执', async () => {
+  const http = require('http');
+  const crypto = require('crypto');
+  const { aesCipher } = require('../app/lib/script-sandbox');
+
+  const aesKey = '1234567890123456';
+  const aesIv = 'abcdef1234567890';
+  const ch1B64 = Buffer.from('&emsp;&emsp;第一章正文（Base64 脚本解码成功）。\n&emsp;&emsp;第二段内容&hellip;', 'utf8').toString('base64');
+  const ch2Aes = aesCipher(true, '第二章正文（AES 脚本解密成功）。', aesKey, 'AES/CBC/PKCS5Padding', aesIv);
+
+  const mockServer = http.createServer((mreq, mres) => {
+    const u = new URL(mreq.url, 'http://127.0.0.1');
+    if (u.pathname === '/api/search') {
+      const q = u.searchParams.get('q') || '';
+      const sign = u.searchParams.get('sign') || '';
+      const expected = crypto.createHash('md5').update(q, 'utf8').digest('hex').slice(8, 24);
+      if (sign !== expected || mreq.headers['x-source-token'] !== 'nr-token-ok') {
+        mres.writeHead(400, { 'Content-Type': 'application/json' });
+        mres.end(JSON.stringify({ error: 'bad sign or header' }));
+        return;
+      }
+      mres.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      mres.end(JSON.stringify({
+        data: {
+          items: [
+            { id: '77', rawTitle: '【测试】星光脚本传', author: '沙盒作者' },
+          ],
+        },
+      }));
+      return;
+    }
+    if (u.pathname === '/book-js/77') {
+      mres.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      // 故意倒序输出目录，验证 @js:result.reverse()
+      mres.end(`<ul class="chs">
+        <li><a href="/ch-js/2">第二章 密文解密</a></li>
+        <li><a href="/ch-js/1">第一章 沙盒初启</a></li>
+      </ul>`);
+      return;
+    }
+    if (u.pathname === '/ch-js/1') {
+      mres.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      mres.end(JSON.stringify({ mode: 'b64', payload: ch1B64 }));
+      return;
+    }
+    if (u.pathname === '/ch-js/2') {
+      mres.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      mres.end(JSON.stringify({ mode: 'aes', payload: ch2Aes }));
+      return;
+    }
+    mres.writeHead(404);
+    mres.end('not found');
+  });
+
+  await new Promise((r) => mockServer.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${mockServer.address().port}`;
+  try {
+    const libDir = copySample('legado-js-lib');
+    const dataDir = freshDir('legado-js-data');
+    const app = await startApp(dataDir, libDir);
+
+    // 1. 开关默认必须关闭
+    const st0 = await req(app.port, 'GET', '/api/state');
+    assert.strictEqual(st0.settings.enableSourceScripts, false);
+
+    const scriptSource = {
+      bookSourceName: '自编脚本书源',
+      bookSourceUrl: baseUrl,
+      header: '<js>JSON.stringify({"X-Source-Token": "nr-token-ok"})</js>',
+      searchUrl: '<js>baseUrl + "/api/search?q=" + encodeURIComponent(key) + "&sign=" + java.md5Encode16(key)</js>',
+      ruleSearch: {
+        bookList: '$.data.items',
+        name: '$.rawTitle@js:java.put("bid", java.getString("$.id")); result.replace(/^【测试】/, "")',
+        author: '$.author',
+        bookUrl: '@js:"/book-js/" + java.get("bid")',
+        coverUrl: '@js:book.origin + "/cov/" + java.get("bid") + ".jpg"',
+      },
+      ruleToc: {
+        chapterList: 'ul.chs li@js:result.reverse()',
+        chapterName: 'a@text',
+        chapterUrl: 'a@href',
+      },
+      ruleContent: {
+        content: `<js>var j = JSON.parse(result); j.mode === "b64" ? java.base64Decode(j.payload) : java.aesDecodeToString(j.payload, "${aesKey}", "AES/CBC/PKCS5Padding", "${aesIv}");</js>`,
+      },
+    };
+    const webViewSource = {
+      bookSourceName: 'WebView反爬源',
+      bookSourceUrl: 'https://wv2.example.com',
+      searchUrl: '/s?q={{key}},{"webView":true}',
+      ruleSearch: { bookList: 'div', name: 'a@text' },
+    };
+
+    // 2. 默认关闭时，导入脚本源被跳过
+    const impOff = await req(app.port, 'POST', '/api/sites/import-json', { json: JSON.stringify([scriptSource, webViewSource]) });
+    assert.strictEqual(impOff.added, 0);
+    assert.strictEqual(impOff.skippedCount, 2);
+
+    // 3. 开启本地脚本开关（写入 dataDir，不污染书库目录）
+    const setOn = await req(app.port, 'POST', '/api/settings', { enableSourceScripts: true });
+    assert.strictEqual(setOn.settings.enableSourceScripts, true);
+    assert.ok(!fs.existsSync(path.join(libDir, 'settings.json')));
+
+    // 开启后允许导入脚本源，但仍坚决拒绝 webView 源
+    const impOn = await req(app.port, 'POST', '/api/sites/import-json', { json: JSON.stringify([scriptSource, webViewSource]) });
+    assert.strictEqual(impOn.added, 1);
+    assert.strictEqual(impOn.scriptSourceCount, 1);
+    assert.strictEqual(impOn.skippedCount, 1);
+    const site = impOn.library.sites.find((s) => s.name === '自编脚本书源');
+    assert.strictEqual(site.hasScript, true);
+
+    // 4. 端到端搜书 + 目录反转 + 章节解密 + 合并存 UTF-8 TXT
+    const sr = await req(app.port, 'GET', `/api/discover/search?q=${encodeURIComponent('星光')}&siteId=${encodeURIComponent(site.id)}`);
+    assert.strictEqual(sr.results.length, 1);
+    assert.strictEqual(sr.results[0].title, '星光脚本传');
+    assert.strictEqual(sr.results[0].url, `${baseUrl}/book-js/77`);
+    assert.strictEqual(sr.results[0].coverUrl, `${baseUrl}/cov/77.jpg`);
+    assert.strictEqual(sr.results[0].canPullChapters, true);
+
+    const toc = await req(app.port, 'GET', `/api/discover/toc?siteId=${encodeURIComponent(site.id)}&bookUrl=${encodeURIComponent(sr.results[0].url)}`);
+    assert.deepStrictEqual(toc.chapters.map((c) => c.title), ['第一章 沙盒初启', '第二章 密文解密']);
+
+    const ch1 = await req(app.port, 'GET', `/api/discover/chapter?siteId=${encodeURIComponent(site.id)}&chapterUrl=${encodeURIComponent(toc.chapters[0].url)}`);
+    assert.strictEqual(ch1.text, '第一章正文（Base64 脚本解码成功）。\n\n第二段内容…');
+    assert.ok(!ch1.text.includes('&emsp;'));
+    const ch2 = await req(app.port, 'GET', `/api/discover/chapter?siteId=${encodeURIComponent(site.id)}&chapterUrl=${encodeURIComponent(toc.chapters[1].url)}`);
+    assert.ok(ch2.text.includes('AES 脚本解密成功'));
+
+    const picked = await req(app.port, 'POST', '/api/discover/pick', {
+      sourceId: site.id,
+      sourceName: site.name,
+      sourceKind: site.kind,
+      title: sr.results[0].title,
+      author: sr.results[0].author,
+      url: sr.results[0].url,
+      pullChapters: true,
+      maxChapters: 20,
+    });
+    assert.strictEqual(picked.downloaded, true);
+    assert.strictEqual(picked.chapterStats.fetched, 2);
+    const savedTxt = fs.readFileSync(path.join(libDir, picked.book.file), 'utf8');
+    assert.ok(savedTxt.includes('Base64 脚本解码成功'));
+    assert.ok(savedTxt.includes('AES 脚本解密成功'));
+
+    // 5. 关闭开关后，即使 sites.json 中已有该脚本书源（例如从 Git 拉取而来），运行时必须立即拒绝执行
+    await req(app.port, 'POST', '/api/settings', { enableSourceScripts: false });
+    const srBlocked = await req(app.port, 'GET', `/api/discover/search?q=${encodeURIComponent('星光')}&siteId=${encodeURIComponent(site.id)}`);
+    assert.strictEqual(srBlocked.results.length, 0);
+    assert.strictEqual(srBlocked.statuses[0].ok, false);
+    assert.match(srBlocked.statuses[0].error, /脚本开关已关闭/);
+    await assert.rejects(
+      req(app.port, 'GET', `/api/discover/toc?siteId=${encodeURIComponent(site.id)}&bookUrl=${encodeURIComponent(sr.results[0].url)}`),
+      /脚本开关已关闭/
+    );
+    await assert.rejects(
+      req(app.port, 'GET', `/api/discover/chapter?siteId=${encodeURIComponent(site.id)}&chapterUrl=${encodeURIComponent(toc.chapters[0].url)}`),
+      /脚本开关已关闭/
+    );
+  } finally {
+    mockServer.close();
+  }
+});
+
+test('Legado 封面/简介详情补全、发现分类排行（exploreUrl）与封面代理 SSRF 防护', async () => {
+  const http = require('http');
+
+  const mockServer = http.createServer((mreq, mres) => {
+    const u = new URL(mreq.url, 'http://127.0.0.1');
+    mres.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    if (u.pathname === '/rank/hot/1' || u.pathname === '/rank/hot/2') {
+      const p = u.pathname.endsWith('/2') ? '2' : '1';
+      mres.end(`<div class="rank">
+        <div class="item">
+          <a class="tit" href="/book/88">星辰榜首第${p}页</a>
+          <span class="au">榜首作者</span>
+          <img class="cv" src="https://img.example.com/c${p}.jpg"/>
+          <p class="desc">简介：第${p}页推荐简介内容。</p>
+          <span class="last">第100章 大结局</span>
+        </div>
+      </div>`);
+    } else if (u.pathname === '/book/88') {
+      mres.end(`<div class="detail">
+        <h1>星辰榜首</h1>
+        <span class="author">作者：榜首作者</span>
+        <img class="big-cover" src="https://img.example.com/big88.jpg"/>
+        <div class="intro">来自详情页的完整长简介，包含世界观与主线。</div>
+        <span class="kind">奇幻,完结</span>
+      </div>`);
+    } else {
+      mres.end('ok');
+    }
+  });
+  await new Promise((r) => mockServer.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${mockServer.address().port}`;
+  try {
+    const libDir = copySample('explore-lib');
+    const dataDir = freshDir('explore-data');
+    const app = await startApp(dataDir, libDir);
+
+    const src = {
+      bookSourceName: '自编发现源',
+      bookSourceUrl: baseUrl,
+      searchUrl: '/search?q={{key}}',
+      exploreUrl: '——排行榜——::\n热销榜::/rank/hot/{{page}}\n玄幻分类::/sort/1/{{page}}',
+      ruleSearch: { bookList: 'div.rank div.item', name: 'a.tit@text', author: 'span.au@text', bookUrl: 'a.tit@href', coverUrl: 'img.cv@src', intro: 'p.desc@text', lastChapter: 'span.last@text' },
+      ruleBookInfo: { name: 'h1@text', author: 'span.author@text', coverUrl: 'img.big-cover@src', intro: 'div.intro@text', kind: 'span.kind@text' },
+    };
+
+    // 纯声明式 exploreUrl 在脚本关闭时也应保留并可用
+    const imp = await req(app.port, 'POST', '/api/sites/import-json', { json: JSON.stringify([src]) });
+    assert.strictEqual(imp.added, 1);
+    const site = imp.library.sites.find((s) => s.name === '自编发现源');
+    assert.ok(site.rule.exploreUrl);
+
+    // 解析分类与分组
+    const catsRes = await req(app.port, 'GET', `/api/discover/explore-cats?siteId=${encodeURIComponent(site.id)}`);
+    assert.strictEqual(catsRes.categories.length, 3);
+    assert.strictEqual(catsRes.categories[0].isGroup, true);
+    assert.strictEqual(catsRes.categories[1].title, '热销榜');
+
+    // 拉取第 1 页与第 2 页发现书单（带封面、简介、最新章）
+    const p1 = await req(app.port, 'GET', `/api/discover/explore?siteId=${encodeURIComponent(site.id)}&url=${encodeURIComponent(catsRes.categories[1].url)}&page=1`);
+    assert.strictEqual(p1.results.length, 1);
+    assert.strictEqual(p1.hasMore, true);
+    assert.strictEqual(p1.results[0].title, '星辰榜首第1页');
+    assert.strictEqual(p1.results[0].coverUrl, 'https://img.example.com/c1.jpg');
+    assert.strictEqual(p1.results[0].summary, '第1页推荐简介内容。');
+    assert.strictEqual(p1.results[0].lastChapter, '第100章 大结局');
+
+    const p2 = await req(app.port, 'GET', `/api/discover/explore?siteId=${encodeURIComponent(site.id)}&url=${encodeURIComponent(catsRes.categories[1].url)}&page=2`);
+    assert.strictEqual(p2.page, 2);
+    assert.strictEqual(p2.results[0].title, '星辰榜首第2页');
+
+    // 书籍详情补全封面与完整简介
+    const infoRes = await req(app.port, 'GET', `/api/discover/info?siteId=${encodeURIComponent(site.id)}&bookUrl=${encodeURIComponent(p1.results[0].url)}`);
+    assert.strictEqual(infoRes.info.coverUrl, 'https://img.example.com/big88.jpg');
+    assert.ok(infoRes.info.summary.includes('来自详情页的完整长简介'));
+    assert.strictEqual(infoRes.info.status, '完结');
+
+    // 加入书库应持久化 coverUrl 到 catalog JSON
+    const picked = await req(app.port, 'POST', '/api/discover/pick', {
+      sourceId: site.id,
+      sourceName: site.name,
+      title: '星辰榜首',
+      author: '榜首作者',
+      summary: infoRes.info.summary,
+      coverUrl: infoRes.info.coverUrl,
+      url: p1.results[0].url,
+    });
+    assert.strictEqual(picked.book.coverUrl, 'https://img.example.com/big88.jpg');
+
+    // 封面代理 SSRF 防护：禁止代理本机/内网地址
+    await assert.rejects(req(app.port, 'GET', `/api/cover?url=${encodeURIComponent('http://127.0.0.1:17890/api/ping')}`), /安全限制/);
+  } finally {
+    mockServer.close();
+  }
+});
+
+test('挑书仅加入书架，书架支持在线阅读、缓存复用、下载 TXT 与文件导出', async () => {
+  const http = require('http');
+  const hits = { ch1: 0, ch2: 0 };
+  const mockServer = http.createServer((mreq, mres) => {
+    const u = new URL(mreq.url, 'http://127.0.0.1');
+    mres.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    if (u.pathname === '/search') {
+      mres.end(`<div class="list"><div class="bk">
+        <a class="name" href="/book/88">云港夜航</a>
+        <span class="author">夜航测试</span>
+        <img class="cv" src="https://img.example.com/yh88.jpg">
+        <p class="intro">先加书架，再在书架里在线看或下载 TXT。</p>
+      </div></div>`);
+    } else if (u.pathname === '/book/88') {
+      mres.end(`<ul id="toc"><li><a href="/ch/1">第一章 雾笛</a></li><li><a href="/ch/2">第二章 灯塔</a></li></ul>`);
+    } else if (u.pathname === '/ch/1') {
+      hits.ch1++;
+      mres.end(`<div id="content"><p>&emsp;&emsp;第一章在线正文。</p><p>雾笛响起。</p></div>`);
+    } else if (u.pathname === '/ch/2') {
+      hits.ch2++;
+      mres.end(`<div id="content"><p>第二章在线正文内容。</p></div>`);
+    } else {
+      mres.end('not found');
+    }
+  });
+  await new Promise((r) => mockServer.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${mockServer.address().port}`;
+  try {
+    const libDir = copySample('shelf-online-lib');
+    const dataDir = freshDir('shelf-online-data');
+    const app = await startApp(dataDir, libDir);
+
+    const src = {
+      bookSourceName: '自编书架在线源',
+      bookSourceUrl: baseUrl,
+      searchUrl: '/search?q={{key}}',
+      ruleSearch: { bookList: 'div.list div.bk', name: 'a.name@text', author: 'span.author@text', bookUrl: 'a.name@href', coverUrl: 'img.cv@src', intro: 'p.intro@text' },
+      ruleToc: { chapterList: 'id.toc@tag.li', chapterName: 'tag.a@text', chapterUrl: 'tag.a@href' },
+      ruleContent: { content: 'id.content@text' },
+    };
+    const imp = await req(app.port, 'POST', '/api/sites/import-json', { json: JSON.stringify([src]) });
+    assert.strictEqual(imp.added, 1);
+    const site = imp.library.sites.find((s) => s.name === '自编书架在线源');
+
+    // 1. 挑书页仅加入书架（不拉取文件）
+    const sr = await req(app.port, 'GET', `/api/discover/search?q=云港&siteId=${encodeURIComponent(site.id)}`);
+    assert.strictEqual(sr.results.length, 1);
+    const item = sr.results[0];
+    const picked = await req(app.port, 'POST', '/api/discover/pick', {
+      sourceId: item.sourceId,
+      sourceName: item.sourceName,
+      title: item.title,
+      author: item.author,
+      summary: item.summary,
+      coverUrl: item.coverUrl,
+      url: item.url,
+    });
+    assert.strictEqual(picked.downloaded, false);
+    assert.strictEqual(picked.book.file, undefined);
+    assert.strictEqual(picked.book.canReadOnline, true);
+    assert.strictEqual(picked.book.onlineSourceId, site.id);
+    assert.strictEqual(picked.book.sources[0].sourceId, site.id);
+
+    // 2. 在书目编辑中不传 sourceId 仅传 url，应保留原有 sourceId 绑定
+    const saved = await req(app.port, 'POST', '/api/book/save', {
+      id: picked.book.id,
+      title: picked.book.title,
+      author: picked.book.author,
+      sources: [{ platform: item.sourceName, url: item.url }],
+      notes: '补充备注',
+    });
+    assert.strictEqual(saved.book.sources[0].sourceId, site.id);
+    assert.strictEqual(saved.book.canReadOnline, true);
+
+    // 3. 在线打开阅读目录：缓存仅写入 dataDir，绝不写入书库目录
+    const infoOnline = await req(app.port, 'GET', `/api/book/info?key=${encodeURIComponent(picked.book.id)}`);
+    assert.strictEqual(infoOnline.format, 'online');
+    assert.strictEqual(infoOnline.units.length, 2);
+    assert.strictEqual(infoOnline.units[0].title, '第一章 雾笛');
+    const cacheDir = path.join(dataDir, 'cache', 'online');
+    assert.ok(fs.existsSync(cacheDir));
+    assert.ok(!fs.existsSync(path.join(libDir, 'cache')));
+
+    // 4. 在线加载第 1 章：首次走网络，第二次走本机缓存
+    const c1a = await req(app.port, 'GET', `/api/book/online-chapter?key=${encodeURIComponent(picked.book.id)}&i=0`);
+    assert.strictEqual(c1a.cached, false);
+    assert.deepStrictEqual(c1a.paragraphs, ['第一章在线正文。', '雾笛响起。']);
+    assert.strictEqual(hits.ch1, 1);
+
+    const c1b = await req(app.port, 'GET', `/api/book/online-chapter?key=${encodeURIComponent(picked.book.id)}&i=0`);
+    assert.strictEqual(c1b.cached, true);
+    assert.strictEqual(hits.ch1, 1);
+
+    // 保存阅读进度（按 book.id）
+    await req(app.port, 'POST', '/api/progress', {
+      key: picked.book.id, unit: 1, ratio: 0.4, title: '第二章 灯塔', percent: 70,
+    });
+
+    // 5. 在书架下载 TXT 到书库：应复用已缓存的第 1 章（hits.ch1 仍为 1），仅拉取第 2 章
+    const pulled = await req(app.port, 'POST', '/api/book/pull-txt', {
+      id: picked.book.id,
+      sourceId: site.id,
+      maxChapters: 100,
+    });
+    assert.strictEqual(pulled.downloaded, true);
+    assert.strictEqual(pulled.chapterStats.total, 2);
+    assert.strictEqual(pulled.chapterStats.fetched, 2);
+    assert.strictEqual(hits.ch1, 1);
+    assert.strictEqual(hits.ch2, 1);
+    assert.ok(pulled.book.file && pulled.book.file.endsWith('.txt'));
+
+    // 下载 TXT 后改为本地阅读，且进度依然按 book.id 完整保留
+    const infoTxt = await req(app.port, 'GET', `/api/book/info?key=${encodeURIComponent(picked.book.id)}`);
+    assert.strictEqual(infoTxt.format, 'txt');
+    assert.ok(infoTxt.units.some((u) => u.title === '第一章 雾笛'));
+    assert.ok(infoTxt.units.some((u) => u.title === '第二章 灯塔'));
+    assert.strictEqual(infoTxt.progress.title, '第二章 灯塔');
+
+    // 6. 导出本地 TXT 文件
+    const dlRes = await new Promise((resolve, reject) => {
+      const reqStream = Readable.from([]);
+      Object.assign(reqStream, { method: 'GET', url: `/api/book/download?key=${encodeURIComponent(picked.book.id)}`, headers: { host: `127.0.0.1:${PORT}` } });
+      const res = {
+        headersSent: false, statusCode: 200, headers: {},
+        writeHead(status, h) { this.statusCode = status; this.headers = h; this.headersSent = true; },
+        end(buf) { resolve({ status: this.statusCode, headers: this.headers, body: (buf || Buffer.alloc(0)).toString('utf8') }); },
+      };
+      app.app.handler(reqStream, res).catch(reject);
+    });
+    assert.strictEqual(dlRes.status, 200);
+    assert.ok(String(dlRes.headers['Content-Type']).includes('text/plain'));
+    assert.ok(String(dlRes.headers['Content-Disposition']).includes('attachment'));
+    assert.ok(String(dlRes.headers['Content-Disposition']).includes("filename*=UTF-8''"));
+    assert.ok(dlRes.body.includes('第二章在线正文内容。'));
   } finally {
     mockServer.close();
   }

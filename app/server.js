@@ -13,7 +13,8 @@ const updater = require('./lib/updater');
 const txt = require('./lib/txt');
 const epub = require('./lib/epub');
 const finder = require('./lib/finder');
-const { str, today, sanitizeFilename } = require('./lib/util');
+const winShell = require('./lib/win-shell');
+const { str, today, sanitizeFilename, readJson, writeJson } = require('./lib/util');
 
 const APP_ROOT = path.resolve(__dirname, '..');
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -34,7 +35,7 @@ const CODE_HASH = computeCodeHash();
 const DEFAULT_PORT = 17890;
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.xhtml': 'application/xhtml+xml; charset=utf-8', '.htm': 'text/html; charset=utf-8',
-  '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8', '.webmanifest': 'application/manifest+json; charset=utf-8',
   '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
   '.webp': 'image/webp', '.ico': 'image/x-icon', '.ttf': 'font/ttf', '.otf': 'font/otf', '.woff': 'font/woff', '.woff2': 'font/woff2',
   '.ncx': 'application/xml', '.opf': 'application/xml', '.xml': 'application/xml',
@@ -117,6 +118,15 @@ function createApp(opts = {}) {
     // 未编目时按文件记录的进度，编目后（例如 git pull 带来了书目）自动迁移到书籍 ID
     for (const b of lastScan.books) {
       if (b.id && b.file && !prog[b.id] && prog['file:' + b.file]) store.moveProgress(lastScan.libraryId, 'file:' + b.file, b.id);
+      const online = resolveBookOnlineSource(b, lastScan.sites);
+      const directDownloads = collectBookDirectDownloads(b);
+      b.canReadOnline = !!online;
+      if (online) {
+        b.onlineSourceId = online.site.id;
+        b.onlineSourceName = online.site.name;
+        b.onlineBookUrl = online.url;
+      }
+      if (directDownloads.length) b.directDownloads = directDownloads;
     }
     const gitStatus = await git.getStatus(l.root);
     return { ...lastScan, progress: store.getProgress(lastScan.libraryId), git: gitStatus };
@@ -150,6 +160,160 @@ function createApp(opts = {}) {
     epubCache.set(abs, { sig, book });
     if (epubCache.size > 3) epubCache.delete(epubCache.keys().next().value);
     return book;
+  }
+
+  const scriptOpts = () => ({ allowScripts: !!store.settings.enableSourceScripts });
+
+  const isLegadoReadable = (site) => !!(
+    site && site.driver === 'legado' && site.rule
+    && site.rule.ruleToc && site.rule.ruleToc.chapterList && site.rule.ruleToc.chapterName
+    && site.rule.ruleContent && site.rule.ruleContent.content
+  );
+
+  function siteOriginHost(url) {
+    try {
+      const u = new URL(String(url || '').trim());
+      return { origin: u.origin.toLowerCase(), host: u.hostname.toLowerCase() };
+    } catch {
+      return null;
+    }
+  }
+
+  function resolveBookOnlineSource(book, sites, preferredSourceId) {
+    const readableSites = (sites || []).filter(isLegadoReadable);
+    if (!readableSites.length || !book || !Array.isArray(book.sources) || !book.sources.length) return null;
+
+    const matchSiteUrl = (site, srcUrl) => {
+      const target = siteOriginHost(srcUrl);
+      if (!target) return false;
+      for (const candidateUrl of [site.rule && site.rule.bookSourceUrl, site.homeUrl]) {
+        const ref = siteOriginHost(candidateUrl);
+        if (ref && (ref.origin === target.origin || ref.host === target.host)) return true;
+      }
+      return false;
+    };
+
+    if (preferredSourceId) {
+      const prefSite = readableSites.find((st) => st.id === preferredSourceId);
+      if (prefSite) {
+        const src = book.sources.find((s) => /^https?:\/\//i.test(s.url) && s.sourceId === preferredSourceId)
+          || book.sources.find((s) => /^https?:\/\//i.test(s.url) && matchSiteUrl(prefSite, s.url));
+        if (src) return { site: prefSite, url: src.url, source: src };
+      }
+    }
+
+    const candidates = [];
+    for (const s of book.sources) {
+      if (!s || !/^https?:\/\//i.test(s.url || '')) continue;
+      if (s.sourceId) {
+        const exact = readableSites.find((st) => st.id === s.sourceId);
+        if (exact) {
+          candidates.push({
+            site: exact,
+            url: s.url,
+            source: s,
+            exactId: true,
+            runnable: !exact.hasScript || !!store.settings.enableSourceScripts,
+          });
+          continue;
+        }
+      }
+      for (const st of readableSites) {
+        if (matchSiteUrl(st, s.url)) {
+          candidates.push({
+            site: st,
+            url: s.url,
+            source: s,
+            exactId: false,
+            runnable: !st.hasScript || !!store.settings.enableSourceScripts,
+          });
+        }
+      }
+    }
+    if (!candidates.length) return null;
+    candidates.sort((a, b) => ((b.exactId ? 1 : 0) - (a.exactId ? 1 : 0)) || ((b.runnable ? 1 : 0) - (a.runnable ? 1 : 0)));
+    const best = candidates[0];
+    return { site: best.site, url: best.url, source: best.source };
+  }
+
+  function collectBookDirectDownloads(book) {
+    const out = [];
+    const seen = new Set();
+    for (const s of (book && book.sources) || []) {
+      for (const d of (s && s.downloads) || []) {
+        if (!d || !/^https?:\/\//i.test(d.url || '') || seen.has(d.url)) continue;
+        seen.add(d.url);
+        const fmt = String(d.format || 'txt').toLowerCase() === 'epub' ? 'epub' : 'txt';
+        out.push({
+          format: fmt,
+          url: d.url,
+          label: d.label || fmt.toUpperCase(),
+          sourceId: s.sourceId || '',
+          platform: s.platform || '',
+        });
+      }
+    }
+    return out;
+  }
+
+  // 在线目录与章节缓存严格写入 store.cacheDir，绝不污染书库目录
+  function onlineBookCacheDir(bookKey) {
+    return path.join(store.cacheDir, 'online', sanitizeFilename(String(bookKey || 'book')));
+  }
+
+  function onlineTocPath(bookKey) {
+    return path.join(onlineBookCacheDir(bookKey), 'toc.json');
+  }
+
+  function onlineChapterPath(bookKey, chUrl) {
+    const hash = crypto.createHash('sha1').update(String(chUrl || '')).digest('hex').slice(0, 16);
+    return path.join(onlineBookCacheDir(bookKey), `ch-${hash}.json`);
+  }
+
+  async function loadOnlineToc(book, online, refresh) {
+    const bookKey = book.id || book.key;
+    const tocFile = onlineTocPath(bookKey);
+    if (!refresh) {
+      const cached = readJson(tocFile, null);
+      if (cached && cached.sourceId === online.site.id && cached.bookUrl === online.url && Array.isArray(cached.chapters) && cached.chapters.length) {
+        return cached;
+      }
+    }
+    const res = await sources.fetchLegadoToc(online.site, online.url, {
+      ...scriptOpts(),
+      book: { title: book.title, name: book.title, author: book.author || '', bookUrl: online.url },
+    });
+    if (!res.chapters || !res.chapters.length) throw httpError(404, '未能从书源解析出章节目录，请检查书源规则');
+    const payload = {
+      sourceId: online.site.id,
+      bookUrl: online.url,
+      updatedAt: new Date().toISOString(),
+      meta: res.meta || {},
+      chapters: res.chapters,
+    };
+    writeJson(tocFile, payload);
+    return payload;
+  }
+
+  function attachExistingBooks(scan, list) {
+    const normKey = (t, a) => `${str(t)}|${str(a)}`.replace(/\s+/g, '').toLowerCase();
+    const byKey = new Map();
+    const byTitle = new Map();
+    for (const b of scan.books) {
+      if (!b.id) continue;
+      byKey.set(normKey(b.title, b.author), b);
+      const tk = str(b.title).replace(/\s+/g, '').toLowerCase();
+      if (!byTitle.has(tk)) byTitle.set(tk, b);
+    }
+    return (list || []).map((it) => {
+      const hit = byKey.get(normKey(it.title, it.author)) || byTitle.get(str(it.title).replace(/\s+/g, '').toLowerCase());
+      return {
+        ...it,
+        existingBookId: hit ? hit.id : null,
+        existingHasFile: !!(hit && hit.file && hit.fileExists),
+        existingCanReadOnline: !!(hit && resolveBookOnlineSource(hit, scan.sites)),
+      };
+    });
   }
 
   const routes = {
@@ -274,17 +438,163 @@ function createApp(opts = {}) {
 
     'GET /api/library/scan': async () => scanPayload(),
 
-    'GET /api/book/info': ({ q }) => {
+    'GET /api/book/info': async ({ q }) => {
       const b = findBook(q.get('key'));
-      const abs = bookAbs(b);
       const libId = getLib().id;
       const progress = store.getProgress(libId)[b.key] || null;
-      if (b.format === 'epub') {
-        const e = openEpub(abs);
-        return { key: b.key, title: b.title || e.title, format: 'epub', units: e.units.map((u) => ({ title: u.title, path: u.path })), toc: e.toc, progress };
+      let abs = null;
+      if (b.file) {
+        try {
+          const p = getLib().resolveRel(b.file);
+          if (fs.existsSync(p)) abs = p;
+        } catch { /* ignore invalid path, fall back to online check */ }
       }
-      const t = txt.loadTxt(abs, store.cacheDir);
-      return { key: b.key, title: b.title, format: 'txt', encoding: t.encoding, units: t.units.map((u) => ({ title: u.title })), toc: t.toc, progress };
+      if (abs) {
+        if (b.format === 'epub') {
+          const e = openEpub(abs);
+          return { key: b.key, title: b.title || e.title, format: 'epub', units: e.units.map((u) => ({ title: u.title, path: u.path })), toc: e.toc, progress };
+        }
+        const t = txt.loadTxt(abs, store.cacheDir);
+        return { key: b.key, title: b.title, format: 'txt', encoding: t.encoding, units: t.units.map((u) => ({ title: u.title })), toc: t.toc, progress };
+      }
+      const online = resolveBookOnlineSource(b, getLib().listSites());
+      if (!online) throw httpError(404, '这本书还没有本地正文，也未绑定可在线阅读的书源');
+      const tocData = await loadOnlineToc(b, online, q.get('refresh') === '1');
+      return {
+        key: b.key,
+        title: b.title,
+        format: 'online',
+        sourceId: online.site.id,
+        sourceName: online.site.name,
+        bookUrl: online.url,
+        units: tocData.chapters.map((c) => ({ title: c.title })),
+        toc: tocData.chapters.map((c, i) => ({ title: c.title, index: i, level: 0 })),
+        progress,
+      };
+    },
+
+    'GET /api/book/online-chapter': async ({ q }) => {
+      const b = findBook(q.get('key'));
+      const online = resolveBookOnlineSource(b, getLib().listSites());
+      if (!online) throw httpError(404, '未找到该书对应的在线书源');
+      const tocData = await loadOnlineToc(b, online, false);
+      const idx = Number(q.get('i')) || 0;
+      const ch = tocData.chapters[idx];
+      if (!ch) throw httpError(404, '章节不存在');
+      const bookKey = b.id || b.key;
+      const cachePath = onlineChapterPath(bookKey, ch.url);
+      if (q.get('refresh') !== '1') {
+        const cached = readJson(cachePath, null);
+        if (cached && Array.isArray(cached.paragraphs) && cached.paragraphs.length) {
+          return { index: idx, title: ch.title, paragraphs: cached.paragraphs, cached: true };
+        }
+      }
+      const text = await sources.fetchLegadoChapter(online.site, ch.url, {
+        ...scriptOpts(),
+        book: { title: b.title, name: b.title, author: b.author || '', bookUrl: online.url },
+        chapter: ch,
+      });
+      const paragraphs = String(text || '').split(/\n\n+/).map((s) => s.trim()).filter(Boolean);
+      if (paragraphs.length) {
+        writeJson(cachePath, { title: ch.title, url: ch.url, paragraphs, fetchedAt: new Date().toISOString() });
+      }
+      return { index: idx, title: ch.title, paragraphs, cached: false };
+    },
+
+    'POST /api/book/pull-txt': async ({ body }) => {
+      const l = getLib();
+      const id = str(body && body.id);
+      let book = id ? l.getBook(id) : null;
+      if (!book) throw httpError(404, '书目不存在：' + id);
+      const sites = l.listSites();
+      const preferredSourceId = str(body && body.sourceId);
+      const explicitDlUrl = str(body && body.downloadUrl);
+      const online = resolveBookOnlineSource(book, sites, preferredSourceId);
+      const directs = collectBookDirectDownloads(book);
+
+      if (explicitDlUrl || (!online && directs.length)) {
+        const dlUrl = explicitDlUrl || directs[0].url;
+        if (!/^https?:\/\//i.test(dlUrl)) throw httpError(400, '无效的下载链接');
+        const dlFmt = str(body && body.downloadFormat) || (!explicitDlUrl && directs[0].format) || (/\.epub(\?|$)/i.test(dlUrl) ? 'epub' : 'txt');
+        const sid = preferredSourceId || (!explicitDlUrl && directs[0].sourceId) || '';
+        const site = sid ? sites.find((s) => s.id === sid) : null;
+        const headers = (site && site.rule && site.rule.headers && typeof site.rule.headers === 'object') ? site.rule.headers : {};
+        const file = await sources.downloadEbook(dlUrl, dlFmt, headers);
+        book = l.importFile(book.id, `${book.title}${file.ext}`, file.buf, !!book.file);
+        const library = await scanPayload();
+        const enriched = library.books.find((x) => x.id === book.id) || book;
+        return { book: enriched, downloaded: true, chapterStats: null, library };
+      }
+
+      if (!online) throw httpError(400, '这本书未绑定可拉取章节的书源');
+      const pulled = await sources.pullLegadoBookToTxt(online.site, {
+        title: book.title,
+        author: book.author,
+        bookUrl: online.url,
+        maxChapters: Number(body && body.maxChapters) || 300,
+      }, {
+        ...scriptOpts(),
+        onTocFetched: (res) => {
+          if (res && Array.isArray(res.chapters) && res.chapters.length) {
+            writeJson(onlineTocPath(book.id), {
+              sourceId: online.site.id,
+              bookUrl: online.url,
+              updatedAt: new Date().toISOString(),
+              meta: res.meta || {},
+              chapters: res.chapters,
+            });
+          }
+        },
+        getCachedChapter: (ch) => {
+          const cached = readJson(onlineChapterPath(book.id, ch.url), null);
+          return cached && Array.isArray(cached.paragraphs) && cached.paragraphs.length ? cached.paragraphs.join('\n\n') : null;
+        },
+        onChapterFetched: (ch, text) => {
+          const paragraphs = String(text || '').split(/\n\n+/).map((s) => s.trim()).filter(Boolean);
+          if (paragraphs.length) {
+            writeJson(onlineChapterPath(book.id, ch.url), {
+              title: ch.title,
+              url: ch.url,
+              paragraphs,
+              fetchedAt: new Date().toISOString(),
+            });
+          }
+        },
+      });
+      if (pulled.meta && ((pulled.meta.coverUrl && !book.coverUrl) || (pulled.meta.summary && !book.summary))) {
+        book = l.saveBook({
+          id: book.id,
+          coverUrl: book.coverUrl || pulled.meta.coverUrl || undefined,
+          summary: book.summary || pulled.meta.summary || undefined,
+        });
+      }
+      book = l.importFile(book.id, `${book.title}.txt`, pulled.buf, !!book.file);
+      const library = await scanPayload();
+      const enriched = library.books.find((x) => x.id === book.id) || book;
+      return {
+        book: enriched,
+        downloaded: true,
+        chapterStats: {
+          total: pulled.totalChapters,
+          fetched: pulled.fetchedChapters,
+          failed: pulled.failedChapters,
+          truncated: pulled.truncated,
+        },
+        library,
+      };
+    },
+
+    'GET /api/book/download': ({ q, res }) => {
+      const b = findBook(q.get('key'));
+      const abs = bookAbs(b);
+      const filename = path.basename(abs).replace(/[\r\n"]/g, '');
+      const ext = path.extname(abs).toLowerCase();
+      const asciiFallback = ext === '.epub' ? 'book.epub' : 'book.txt';
+      const mime = ext === '.epub' ? 'application/epub+zip' : 'text/plain; charset=utf-8';
+      sendBuf(res, fs.readFileSync(abs), mime, {
+        'Content-Disposition': `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
+      });
+      return undefined;
     },
 
     'GET /api/book/txt': ({ q }) => {
@@ -309,7 +619,9 @@ function createApp(opts = {}) {
       const fromKey = str(body.fromKey);
       const book = l.saveBook(body);
       if (fromKey && fromKey !== book.id) store.moveProgress(l.id, fromKey, book.id);
-      return { book, library: await scanPayload() };
+      const library = await scanPayload();
+      const enriched = library.books.find((x) => x.id === book.id) || book;
+      return { book: enriched, library };
     },
 
     'POST /api/book/import': async ({ q, req }) => {
@@ -364,7 +676,10 @@ function createApp(opts = {}) {
       }
       let res;
       try {
-        res = getLib().importSitesJson(rawJson, { allowSearchOnly: body?.allowSearchOnly === true });
+        res = getLib().importSitesJson(rawJson, {
+          allowSearchOnly: body?.allowSearchOnly === true,
+          allowScripts: !!store.settings.enableSourceScripts,
+        });
       } catch (e) {
         throw httpError(400, '书源 JSON 格式错误：' + e.message);
       }
@@ -372,6 +687,7 @@ function createApp(opts = {}) {
         added: res.added,
         updated: res.updated,
         searchOnlyCount: res.searchOnlyCount,
+        scriptSourceCount: res.scriptSourceCount,
         skippedCount: res.skippedCount,
         skippedSample: res.skippedSample,
         total: res.total,
@@ -384,6 +700,58 @@ function createApp(opts = {}) {
       return { removed: res.removed, library: await scanPayload() };
     },
 
+    'GET /api/cover': async ({ q, res }) => {
+      const url = str(q.get('url'));
+      const ref = str(q.get('ref'));
+      if (!url) throw httpError(400, '缺少封面链接');
+      const img = await sources.fetchCoverImage(url, ref);
+      sendBuf(res, img.buf, img.mime, {
+        'Cache-Control': 'public, max-age=86400',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "default-src 'none'",
+      });
+      return undefined;
+    },
+
+    'GET /api/discover/info': async ({ q }) => {
+      const l = getLib();
+      const siteId = str(q.get('siteId'));
+      const bookUrl = str(q.get('bookUrl'));
+      const site = l.listSites().find((s) => s.id === siteId);
+      if (!site || site.driver !== 'legado') throw httpError(404, '未找到对应的 Legado 书源');
+      if (!/^https?:\/\//i.test(bookUrl)) throw httpError(400, '无效的书籍链接');
+      const info = await sources.fetchLegadoBookInfo(site, bookUrl, scriptOpts());
+      return { info };
+    },
+
+    'GET /api/discover/explore-cats': ({ q }) => {
+      const l = getLib();
+      const siteId = str(q.get('siteId'));
+      const site = l.listSites().find((s) => s.id === siteId);
+      if (!site || site.driver !== 'legado') throw httpError(404, '未找到对应的 Legado 书源');
+      const categories = sources.parseLegadoExploreCategories(site, scriptOpts());
+      return { siteId: site.id, siteName: site.name, categories };
+    },
+
+    'GET /api/discover/explore': async ({ q }) => {
+      const l = getLib();
+      const scan = l.scan();
+      const siteId = str(q.get('siteId'));
+      const url = str(q.get('url'));
+      const pageNum = Math.max(1, Number(q.get('page')) || 1);
+      const site = scan.sites.find((s) => s.id === siteId);
+      if (!site || site.driver !== 'legado') throw httpError(404, '未找到对应的 Legado 书源');
+      if (!url) throw httpError(400, '缺少发现分类地址');
+      const data = await sources.fetchLegadoExplore(site, url, pageNum, scriptOpts());
+      return {
+        siteId: site.id,
+        siteName: site.name,
+        page: data.page,
+        hasMore: data.hasMore,
+        results: attachExistingBooks(scan, data.results),
+      };
+    },
+
     'GET /api/discover/toc': async ({ q }) => {
       const l = getLib();
       const siteId = str(q.get('siteId'));
@@ -391,7 +759,7 @@ function createApp(opts = {}) {
       const site = l.listSites().find((s) => s.id === siteId);
       if (!site || site.driver !== 'legado') throw httpError(404, '未找到对应的 Legado 书源');
       if (!/^https?:\/\//i.test(bookUrl)) throw httpError(400, '无效的书籍链接');
-      return sources.fetchLegadoToc(site, bookUrl);
+      return sources.fetchLegadoToc(site, bookUrl, scriptOpts());
     },
 
     'GET /api/discover/chapter': async ({ q }) => {
@@ -401,7 +769,7 @@ function createApp(opts = {}) {
       const site = l.listSites().find((s) => s.id === siteId);
       if (!site || site.driver !== 'legado') throw httpError(404, '未找到对应的 Legado 书源');
       if (!/^https?:\/\//i.test(chapterUrl)) throw httpError(400, '无效的章节链接');
-      const text = await sources.fetchLegadoChapter(site, chapterUrl);
+      const text = await sources.fetchLegadoChapter(site, chapterUrl, scriptOpts());
       return { text };
     },
 
@@ -410,25 +778,8 @@ function createApp(opts = {}) {
       const scan = l.scan();
       const query = str(q.get('q'));
       const siteId = str(q.get('siteId'));
-      const data = await sources.searchSites(scan.sites, query, siteId || undefined);
-      const normKey = (t, a) => `${str(t)}|${str(a)}`.replace(/\s+/g, '').toLowerCase();
-      const byKey = new Map();
-      const byTitle = new Map();
-      for (const b of scan.books) {
-        if (!b.id) continue;
-        byKey.set(normKey(b.title, b.author), b);
-        const tk = str(b.title).replace(/\s+/g, '').toLowerCase();
-        if (!byTitle.has(tk)) byTitle.set(tk, b);
-      }
-      const results = data.results.map((it) => {
-        const hit = byKey.get(normKey(it.title, it.author)) || byTitle.get(str(it.title).replace(/\s+/g, '').toLowerCase());
-        return {
-          ...it,
-          existingBookId: hit ? hit.id : null,
-          existingHasFile: !!(hit && hit.file && hit.fileExists),
-        };
-      });
-      return { query, results, statuses: data.statuses };
+      const data = await sources.searchSites(scan.sites, query, siteId || undefined, scriptOpts());
+      return { query, results: attachExistingBooks(scan, data.results), statuses: data.statuses };
     },
 
     'POST /api/discover/pick': async ({ body }) => {
@@ -451,7 +802,15 @@ function createApp(opts = {}) {
         existing = scan.books.find((b) => b.id && `${b.title}|${b.author}`.replace(/\s+/g, '').toLowerCase() === k) || null;
       }
 
-      const incomingSource = url ? [{ platform: sourceName, url, ...(sourceKind ? { kind: sourceKind } : {}) }] : [];
+      const incomingDownloads = Array.isArray(body && body.downloads) ? body.downloads : [];
+      const incomingSource = url ? [{
+        platform: sourceName,
+        url,
+        ...(sourceKind ? { kind: sourceKind } : {}),
+        ...(sourceId ? { sourceId } : {}),
+        ...(incomingDownloads.length ? { downloads: incomingDownloads } : {}),
+      }] : [];
+      const incomingCover = str(body.coverUrl);
       let book;
       if (existing) {
         const mergedSources = [...(existing.sources || []), ...incomingSource];
@@ -461,6 +820,7 @@ function createApp(opts = {}) {
           sources: mergedSources,
           tags: mergedTags,
           summary: existing.summary || str(body.summary),
+          coverUrl: existing.coverUrl || incomingCover || undefined,
           status: existing.status || str(body.status),
         });
       } else {
@@ -470,6 +830,7 @@ function createApp(opts = {}) {
           status: str(body.status),
           tags: Array.isArray(body.tags) ? body.tags : [],
           summary: str(body.summary),
+          coverUrl: incomingCover || undefined,
           sources: incomingSource,
         });
       }
@@ -490,7 +851,14 @@ function createApp(opts = {}) {
           author: book.author,
           bookUrl: url,
           maxChapters: Number(body.maxChapters) || 200,
-        });
+        }, scriptOpts());
+        if (pulled.meta && ((pulled.meta.coverUrl && !book.coverUrl) || (pulled.meta.summary && !book.summary))) {
+          book = l.saveBook({
+            id: book.id,
+            coverUrl: book.coverUrl || pulled.meta.coverUrl || undefined,
+            summary: book.summary || pulled.meta.summary || undefined,
+          });
+        }
         book = l.importFile(book.id, `${book.title}.txt`, pulled.buf, !!book.file);
         downloaded = true;
         chapterStats = {
@@ -501,7 +869,9 @@ function createApp(opts = {}) {
         };
       }
 
-      return { book, downloaded, existed: !!existing, chapterStats, library: await scanPayload() };
+      const library = await scanPayload();
+      const enriched = library.books.find((x) => x.id === book.id) || book;
+      return { book: enriched, downloaded, existed: !!existing, chapterStats, library };
     },
 
     'POST /api/progress': ({ body }) => {
@@ -624,8 +994,17 @@ function findBrowser() {
   return null;
 }
 
-function openWindow(url) {
+async function openWindow(url, opts = {}) {
   if (process.platform !== 'win32') return openExternal(url);
+  if (opts.dataDir) {
+    const launched = await winShell.launchNativeWindow({
+      url,
+      appRoot: APP_ROOT,
+      dataDir: opts.dataDir,
+      theme: opts.theme || 'light',
+    });
+    if (launched) return;
+  }
   const browser = findBrowser();
   if (browser) spawn(browser, [`--app=${url}`, '--window-size=1280,860'], { detached: true, stdio: 'ignore' }).unref();
   else openExternal(url);
@@ -686,7 +1065,10 @@ async function main() {
     const url = `http://127.0.0.1:${args.port}/`;
     if (running.codeHash && running.codeHash === CODE_HASH) {
       console.log(`NovelReader 已在运行：${url}`);
-      if (args.open) openWindow(url);
+      if (args.open) {
+        const s = new Store(args.dataDir);
+        await openWindow(url, { dataDir: s.dir, theme: s.settings.theme });
+      }
       return;
     }
     // 发现端口上跑的是旧版本后台进程，尝试优雅替换
@@ -749,7 +1131,9 @@ async function main() {
     console.log(`NovelReader 已启动：${url}`);
     console.log(`本地数据目录：${app.store.dir}`);
     console.log('关闭这个窗口即可退出阅读器。');
-    if (args.open) openWindow(url);
+    if (args.open) {
+      openWindow(url, { dataDir: app.store.dir, theme: app.store.settings.theme }).catch((e) => console.error(e));
+    }
   });
 }
 

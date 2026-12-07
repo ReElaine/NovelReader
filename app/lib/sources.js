@@ -4,13 +4,21 @@
 const { str, toList } = require('./util');
 const { getProxyUrl, fetchWithProxy } = require('./proxy');
 const legado = require('./legado');
+const { assertSafeAjaxUrl } = require('./script-sandbox');
 
 const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const APP_UA = 'NovelReader/0.2 (Personal local ebook reader)';
 
-const ENT = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
+const ENT = {
+  amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ',
+  emsp: '\u2003', ensp: '\u2002', thinsp: '\u2009',
+  mdash: '—', ndash: '–', hellip: '…', middot: '·', bull: '•',
+  lsquo: '‘', rsquo: '’', ldquo: '“', rdquo: '”',
+  laquo: '«', raquo: '»', copy: '©', reg: '®', trade: '™',
+  times: '×', divide: '÷', deg: '°',
+};
 function decodeEntities(s) {
-  return String(s || '').replace(/&(#x[0-9a-f]+|#\d+|amp|lt|gt|quot|apos|nbsp);/gi, (m, e) => {
+  return String(s || '').replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, e) => {
     e = e.toLowerCase();
     if (e[0] === '#') {
       try { return String.fromCodePoint(e[1] === 'x' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10)); } catch { return m; }
@@ -75,21 +83,29 @@ function assertHttpUrl(raw) {
   return u.href;
 }
 
-async function httpFetch(url, { ua = BROWSER_UA, headers = {}, timeoutMs = 15000, maxBytes = 8 * 1024 * 1024 } = {}) {
-  const safeUrl = assertHttpUrl(url);
-  const fullHeaders = {
-    'User-Agent': ua,
-    'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.7',
-    ...headers,
-  };
-  const host = new URL(safeUrl).hostname;
-  const isLocal = host === 'localhost' || host === '127.0.0.1' || host === '::1';
+function formatNetError(e) {
+  if (!e) return '网络请求失败';
+  if (e.name === 'AbortError') return '请求超时，请检查网络或代理设置后重试';
+  const cause = e.cause;
+  const code = (cause && cause.code) || e.code || '';
+  const detail = (cause && cause.message) || e.message || String(e);
+  if (/ECONNRESET|TLS|SSL|socket disconnected/i.test(`${code} ${detail}`)) {
+    return `远端 TLS 连接中断（${code || 'ECONNRESET'}）：目标站点或当前代理节点不稳定，可重试、切换代理节点，或在浏览器打开该链接保存为 .json 后本地导入`;
+  }
+  if (/ENOTFOUND/i.test(`${code} ${detail}`)) return `无法解析域名（ENOTFOUND），请检查链接或网络`;
+  if (/ECONNREFUSED/i.test(`${code} ${detail}`)) return `目标地址拒绝连接（ECONNREFUSED）`;
+  if (/ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT/i.test(`${code} ${detail}`)) return `连接超时（${code || 'ETIMEDOUT'}），请稍后重试`;
+  return code ? `网络请求失败（${code}：${detail}）` : detail;
+}
+
+async function httpFetchOnce(safeUrl, fullHeaders, isLocal, timeoutMs, maxBytes) {
+  let proxyErr = null;
   if (!isLocal && getProxyUrl()) {
     try {
       const pr = await fetchWithProxy(safeUrl, { headers: fullHeaders, timeoutMs, maxBytes });
       if (pr) return pr;
-    } catch {
-      // 代理不可用时自动回退直连
+    } catch (e) {
+      proxyErr = e;
     }
   }
   const ctrl = new AbortController();
@@ -119,9 +135,36 @@ async function httpFetch(url, { ua = BROWSER_UA, headers = {}, timeoutMs = 15000
       chunks.push(b);
     }
     return { status: res.status, url: res.url || safeUrl, contentType: res.headers.get('content-type') || '', buf: Buffer.concat(chunks) };
+  } catch (e) {
+    throw e || proxyErr;
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function httpFetch(url, { ua = BROWSER_UA, headers = {}, timeoutMs = 15000, maxBytes = 8 * 1024 * 1024, retries = 2 } = {}) {
+  const safeUrl = assertHttpUrl(url);
+  const fullHeaders = {
+    'User-Agent': ua,
+    'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.7',
+    ...headers,
+  };
+  const host = new URL(safeUrl).hostname;
+  const isLocal = host === 'localhost' || host === '127.0.0.1' || host === '::1';
+  const maxAttempts = isLocal ? 1 : Math.max(1, Number(retries) || 1);
+  let lastErr = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await httpFetchOnce(safeUrl, fullHeaders, isLocal, timeoutMs, maxBytes);
+    } catch (e) {
+      lastErr = e;
+      const msg = `${e && e.code || ''} ${e && e.cause && e.cause.code || ''} ${e && e.message || ''}`;
+      const retryable = /ECONNRESET|ETIMEDOUT|UND_ERR_SOCKET|TLS|socket disconnected/i.test(msg);
+      if (!retryable || attempt >= maxAttempts) break;
+      await new Promise((r) => setTimeout(r, 600 * attempt));
+    }
+  }
+  throw new Error(formatNetError(lastErr));
 }
 
 function decodeHtmlBuf(buf, contentType, forcedCharset) {
@@ -377,20 +420,21 @@ function canBrowse(site) {
   const d = site && site.driver;
   if (d === 'opds') return true;
   if ((d === 'json' || d === 'html') && site.feedUrl) return true;
+  if (d === 'legado' && site.rule && site.rule.exploreUrl) return true;
   return false;
 }
 
-async function queryOneSite(site, query) {
+async function queryOneSite(site, query, opts = {}) {
   const d = site.driver || 'link';
   if (d === 'opds') return runOpds(site, query);
   if (d === 'json') return runCustomJson(site, query);
   if (d === 'html') return runCustomHtml(site, query);
-  if (d === 'legado') return legado.searchLegado(site, query, encodeGbkPercent);
+  if (d === 'legado') return legado.searchLegado(site, query, encodeGbkPercent, opts);
   return [];
 }
 
 /** 并发检索多个站内书源（受控并发，防止导入大批书源时打爆网络），返回 { results, statuses } */
-async function searchSites(sites, query, siteId) {
+async function searchSites(sites, query, siteId, opts = {}) {
   const targets = (sites || []).filter((s) => (!siteId || s.id === siteId) && canDirectSearch(s));
   const q = str(query);
   const pool = q ? targets : targets.filter(canBrowse);
@@ -411,7 +455,7 @@ async function searchSites(sites, query, siteId) {
       const idx = cursor++;
       const s = active[idx];
       try {
-        const list = await queryOneSite(s, q);
+        const list = await queryOneSite(s, q, opts);
         settled[idx] = { site: s, ok: true, list };
       } catch (e) {
         settled[idx] = { site: s, ok: false, list: [], error: e.message || String(e) };
@@ -444,8 +488,9 @@ async function fetchJsonText(url) {
   const r = await httpFetch(url, {
     ua: BROWSER_UA,
     headers: { Accept: 'application/json, text/plain;q=0.9, */*;q=0.5' },
-    timeoutMs: 25000,
+    timeoutMs: 20000,
     maxBytes: 12 * 1024 * 1024,
+    retries: 3,
   });
   if (r.status === 403 || r.status === 429) {
     throw new Error(`远程书源接口拒绝访问（HTTP ${r.status}，可能启用了防爬验证或限流）`);
@@ -479,6 +524,105 @@ async function downloadEbook(url, preferredFormat, headers = {}) {
   return { buf: r.buf, format, ext: format === 'epub' ? '.epub' : '.txt' };
 }
 
+const coverCache = new Map();
+
+function detectRasterMime(buf, contentType) {
+  if (!Buffer.isBuffer(buf) || buf.length < 4) return '';
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46) return 'image/gif';
+  if (buf.length >= 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') return 'image/webp';
+  if (buf[0] === 0x42 && buf[1] === 0x4d) return 'image/bmp';
+  if (buf.length >= 12 && buf.toString('ascii', 4, 8) === 'ftyp') return 'image/avif';
+  const ct = String(contentType || '').split(';')[0].trim().toLowerCase();
+  if (/^image\/(?:jpeg|jpg|png|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon)$/.test(ct)) {
+    return ct === 'image/jpg' ? 'image/jpeg' : ct;
+  }
+  return '';
+}
+
+/** 安全代理拉取外部书籍封面图（防 SSRF / 防防盗链 Referer / 仅允许常见位图 / 内存 LRU 缓存） */
+async function fetchCoverImage(rawUrl, rawReferer = '') {
+  const safeUrl = assertSafeAjaxUrl(rawUrl);
+  let refHeader = '';
+  if (rawReferer) {
+    try {
+      const ru = new URL(String(rawReferer).trim());
+      if (ru.protocol === 'http:' || ru.protocol === 'https:') refHeader = ru.origin + '/';
+    } catch { /* ignore */ }
+  }
+  if (!refHeader) refHeader = new URL(safeUrl).origin + '/';
+
+  const cacheKey = `${safeUrl}|${refHeader}`;
+  const hit = coverCache.get(cacheKey);
+  if (hit && Date.now() - hit.at < 30 * 60 * 1000) return hit;
+
+  const headers = {
+    'User-Agent': BROWSER_UA,
+    Accept: 'image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8',
+    'Accept-Language': 'zh-CN,zh;q=0.9',
+    Referer: refHeader,
+  };
+  const maxBytes = 2 * 1024 * 1024;
+  let buf = null;
+  let ct = '';
+  let status = 0;
+
+  if (getProxyUrl()) {
+    try {
+      const pr = await fetchWithProxy(safeUrl, {
+        headers,
+        timeoutMs: 10000,
+        maxBytes,
+        onRedirect: (nextUrl) => assertSafeAjaxUrl(nextUrl),
+      });
+      if (pr) {
+        status = pr.status;
+        ct = pr.contentType || '';
+        buf = pr.buf;
+      }
+    } catch (e) {
+      if (/安全限制|只允许/.test(e.message || '')) throw e;
+    }
+  }
+
+  if (!buf) {
+    let cur = safeUrl;
+    for (let hop = 0; hop < 5; hop++) {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 10000);
+      let res;
+      try {
+        res = await fetch(cur, { headers, redirect: 'manual', signal: ctrl.signal });
+      } finally {
+        clearTimeout(timer);
+      }
+      if (res.status >= 300 && res.status < 400) {
+        const loc = res.headers.get('location');
+        if (loc) {
+          cur = assertSafeAjaxUrl(new URL(loc, cur).href);
+          continue;
+        }
+      }
+      status = res.status;
+      ct = res.headers.get('content-type') || '';
+      const arr = Buffer.from(await res.arrayBuffer());
+      if (arr.length > maxBytes) throw Object.assign(new Error('封面图片过大'), { status: 413 });
+      buf = arr;
+      break;
+    }
+  }
+
+  if (!buf || status >= 400) throw Object.assign(new Error(`封面拉取失败（HTTP ${status || 502}）`), { status: 404 });
+  const mime = detectRasterMime(buf, ct);
+  if (!mime) throw Object.assign(new Error('不是有效的图片格式'), { status: 415 });
+
+  const entry = { buf, mime, at: Date.now() };
+  coverCache.set(cacheKey, entry);
+  if (coverCache.size > 80) coverCache.delete(coverCache.keys().next().value);
+  return entry;
+}
+
 module.exports = {
   encodeGbkPercent,
   parseOpdsXml,
@@ -488,8 +632,12 @@ module.exports = {
   searchSites,
   downloadEbook,
   fetchJsonText,
-  fetchLegadoToc: (site, bookUrl) => legado.fetchLegadoToc(site, bookUrl, encodeGbkPercent),
-  fetchLegadoChapter: (site, chapterUrl) => legado.fetchLegadoChapter(site, chapterUrl),
-  pullLegadoBookToTxt: (site, opts) => legado.pullLegadoBookToTxt(site, opts, encodeGbkPercent),
+  fetchCoverImage,
+  parseLegadoExploreCategories: (site, opts) => legado.parseLegadoExploreCategories(site, encodeGbkPercent, opts),
+  fetchLegadoExplore: (site, url, page, opts) => legado.fetchLegadoExplore(site, url, page, encodeGbkPercent, opts),
+  fetchLegadoBookInfo: (site, bookUrl, opts) => legado.fetchLegadoBookInfo(site, bookUrl, encodeGbkPercent, opts),
+  fetchLegadoToc: (site, bookUrl, opts) => legado.fetchLegadoToc(site, bookUrl, encodeGbkPercent, opts),
+  fetchLegadoChapter: (site, chapterUrl, opts) => legado.fetchLegadoChapter(site, chapterUrl, encodeGbkPercent, opts),
+  pullLegadoBookToTxt: (site, pullOpts, rtOpts) => legado.pullLegadoBookToTxt(site, pullOpts, encodeGbkPercent, rtOpts),
   BUILTIN_DRIVERS: Object.keys(BUILTIN_DRIVERS),
 };
