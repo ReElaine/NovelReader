@@ -492,6 +492,17 @@ function matchesSimpleSelector(node, sel) {
   if (!node || node.tag === '#text' || node.tag === '#root') return false;
   let s = sel.trim();
   if (!s || s === '*') return true;
+  // 先提取 :not(...) 与 :contains(...)，避免内部 [attr] 被当成正向匹配
+  const negChecks = [];
+  s = s.replace(/:not\(([^()]+(?:\([^()]*\)[^()]*)*)\)/gi, (_, inner) => {
+    if (inner.trim()) negChecks.push(inner.trim());
+    return '';
+  });
+  const containsChecks = [];
+  s = s.replace(/:contains\((['"]?)([^)'"]*)\1\)/gi, (_, __, txt) => {
+    if (txt) containsChecks.push(txt);
+    return '';
+  });
   // 提取属性匹配 [k=v] / [k]
   const attrChecks = [];
   s = s.replace(/\[([^\]]+)\]/g, (_, inner) => {
@@ -499,7 +510,7 @@ function matchesSimpleSelector(node, sel) {
     if (m) attrChecks.push({ k: m[1].toLowerCase(), op: m[2] || '', v: m[3] ?? '' });
     return '';
   });
-  // 去掉伪类（常见 :first-child / :nth-child 简化略过或留给切片）
+  // 去掉其余伪类
   s = s.replace(/:[a-z-]+(?:\([^)]*\))?/gi, '');
   let tag = '';
   let id = '';
@@ -521,7 +532,205 @@ function matchesSimpleSelector(node, sel) {
     else if (a.op === '$=') { if (!actual.endsWith(a.v)) return false; }
     else if (a.op === '~=') { if (!actual.split(/\s+/).includes(a.v)) return false; }
   }
+  for (const sub of containsChecks) {
+    if (!node.text().includes(sub)) return false;
+  }
+  for (const neg of negChecks) {
+    const subs = neg.split(',').map((x) => x.trim()).filter(Boolean);
+    if (subs.some((sub) => matchesSimpleSelector(node, sub))) return false;
+  }
   return true;
+}
+
+function isXPathExpr(s) {
+  return /^(?:@xpath:|\/\/|\/(?![/*])|\.\.?\/)/i.test(String(s || '').trim());
+}
+
+function unquoteXPathLit(s) {
+  const t = String(s || '').trim();
+  if ((t.startsWith("'") && t.endsWith("'")) || (t.startsWith('"') && t.endsWith('"'))) {
+    return t.slice(1, -1);
+  }
+  return t;
+}
+
+function evalXPathAtom(node, expr) {
+  const t = String(expr || '').trim();
+  if (!t) return '';
+  if (t.startsWith('@')) return node.attr(t.slice(1).toLowerCase());
+  if (/^text\(\)$/i.test(t) || t === '.') return node.text().trim();
+  const normM = /^normalize-space\(([^)]*)\)$/i.exec(t);
+  if (normM) {
+    const inner = normM[1].trim();
+    const raw = (!inner || inner === '.' || /^text\(\)$/i.test(inner)) ? node.text() : evalXPathAtom(node, inner);
+    return raw.replace(/\s+/g, ' ').trim();
+  }
+  if (/^string\(([^)]*)\)$/i.test(t)) return node.text().trim();
+  return unquoteXPathLit(t);
+}
+
+function splitOutsideQuotes(s, keywordRe) {
+  const parts = [];
+  let quote = '';
+  let depth = 0;
+  let last = 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (quote) {
+      if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === "'" || ch === '"') { quote = ch; continue; }
+    if (ch === '[' || ch === '(') { depth++; continue; }
+    if (ch === ']' || ch === ')') { depth = Math.max(0, depth - 1); continue; }
+    if (depth === 0) {
+      const m = keywordRe.exec(s.slice(i));
+      if (m && m.index === 0) {
+        parts.push(s.slice(last, i).trim());
+        i += m[0].length - 1;
+        last = i + 1;
+      }
+    }
+  }
+  parts.push(s.slice(last).trim());
+  return parts;
+}
+
+function matchXPathPredicate(node, pred) {
+  const p = String(pred || '').trim();
+  if (!p) return true;
+  const orParts = splitOutsideQuotes(p, /^\s+or\s+/i);
+  if (orParts.length > 1) return orParts.some((sub) => matchXPathPredicate(node, sub));
+  const andParts = splitOutsideQuotes(p, /^\s+and\s+/i);
+  if (andParts.length > 1) return andParts.every((sub) => matchXPathPredicate(node, sub));
+
+  const notM = /^not\(([\s\S]+)\)$/i.exec(p);
+  if (notM) return !matchXPathPredicate(node, notM[1]);
+
+  const containsM = /^(contains|starts-with)\(\s*([^,]+)\s*,\s*(['"][^'"]*['"])\s*\)$/i.exec(p);
+  if (containsM) {
+    const hay = evalXPathAtom(node, containsM[2]);
+    const needle = unquoteXPathLit(containsM[3]);
+    return containsM[1].toLowerCase() === 'contains' ? hay.includes(needle) : hay.startsWith(needle);
+  }
+
+  const cmpParts = splitOutsideQuotes(p, /^(!=|=)/);
+  if (cmpParts.length === 2) {
+    const lhs = evalXPathAtom(node, cmpParts[0]);
+    const rhs = unquoteXPathLit(cmpParts[1]);
+    const isNeq = p.slice(cmpParts[0].length).trim().startsWith('!=');
+    return isNeq ? lhs !== rhs : lhs === rhs;
+  }
+
+  if (/^@([\w:-]+)$/.test(p)) return p.slice(1).toLowerCase() in (node.attrs || {});
+  return !!node.elements().some((c) => c.tag === p.toLowerCase());
+}
+
+function splitXPathSteps(expr) {
+  const steps = [];
+  let i = 0;
+  let axis = '/';
+  while (i < expr.length) {
+    if (expr.startsWith('//', i)) { axis = '//'; i += 2; }
+    else if (expr[i] === '/') { axis = '/'; i += 1; }
+    let start = i;
+    let depth = 0;
+    let quote = '';
+    while (i < expr.length) {
+      const ch = expr[i];
+      if (quote) {
+        if (ch === quote) quote = '';
+        i++;
+        continue;
+      }
+      if (ch === "'" || ch === '"') { quote = ch; i++; continue; }
+      if (ch === '[') { depth++; i++; continue; }
+      if (ch === ']') { depth = Math.max(0, depth - 1); i++; continue; }
+      if (depth === 0 && ch === '/') break;
+      i++;
+    }
+    const raw = expr.slice(start, i).trim();
+    if (raw) steps.push({ axis, raw });
+  }
+  return steps;
+}
+
+function evalXPath(roots, rawExpr) {
+  let expr = String(rawExpr || '').trim().replace(/^@xpath:/i, '').trim();
+  if (!expr) return { nodes: [], prop: '' };
+  let prop = '';
+  const attrM = /\/@([\w:-]+)$/.exec(expr);
+  if (attrM) {
+    prop = attrM[1].toLowerCase();
+    expr = expr.slice(0, -attrM[0].length);
+  } else if (/\/text\(\)$/i.test(expr)) {
+    prop = 'text';
+    expr = expr.slice(0, -'/text()'.length);
+  }
+
+  const steps = splitXPathSteps(expr);
+  let cur = roots;
+  for (const st of steps) {
+    if (st.raw === '.') continue;
+    if (st.raw === '..') {
+      const next = [];
+      const seen = new Set();
+      for (const n of cur) if (n.parent && !seen.has(n.parent)) { seen.add(n.parent); next.push(n.parent); }
+      cur = next;
+      continue;
+    }
+    // 解析 tag 与零个或多个 [...] 谓词
+    const preds = [];
+    let tagPart = st.raw;
+    const brIdx = st.raw.indexOf('[');
+    if (brIdx >= 0) {
+      tagPart = st.raw.slice(0, brIdx).trim();
+      let rest = st.raw.slice(brIdx);
+      while (rest.startsWith('[')) {
+        let depth = 0;
+        let quote = '';
+        let end = -1;
+        for (let k = 0; k < rest.length; k++) {
+          const ch = rest[k];
+          if (quote) { if (ch === quote) quote = ''; continue; }
+          if (ch === "'" || ch === '"') { quote = ch; continue; }
+          if (ch === '[') depth++;
+          else if (ch === ']') { depth--; if (depth === 0) { end = k; break; } }
+        }
+        if (end < 0) break;
+        preds.push(rest.slice(1, end).trim());
+        rest = rest.slice(end + 1).trim();
+      }
+    }
+    const tag = (tagPart || '*').toLowerCase();
+    const matched = [];
+    const seen = new Set();
+    for (const r of cur) {
+      const pool = st.axis === '//' ? r.descendants() : r.elements();
+      for (const el of pool) {
+        if (!seen.has(el) && el.tag !== '#text' && el.tag !== '#root' && (tag === '*' || el.tag === tag)) {
+          seen.add(el);
+          matched.push(el);
+        }
+      }
+    }
+    let filtered = matched;
+    for (const p of preds) {
+      if (/^\d+$/.test(p)) {
+        const idx = Number(p) - 1;
+        filtered = idx >= 0 && idx < filtered.length ? [filtered[idx]] : [];
+      } else if (/^last\(\)(?:\s*-\s*(\d+))?$/i.test(p)) {
+        const lm = /^last\(\)(?:\s*-\s*(\d+))?$/i.exec(p);
+        const idx = filtered.length - 1 - Number((lm && lm[1]) || 0);
+        filtered = idx >= 0 && idx < filtered.length ? [filtered[idx]] : [];
+      } else {
+        filtered = filtered.filter((n) => matchXPathPredicate(n, p));
+      }
+    }
+    cur = filtered;
+    if (!cur.length) break;
+  }
+  return { nodes: cur, prop };
 }
 
 function queryCssSingle(roots, selector) {
@@ -863,6 +1072,14 @@ function evalDeclarativeElements(ctx, s) {
       }
       continue;
     }
+    if (isXPathExpr(r)) {
+      const xp = evalXPath([ctx.node], r);
+      if (xp.nodes.length) {
+        const out = xp.nodes.map((n) => ({ isJson: false, node: n, baseUrl: ctx.baseUrl }));
+        return reverse ? out.reverse() : out;
+      }
+      continue;
+    }
     const clean = r.replace(/^@?(?:css|xpath):/i, '').replace(/^@@/, '');
     const steps = clean.split('@').map((x) => x.trim()).filter(Boolean);
     let nodes = [ctx.node];
@@ -954,6 +1171,9 @@ function evalSingleRuleString(ctx, rule, rt) {
       const arr = evalJsonPath(data, expr);
       val = arr.map((x) => (typeof x === 'object' ? JSON.stringify(x) : String(x))).join('\n');
     }
+  } else if (isXPathExpr(expr)) {
+    const xp = evalXPath([ctx.node], expr);
+    if (xp.nodes.length) val = extractValueFromNodes(xp.nodes, xp.prop || 'text');
   } else {
     const clean = expr.replace(/^@css:/i, '').replace(/^@@/, '');
     const leadingAt = clean.startsWith('@');
@@ -1292,6 +1512,16 @@ function cleanIntroText(raw) {
     .trim();
 }
 
+function safeEvalStr(ctx, rule, rt) {
+  if (!rule) return '';
+  try {
+    return evalString(ctx, rule, rt);
+  } catch (e) {
+    if (e && e.status === 403) throw e;
+    return '';
+  }
+}
+
 function extractBookCards(ctx, pageUrl, site, rowRule, fallbackRule, rt, limit = 24) {
   const rule = site.rule || {};
   const pickRule = (k) => (rowRule && rowRule[k]) || (fallbackRule && fallbackRule[k]) || '';
@@ -1311,19 +1541,20 @@ function extractBookCards(ctx, pageUrl, site, rowRule, fallbackRule, rt, limit =
   const out = [];
   for (const row of rows.slice(0, limit)) {
     rt.book = { origin };
-    const title = evalString(row, nameRule, rt).replace(/\s+/g, ' ').trim();
+    const title = safeEvalStr(row, nameRule, rt).replace(/\s+/g, ' ').trim();
     if (!title) continue;
     rt.book.name = title;
     rt.book.title = title;
-    const author = evalString(row, pickRule('author'), rt).replace(/^作者[：:]\s*/, '').replace(/\s+/g, ' ').trim();
+    const author = safeEvalStr(row, pickRule('author'), rt).replace(/^作者[：:]\s*/, '').replace(/\s+/g, ' ').trim();
     rt.book.author = author;
-    const rawBookUrl = evalString(row, pickRule('bookUrl'), rt);
+    const rawBookUrl = safeEvalStr(row, pickRule('bookUrl'), rt);
     const url = splitUrlAndOptions(rawBookUrl).optsPart ? rawBookUrl : absUrl(rawBookUrl, pageUrl);
     rt.book.bookUrl = url;
-    const coverUrl = absUrl(evalString(row, pickRule('coverUrl'), rt), pageUrl);
-    const intro = cleanIntroText(evalString(row, pickRule('intro'), rt));
-    const kind = evalString(row, pickRule('kind'), rt);
-    const lastCh = evalString(row, pickRule('lastChapter'), rt).replace(/\s+/g, ' ').trim();
+    const coverUrl = absUrl(safeEvalStr(row, pickRule('coverUrl'), rt), pageUrl);
+    const intro = cleanIntroText(safeEvalStr(row, pickRule('intro'), rt));
+    const kind = safeEvalStr(row, pickRule('kind'), rt);
+    const lastCh = safeEvalStr(row, pickRule('lastChapter'), rt).replace(/\s+/g, ' ').trim();
+    const wordCount = safeEvalStr(row, pickRule('wordCount'), rt).replace(/\s+/g, ' ').trim().slice(0, 40);
     out.push({
       sourceId: site.id,
       sourceName: site.name,
@@ -1334,6 +1565,7 @@ function extractBookCards(ctx, pageUrl, site, rowRule, fallbackRule, rt, limit =
       tags: toList(kind).slice(0, 5),
       summary: intro.slice(0, 420),
       lastChapter: lastCh.slice(0, 120),
+      wordCount,
       url,
       coverUrl,
       downloads: [],
@@ -1429,13 +1661,14 @@ async function fetchLegadoExplore(site, exploreUrl, pageNum = 1, encodeGbk, opts
 }
 
 function extractBookMeta(ctx, pageUrl, rb, rt) {
-  if (!rb) return { title: '', author: '', summary: '', coverUrl: '', kind: '', tags: [], status: '', lastChapter: '' };
-  const title = rb.name ? evalString(ctx, rb.name, rt).replace(/\s+/g, ' ').trim() : '';
-  const author = rb.author ? evalString(ctx, rb.author, rt).replace(/^作者[：:]\s*/, '').replace(/\s+/g, ' ').trim() : '';
-  const summary = rb.intro ? cleanIntroText(evalString(ctx, rb.intro, rt)).slice(0, 800) : '';
-  const coverUrl = rb.coverUrl ? absUrl(evalString(ctx, rb.coverUrl, rt), pageUrl) : '';
-  const kind = rb.kind ? evalString(ctx, rb.kind, rt) : '';
-  const lastChapter = rb.lastChapter ? evalString(ctx, rb.lastChapter, rt).replace(/\s+/g, ' ').trim().slice(0, 120) : '';
+  if (!rb) return { title: '', author: '', summary: '', coverUrl: '', kind: '', tags: [], status: '', wordCount: '', lastChapter: '' };
+  const title = safeEvalStr(ctx, rb.name, rt).replace(/\s+/g, ' ').trim();
+  const author = safeEvalStr(ctx, rb.author, rt).replace(/^作者[：:]\s*/, '').replace(/\s+/g, ' ').trim();
+  const summary = rb.intro ? cleanIntroText(safeEvalStr(ctx, rb.intro, rt)).slice(0, 800) : '';
+  const coverUrl = rb.coverUrl ? absUrl(safeEvalStr(ctx, rb.coverUrl, rt), pageUrl) : '';
+  const kind = safeEvalStr(ctx, rb.kind, rt);
+  const wordCount = safeEvalStr(ctx, rb.wordCount, rt).replace(/\s+/g, ' ').trim().slice(0, 40);
+  const lastChapter = safeEvalStr(ctx, rb.lastChapter, rt).replace(/\s+/g, ' ').trim().slice(0, 120);
   return {
     title,
     author,
@@ -1444,6 +1677,7 @@ function extractBookMeta(ctx, pageUrl, rb, rt) {
     kind,
     tags: toList(kind).slice(0, 5),
     status: /完结|完本/.test(kind) ? '完结' : (/连载/.test(kind) ? '连载' : ''),
+    wordCount,
     lastChapter,
   };
 }
@@ -1483,6 +1717,49 @@ function htmlContentToText(html) {
   return parseHtml(s).text();
 }
 
+function evalUrlCandidates(ctx, rawRule, rt) {
+  const s = String(rawRule || '').trim();
+  if (!s) return [];
+  const segs = splitRuleSegments(s);
+  if (segs.some((seg) => seg.type === 'js') || s.includes('{{')) {
+    const single = safeEvalStr(ctx, s, rt);
+    return single ? single.split(/\r?\n/).map((x) => x.trim()).filter(Boolean) : [];
+  }
+  const out = [];
+  for (const branch of s.split('||')) {
+    const { expr, regexSpec } = splitRuleAndRegex(branch.trim());
+    if (!expr) continue;
+    let items = [];
+    if (isXPathExpr(expr)) {
+      const xp = evalXPath([ctx.node], expr);
+      const prop = xp.prop || 'href';
+      items = xp.nodes.map((n) => (prop === 'text' ? n.text() : n.attr(prop)));
+    } else if (ctx.isJson || expr.startsWith('$.') || expr.startsWith('@json:')) {
+      const val = safeEvalStr(ctx, branch, rt);
+      items = val ? val.split(/\r?\n/) : [];
+    } else {
+      const clean = expr.replace(/^@css:/i, '').replace(/^@@/, '');
+      const parts = clean.split('@').map((x) => x.trim()).filter(Boolean);
+      const last = parts[parts.length - 1] || '';
+      const isAttr = /^(href|src|url|text|html|all|title|data-[\w-]+)$/i.test(last);
+      const selSteps = isAttr ? parts.slice(0, -1) : parts;
+      const prop = isAttr ? last.toLowerCase() : 'href';
+      let nodes = [ctx.node];
+      for (const st of selSteps) {
+        nodes = selectElementsStep(nodes, st);
+        if (!nodes.length) break;
+      }
+      items = nodes.map((n) => (prop === 'text' ? n.text() : n.attr(prop)));
+    }
+    const cleanItems = items.map((v) => applyRegexSuffix(v, regexSpec).trim()).filter(Boolean);
+    if (cleanItems.length) {
+      out.push(...cleanItems);
+      break;
+    }
+  }
+  return out;
+}
+
 async function fetchLegadoToc(site, bookUrl, encodeGbk, opts = {}) {
   const rule = site.rule || {};
   const origin = String(rule.bookSourceUrl || site.homeUrl || '').replace(/\/+$/, '');
@@ -1516,22 +1793,67 @@ async function fetchLegadoToc(site, bookUrl, encodeGbk, opts = {}) {
       }
     }
   }
-  if (rtoc.init) {
-    const initVal = evalString(tocCtx, rtoc.init, rt);
-    if (initVal) tocCtx = makeDocCtx({ text: initVal, url: tocPage.url, contentType: '' });
-  }
-  const rows = evalElements(tocCtx, rtoc.chapterList, rt);
+
   const chapters = [];
   const seen = new Set();
-  for (const row of rows) {
-    const title = evalString(row, rtoc.chapterName, rt).replace(/\s+/g, ' ').trim();
-    const rawChUrl = evalString(row, rtoc.chapterUrl || 'href', rt);
-    const url = splitUrlAndOptions(rawChUrl).optsPart ? rawChUrl : absUrl(rawChUrl, tocPage.url);
-    if (!title || !url || seen.has(url)) continue;
-    seen.add(url);
-    chapters.push({ title, url });
+  const seenTocUrls = new Set([tocPage.url]);
+  const tocQueue = [];
+  const MAX_TOC_PAGES = 30;
+  let tocPagesFetched = 0;
+
+  const collectTocPage = (pageObj, ctxObj) => {
+    let workCtx = ctxObj;
+    if (rtoc.init) {
+      const initVal = evalString(workCtx, rtoc.init, rt);
+      if (initVal) workCtx = makeDocCtx({ text: initVal, url: pageObj.url, contentType: '' });
+    }
+    const rows = evalElements(workCtx, rtoc.chapterList, rt);
+    for (const row of rows) {
+      const title = evalString(row, rtoc.chapterName, rt).replace(/\s+/g, ' ').trim();
+      const rawChUrl = evalString(row, rtoc.chapterUrl || 'href', rt);
+      const url = splitUrlAndOptions(rawChUrl).optsPart ? rawChUrl : absUrl(rawChUrl, pageObj.url);
+      if (!title || !url || seen.has(url)) continue;
+      seen.add(url);
+      chapters.push({ title, url });
+    }
+    if (rtoc.nextTocUrl) {
+      for (const nextRaw of evalUrlCandidates(workCtx, rtoc.nextTocUrl, rt)) {
+        if (!nextRaw || nextRaw === '#' || /^javascript:/i.test(nextRaw)) continue;
+        const reqSpec = resolveUrlMaybeSpec(nextRaw, pageObj.url, rt.encodeGbk, rt, headers);
+        if (!reqSpec.url || seenTocUrls.has(reqSpec.url)) continue;
+        seenTocUrls.add(reqSpec.url);
+        tocQueue.push(reqSpec);
+      }
+    }
+  };
+
+  collectTocPage(tocPage, tocCtx);
+  tocPagesFetched = 1;
+  while (tocQueue.length && tocPagesFetched < MAX_TOC_PAGES) {
+    const nextSpec = tocQueue.shift();
+    try {
+      const nextPage = await fetchPage({ ...nextSpec, cookieMap: rt.cookieMap });
+      checkBlocked(nextPage);
+      collectTocPage(nextPage, makeDocCtx(nextPage));
+      tocPagesFetched++;
+    } catch { /* ignore failing trailing TOC page */ }
   }
   return { meta, chapters, tocUrl: tocPage.url };
+}
+
+function cleanChapterParagraphs(rawText, rc) {
+  let text = String(rawText || '');
+  if (rc && rc.replaceRegex) {
+    for (const line of String(rc.replaceRegex).split('\n')) {
+      const spec = line.trim().replace(/^##/, '');
+      if (spec) text = applyRegexSuffix(text, spec);
+    }
+  }
+  text = htmlContentToText(text);
+  return text
+    .split(/\r?\n/)
+    .map((l) => l.replace(/^[\s\u3000\u2000-\u200b\ufeff]+|[\s\u3000\u2000-\u200b\ufeff]+$/g, ''))
+    .filter(Boolean);
 }
 
 async function fetchLegadoChapter(site, chapterUrl, encodeGbk, opts = {}) {
@@ -1543,31 +1865,58 @@ async function fetchLegadoChapter(site, chapterUrl, encodeGbk, opts = {}) {
   if (!rc.content) throw new Error('书源缺少 ruleContent.content 正文规则');
   const baseUrl = rule.bookSourceUrl || site.homeUrl || chapterUrl;
   const headers = resolveSiteHeaders(rule, baseUrl, rt);
-  const chReq = resolveUrlMaybeSpec(chapterUrl, baseUrl, rt.encodeGbk, rt, headers);
-  const page = await fetchPage({ ...chReq, cookieMap: rt.cookieMap });
-  checkBlocked(page);
-  let ctx = makeDocCtx(page);
-  if (rc.init) {
-    const initVal = evalString(ctx, rc.init, rt);
-    if (initVal) ctx = makeDocCtx({ text: initVal, url: page.url, contentType: '' });
-  }
-  let text = evalString(ctx, rc.content, rt);
-  if (rc.replaceRegex) {
-    for (const line of String(rc.replaceRegex).split('\n')) {
-      const spec = line.trim().replace(/^##/, '');
-      if (spec) text = applyRegexSuffix(text, spec);
+  const bookPageUrl = (opts.book && opts.book.bookUrl) || '';
+  const nextChapterUrl = opts.nextChapterUrl || '';
+
+  const pageParts = [];
+  const seenUrls = new Set();
+  const MAX_CONTENT_PAGES = 20;
+  let curReq = resolveUrlMaybeSpec(chapterUrl, baseUrl, rt.encodeGbk, rt, headers);
+
+  for (let pageNo = 0; pageNo < MAX_CONTENT_PAGES; pageNo++) {
+    if (typeof opts.isCancelled === 'function' && opts.isCancelled()) {
+      throw Object.assign(new Error('已取消下载'), { code: 'CANCELLED' });
     }
+    const page = await fetchPage({ ...curReq, cookieMap: rt.cookieMap });
+    checkBlocked(page);
+    seenUrls.add(page.url);
+    let ctx = makeDocCtx(page);
+    if (rc.init) {
+      const initVal = evalString(ctx, rc.init, rt);
+      if (initVal) ctx = makeDocCtx({ text: initVal, url: page.url, contentType: '' });
+    }
+    const raw = evalString(ctx, rc.content, rt);
+    pageParts.push(...cleanChapterParagraphs(raw, rc));
+
+    if (!rc.nextContentUrl) break;
+    const nextRaw = safeEvalStr(ctx, rc.nextContentUrl, rt);
+    if (!nextRaw || nextRaw === '#' || /^javascript:/i.test(nextRaw)) break;
+    const nextReq = resolveUrlMaybeSpec(nextRaw, page.url, rt.encodeGbk, rt, headers);
+    if (!nextReq.url || seenUrls.has(nextReq.url) || (bookPageUrl && nextReq.url === bookPageUrl) || (nextChapterUrl && nextReq.url === nextChapterUrl)) {
+      break;
+    }
+    curReq = nextReq;
+    await new Promise((r) => setTimeout(r, 40));
   }
-  text = htmlContentToText(text);
-  const paras = text
-    .split(/\r?\n/)
-    .map((l) => l.replace(/^[\s\u3000\u2000-\u200b\ufeff]+|[\s\u3000\u2000-\u200b\ufeff]+$/g, ''))
-    .filter(Boolean);
-  return paras.join('\n\n');
+  return pageParts.join('\n\n');
 }
 
-async function pullLegadoBookToTxt(site, { title, author, bookUrl, maxChapters = 200 }, encodeGbk, opts = {}) {
+async function pullLegadoBookToTxt(site, { title, author, bookUrl, maxChapters = 0 }, encodeGbk, opts = {}) {
   if (!opts.allowScripts && sourceHasScript(site)) throw scriptDisabledError();
+  const checkCancelled = () => {
+    if (typeof opts.isCancelled === 'function' && opts.isCancelled()) {
+      throw Object.assign(new Error('已取消下载'), { code: 'CANCELLED' });
+    }
+  };
+  const emitProgress = (payload) => {
+    if (typeof opts.onProgress === 'function') {
+      try { opts.onProgress(payload); } catch { /* ignore progress callback error */ }
+    }
+  };
+
+  checkCancelled();
+  emitProgress({ phase: 'toc', total: 0, totalChapters: 0, done: 0, fetched: 0, cached: 0, failed: 0, currentTitle: '' });
+
   const origin = String((site.rule && site.rule.bookSourceUrl) || site.homeUrl || '').replace(/\/+$/, '');
   const shared = {
     allowScripts: !!opts.allowScripts,
@@ -1578,12 +1927,14 @@ async function pullLegadoBookToTxt(site, { title, author, bookUrl, maxChapters =
     book: { origin, title: title || '', name: title || '', author: author || '', bookUrl },
   };
   const tocRes = await fetchLegadoToc(site, bookUrl, encodeGbk, shared);
+  checkCancelled();
   const { meta, chapters } = tocRes;
   if (typeof opts.onTocFetched === 'function') {
     try { opts.onTocFetched(tocRes); } catch { /* ignore cache hook error */ }
   }
   if (!chapters.length) throw new Error('目录解析结果为空，请检查该书源的 ruleToc 规则');
-  const limit = Math.max(1, Math.min(Number(maxChapters) || 200, 2000));
+  const reqMax = Number(maxChapters);
+  const limit = reqMax > 0 ? Math.min(reqMax, 20000) : Math.min(chapters.length, 20000);
   const target = chapters.slice(0, limit);
   const lines = [title || meta.title || '未命名'];
   if (author || meta.author) lines.push(`作者：${author || meta.author}`);
@@ -1591,12 +1942,26 @@ async function pullLegadoBookToTxt(site, { title, author, bookUrl, maxChapters =
   lines.push('');
 
   let okCount = 0;
+  let cachedCount = 0;
   let failCount = 0;
+  let doneCount = 0;
+  emitProgress({
+    phase: 'chapters',
+    total: target.length,
+    totalChapters: chapters.length,
+    done: 0,
+    fetched: 0,
+    cached: 0,
+    failed: 0,
+    currentTitle: '',
+  });
+
   // 温和串行/小并发（并发 2 + 间隔），尊重站点不刷爆对方服务器
   const results = new Array(target.length);
   let cursor = 0;
   const worker = async () => {
     while (cursor < target.length) {
+      if (typeof opts.isCancelled === 'function' && opts.isCancelled()) break;
       const idx = cursor++;
       const ch = target[idx];
       if (typeof opts.getCachedChapter === 'function') {
@@ -1605,14 +1970,29 @@ async function pullLegadoBookToTxt(site, { title, author, bookUrl, maxChapters =
           if (typeof cached === 'string' && cached.trim()) {
             results[idx] = { ok: true, text: cached };
             okCount++;
+            cachedCount++;
+            doneCount++;
+            emitProgress({
+              phase: 'chapters',
+              total: target.length,
+              totalChapters: chapters.length,
+              done: doneCount,
+              fetched: okCount,
+              cached: cachedCount,
+              failed: failCount,
+              currentTitle: ch.title,
+            });
             continue;
           }
         } catch { /* ignore cache read error */ }
       }
       try {
+        const nextChapterUrl = target[idx + 1] ? target[idx + 1].url : (chapters[idx + 1] ? chapters[idx + 1].url : '');
         const text = await fetchLegadoChapter(site, ch.url, encodeGbk, {
           ...shared,
           chapter: ch,
+          nextChapterUrl,
+          isCancelled: opts.isCancelled,
           ajaxBudget: { count: 0 },
         });
         results[idx] = { ok: true, text };
@@ -1624,10 +2004,23 @@ async function pullLegadoBookToTxt(site, { title, author, bookUrl, maxChapters =
         results[idx] = { ok: false, error: e.message };
         failCount++;
       }
-      if (cursor < target.length) await new Promise((r) => setTimeout(r, 120));
+      doneCount++;
+      emitProgress({
+        phase: 'chapters',
+        total: target.length,
+        totalChapters: chapters.length,
+        done: doneCount,
+        fetched: okCount,
+        cached: cachedCount,
+        failed: failCount,
+        currentTitle: ch.title,
+      });
+      if (typeof opts.isCancelled === 'function' && opts.isCancelled()) break;
+      if (cursor < target.length) await new Promise((r) => setTimeout(r, 80));
     }
   };
-  await Promise.all([worker(), worker()]);
+  await Promise.all([worker(), worker(), worker()]);
+  checkCancelled();
 
   for (let i = 0; i < target.length; i++) {
     lines.push(target[i].title, '');
@@ -1640,6 +2033,7 @@ async function pullLegadoBookToTxt(site, { title, author, bookUrl, maxChapters =
     buf: Buffer.from(lines.join('\n'), 'utf8'),
     totalChapters: chapters.length,
     fetchedChapters: okCount,
+    cachedChapters: cachedCount,
     failedChapters: failCount,
     truncated: chapters.length > target.length,
     meta,

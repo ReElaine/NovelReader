@@ -94,6 +94,21 @@ class Store {
     delete lib[from];
     writeJson(this.progressFile, this.progress);
   }
+
+  deleteProgress(libId, keys) {
+    const lib = libId && this.progress[libId];
+    if (!lib) return false;
+    const list = Array.isArray(keys) ? keys : [keys];
+    let changed = false;
+    for (const k of list) {
+      if (k && Object.prototype.hasOwnProperty.call(lib, k)) {
+        delete lib[k];
+        changed = true;
+      }
+    }
+    if (changed) writeJson(this.progressFile, this.progress);
+    return changed;
+  }
 }
 
 module.exports = { Store, defaultDataDir };

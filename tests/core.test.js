@@ -1167,3 +1167,474 @@ test('挑书仅加入书架，书架支持在线阅读、缓存复用、下载 T
     mockServer.close();
   }
 });
+
+test('书架删除：清理编目书目、本地正文、未编目文件、进度与在线缓存并校验路径边界', async () => {
+  const libDir = copySample('delete-lib');
+  const dataDir = freshDir('delete-data');
+  const app = await startApp(dataDir, libDir);
+
+  // 1. 删除仅在 catalog 中登记（无本地正文）的书目，同步清理 progress 与在线缓存
+  const onlineSaved = await req(app.port, 'POST', '/api/book/save', {
+    title: '在线待删书',
+    author: '测试作者',
+    sources: [{ platform: '示例站', url: 'https://example.com/book/999' }],
+  });
+  const onlineId = onlineSaved.book.id;
+  const catFileOnline = path.join(libDir, onlineSaved.book.catalogPath);
+  assert.ok(fs.existsSync(catFileOnline));
+
+  await req(app.port, 'POST', '/api/progress', {
+    key: onlineId, unit: 2, ratio: 0.5, title: '第三章', percent: 30,
+  });
+  const onlineCacheDir = path.join(dataDir, 'cache', 'online', onlineId);
+  fs.mkdirSync(onlineCacheDir, { recursive: true });
+  fs.writeFileSync(path.join(onlineCacheDir, 'toc.json'), '{}', 'utf8');
+
+  const delOnline = await req(app.port, 'POST', '/api/book/delete', { id: onlineId, key: onlineId });
+  assert.strictEqual(delOnline.deleted, true);
+  assert.strictEqual(delOnline.fileDeleted, false);
+  assert.ok(!fs.existsSync(catFileOnline));
+  assert.ok(!fs.existsSync(onlineCacheDir));
+  assert.strictEqual(delOnline.library.books.some((b) => b.key === onlineId), false);
+  assert.strictEqual(delOnline.library.progress[onlineId], undefined);
+
+  // 2. 删除已编目且带本地 TXT 的书目：必须同时删除 books/ 下独占正文，不能变成未编目幽灵书
+  const imp = await req(app.port, 'POST', '/api/book/quick-import?filename=' + encodeURIComponent('可删小传 - 测试.txt'), Buffer.from('可删小传\n\n第一章 起\n正文内容。', 'utf8'));
+  const localBook = imp.book;
+  const localCatAbs = path.join(libDir, localBook.catalogPath);
+  const localTxtAbs = path.join(libDir, localBook.file);
+  assert.ok(fs.existsSync(localCatAbs));
+  assert.ok(fs.existsSync(localTxtAbs));
+
+  await req(app.port, 'POST', '/api/progress', {
+    key: localBook.id, unit: 0, ratio: 0.2, title: '第一章 起', percent: 20,
+  });
+
+  const delLocal = await req(app.port, 'POST', '/api/book/delete', { id: localBook.id, key: localBook.id });
+  assert.strictEqual(delLocal.deleted, true);
+  assert.strictEqual(delLocal.fileDeleted, true);
+  assert.ok(!fs.existsSync(localCatAbs));
+  assert.ok(!fs.existsSync(localTxtAbs));
+  assert.strictEqual(delLocal.library.books.some((b) => b.key === localBook.id || b.file === localBook.file), false);
+  assert.strictEqual(delLocal.library.progress[localBook.id], undefined);
+
+  // 3. 删除未编目本地正文（key: file:books/...）
+  const rawRel = 'books/未编目待删.txt';
+  const rawAbs = path.join(libDir, rawRel);
+  fs.writeFileSync(rawAbs, '第一章 测试\n正文', 'utf8');
+  await req(app.port, 'POST', '/api/progress', {
+    key: 'file:' + rawRel, unit: 0, ratio: 0.1, title: '第一章 测试', percent: 10, file: rawRel,
+  });
+  const delUncat = await req(app.port, 'POST', '/api/book/delete', { key: 'file:' + rawRel });
+  assert.strictEqual(delUncat.deleted, true);
+  assert.strictEqual(delUncat.fileDeleted, true);
+  assert.ok(!fs.existsSync(rawAbs));
+  assert.strictEqual(delUncat.library.books.some((b) => b.key === 'file:' + rawRel), false);
+  assert.strictEqual(delUncat.library.progress['file:' + rawRel], undefined);
+
+  // 4. 路径越权与非正文扩展名拒绝
+  await assert.rejects(req(app.port, 'POST', '/api/book/delete', { key: 'file:../library.json' }), /超出书库范围/);
+  await assert.rejects(req(app.port, 'POST', '/api/book/delete', { key: 'file:library.json' }), /只能删除 books/);
+  assert.ok(fs.existsSync(path.join(libDir, 'library.json')));
+});
+
+test('后台下载任务进度/取消、在线章节并发去重与 cachedIndices 缓存标记', async () => {
+  const http = require('http');
+  const hits = { ch1: 0, ch2: 0, ch3: 0 };
+  let slowDelayMs = 0;
+
+  const mockServer = http.createServer((mreq, mres) => {
+    const u = new URL(mreq.url, 'http://127.0.0.1');
+    const respond = (status, ct, body) => {
+      mres.writeHead(status, { 'Content-Type': ct });
+      mres.end(body);
+    };
+    if (u.pathname === '/book/91') {
+      respond(200, 'text/html; charset=utf-8', '<ul id="toc"><li><a href="/ch/1">第一章 雾起</a></li><li><a href="/ch/2">第二章 夜航</a></li><li><a href="/ch/3">第三章 晨钟</a></li></ul>');
+      return;
+    }
+    if (u.pathname === '/ch/1') {
+      hits.ch1++;
+      setTimeout(() => respond(200, 'text/html; charset=utf-8', '<div id="content"><p>第一章合并测试正文。</p></div>'), 60);
+      return;
+    }
+    if (u.pathname === '/ch/2') {
+      hits.ch2++;
+      setTimeout(() => respond(200, 'text/html; charset=utf-8', '<div id="content"><p>第二章正文。</p></div>'), slowDelayMs);
+      return;
+    }
+    if (u.pathname === '/ch/3') {
+      hits.ch3++;
+      setTimeout(() => respond(200, 'text/html; charset=utf-8', '<div id="content"><p>第三章正文。</p></div>'), slowDelayMs);
+      return;
+    }
+    respond(404, 'text/plain', 'not found');
+  });
+
+  await new Promise((r) => mockServer.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${mockServer.address().port}`;
+  try {
+    const libDir = copySample('bg-dl-lib');
+    const dataDir = freshDir('bg-dl-data');
+    const app = await startApp(dataDir, libDir);
+
+    const imp = await req(app.port, 'POST', '/api/sites/import-json', {
+      json: JSON.stringify([{
+        bookSourceName: '自编后台测试源',
+        bookSourceUrl: baseUrl,
+        searchUrl: '/search?q={{key}}',
+        ruleSearch: { bookList: 'div', name: 'a@text' },
+        ruleToc: { chapterList: 'id.toc@tag.li', chapterName: 'tag.a@text', chapterUrl: 'tag.a@href' },
+        ruleContent: { content: 'id.content@text' },
+      }]),
+    });
+    const site = imp.library.sites.find((s) => s.name === '自编后台测试源');
+
+    const picked = await req(app.port, 'POST', '/api/discover/pick', {
+      sourceId: site.id,
+      sourceName: site.name,
+      title: '后台进度测试',
+      author: '测试君',
+      url: `${baseUrl}/book/91`,
+    });
+    const bookId = picked.book.id;
+
+    // 1. 初始 cachedIndices 为空
+    const info0 = await req(app.port, 'GET', `/api/book/info?key=${encodeURIComponent(bookId)}`);
+    assert.deepStrictEqual(info0.cachedIndices, []);
+
+    // 2. 同一未缓存章节并发请求两次，上游仅命中一次（in-flight 去重）
+    const [r1a, r1b] = await Promise.all([
+      req(app.port, 'GET', `/api/book/online-chapter?key=${encodeURIComponent(bookId)}&i=0`),
+      req(app.port, 'GET', `/api/book/online-chapter?key=${encodeURIComponent(bookId)}&i=0`),
+    ]);
+    assert.strictEqual(hits.ch1, 1);
+    assert.deepStrictEqual(r1a.paragraphs, ['第一章合并测试正文。']);
+    assert.deepStrictEqual(r1b.paragraphs, ['第一章合并测试正文。']);
+
+    // cachedIndices 立即反映第 0 章已缓存
+    const info1 = await req(app.port, 'GET', `/api/book/info?key=${encodeURIComponent(bookId)}`);
+    assert.deepStrictEqual(info1.cachedIndices, [0]);
+
+    // 3. 启动慢速下载后立即取消，验证状态转为 cancelled 且不写入本地文件
+    slowDelayMs = 150;
+    const cancelStart = await req(app.port, 'POST', '/api/book/pull-txt/start', { id: bookId, sourceId: site.id, maxChapters: 10 });
+    assert.strictEqual(cancelStart.job.status, 'running');
+    await req(app.port, 'POST', '/api/jobs/cancel', { id: cancelStart.job.id });
+    let cancelledJob = null;
+    for (let t = 0; t < 30; t++) {
+      const jl = await req(app.port, 'GET', '/api/jobs');
+      cancelledJob = jl.jobs.find((j) => j.id === cancelStart.job.id);
+      if (cancelledJob && cancelledJob.status !== 'running') break;
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    assert.strictEqual(cancelledJob.status, 'cancelled');
+    const scanAfterCancel = await req(app.port, 'GET', '/api/library/scan');
+    assert.strictEqual(scanAfterCancel.books.find((b) => b.id === bookId).file, undefined);
+
+    // 4. 启动后台下载（不传 maxChapters 默认拉取全书）并等待完成，验证复用缓存与扫描更新
+    slowDelayMs = 10;
+    const st = await req(app.port, 'POST', '/api/book/pull-txt/start', { id: bookId, sourceId: site.id });
+    assert.strictEqual(st.job.status, 'running');
+    // 同一本书重复启动返回 alreadyRunning
+    const dup = await req(app.port, 'POST', '/api/book/pull-txt/start', { id: bookId, sourceId: site.id });
+    if (dup.job.status === 'running') {
+      assert.strictEqual(dup.alreadyRunning, true);
+      assert.strictEqual(dup.job.id, st.job.id);
+    }
+
+    let finalJob = null;
+    for (let t = 0; t < 40; t++) {
+      const jl = await req(app.port, 'GET', '/api/jobs');
+      finalJob = jl.jobs.find((j) => j.id === st.job.id);
+      if (finalJob && finalJob.status !== 'running') break;
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    assert.strictEqual(finalJob.status, 'done');
+    assert.strictEqual(finalJob.fetched, 3);
+    assert.strictEqual(finalJob.truncated, false);
+    assert.ok(finalJob.cached >= 1);
+    assert.strictEqual(hits.ch1, 1);
+    assert.ok(finalJob.file && finalJob.file.endsWith('.txt'));
+
+    const scanDone = await req(app.port, 'GET', '/api/library/scan');
+    const savedBook = scanDone.books.find((b) => b.id === bookId);
+    assert.ok(savedBook.file && savedBook.fileExists);
+    assert.ok(fs.existsSync(path.join(libDir, savedBook.file)));
+    const catObj = JSON.parse(fs.readFileSync(path.join(libDir, savedBook.catalogPath), 'utf8'));
+    assert.strictEqual(catObj.file, savedBook.file);
+
+    // 完整下载后直接从本地 TXT 读取（无需网络缓存），且冗余在线缓存目录已自动清理
+    const localInfo = await req(app.port, 'GET', `/api/book/info?key=${encodeURIComponent(bookId)}`);
+    assert.strictEqual(localInfo.format, 'txt');
+    assert.ok(localInfo.units.some((u) => u.title === '第三章 晨钟'));
+    assert.strictEqual(fs.existsSync(path.join(dataDir, 'cache', 'online', bookId)), false);
+
+    const dismissed = await req(app.port, 'POST', '/api/jobs/dismiss', {});
+    assert.strictEqual(dismissed.jobs.length, 0);
+  } finally {
+    mockServer.close();
+  }
+});
+
+test('书目完整元数据自动补全与本地封面保存、读取、替换及随书删除（无需本地正文）', async () => {
+  const http = require('http');
+  const mockServer = http.createServer((mreq, mres) => {
+    const u = new URL(mreq.url, 'http://127.0.0.1');
+    mres.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    if (u.pathname === '/book/101') {
+      mres.end(`<div class="detail">
+        <h1>星港秘闻</h1>
+        <span class="author">作者：星海测试</span>
+        <img class="cv" src="https://img.example.com/cov101.png"/>
+        <div class="intro">从详情页补全的完整简介，哪怕没有本地正文也必须存进 catalog。</div>
+        <span class="kind">科幻,完结</span>
+        <span class="words">188万字</span>
+        <span class="last">第500章 终章</span>
+      </div>`);
+    } else {
+      mres.end('ok');
+    }
+  });
+  await new Promise((r) => mockServer.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${mockServer.address().port}`;
+  try {
+    const libDir = copySample('cover-meta-lib');
+    const dataDir = freshDir('cover-meta-data');
+    const app = await startApp(dataDir, libDir);
+
+    const imp = await req(app.port, 'POST', '/api/sites/import-json', {
+      json: JSON.stringify([{
+        bookSourceName: '自编详情补全源',
+        bookSourceUrl: baseUrl,
+        searchUrl: '/search?q={{key}}',
+        ruleSearch: { bookList: 'div', name: 'a@text' },
+        ruleBookInfo: {
+          name: 'h1@text',
+          author: 'span.author@text',
+          coverUrl: 'img.cv@src',
+          intro: 'div.intro@text',
+          kind: 'span.kind@text',
+          wordCount: 'span.words@text',
+          lastChapter: 'span.last@text',
+        },
+        ruleToc: { chapterList: 'ul li', chapterName: 'a@text', chapterUrl: 'a@href' },
+        ruleContent: { content: 'div.c@text' },
+      }]),
+    });
+    const site = imp.library.sites.find((s) => s.name === '自编详情补全源');
+
+    // 1. 搜索结果仅传书名与详情链接（无本地正文），pick 时应自动补全并落盘完整 catalog/*.json
+    const picked = await req(app.port, 'POST', '/api/discover/pick', {
+      sourceId: site.id,
+      sourceName: site.name,
+      title: '星港秘闻',
+      url: `${baseUrl}/book/101`,
+    });
+    const bk = picked.book;
+    assert.strictEqual(bk.file, undefined);
+    const catFile = path.join(libDir, bk.catalogPath);
+    const cat = JSON.parse(fs.readFileSync(catFile, 'utf8'));
+    assert.strictEqual(cat.title, '星港秘闻');
+    assert.strictEqual(cat.author, '星海测试');
+    assert.strictEqual(cat.status, '完结');
+    assert.deepStrictEqual(cat.tags, ['科幻', '完结']);
+    assert.strictEqual(cat.wordCount, '188万字');
+    assert.strictEqual(cat.lastChapter, '第500章 终章');
+    assert.ok(cat.summary.includes('哪怕没有本地正文也必须存进 catalog'));
+    assert.strictEqual(cat.coverUrl, 'https://img.example.com/cov101.png');
+
+    // 2. 保存本地封面到 covers/<id>.png（无本地正文也能保存），扫描和读取接口均可用
+    const pngBuf = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082', 'hex');
+    const covRes = await req(app.port, 'POST', `/api/book/cover?id=${encodeURIComponent(bk.id)}`, pngBuf, { 'Content-Type': 'image/png' });
+    assert.strictEqual(covRes.book.cover, `covers/${bk.id}.png`);
+    assert.strictEqual(covRes.book.coverExists, true);
+    const pngAbs = path.join(libDir, covRes.book.cover);
+    assert.ok(fs.existsSync(pngAbs));
+    assert.strictEqual(JSON.parse(fs.readFileSync(catFile, 'utf8')).cover, `covers/${bk.id}.png`);
+
+    const gotCover = await req(app.port, 'GET', `/api/book/cover?key=${encodeURIComponent(bk.id)}`);
+    assert.deepStrictEqual(gotCover, pngBuf);
+
+    // 3. 更换为 JPEG 封面，自动清理旧 PNG 文件
+    const jpgBuf = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xd9]);
+    const covRes2 = await req(app.port, 'POST', `/api/book/cover?id=${encodeURIComponent(bk.id)}`, jpgBuf, { 'Content-Type': 'application/octet-stream' });
+    assert.strictEqual(covRes2.book.cover, `covers/${bk.id}.jpg`);
+    assert.ok(!fs.existsSync(pngAbs));
+    const jpgAbs = path.join(libDir, covRes2.book.cover);
+    assert.ok(fs.existsSync(jpgAbs));
+
+    // 4. 删除书籍时同步删除 catalog 与 covers/<id>.jpg
+    await req(app.port, 'POST', '/api/book/delete', { id: bk.id, key: bk.id });
+    assert.ok(!fs.existsSync(catFile));
+    assert.ok(!fs.existsSync(jpgAbs));
+  } finally {
+    mockServer.close();
+  }
+});
+
+test('Legado 沙盒 textContent 兼容与损坏可选元数据规则容错', async () => {
+  const http = require('http');
+  const mockServer = http.createServer((mreq, mres) => {
+    const u = new URL(mreq.url, 'http://127.0.0.1');
+    mres.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    if (u.pathname === '/book/202') {
+      mres.end(`<div class="detail">
+        <h1>容错测试传</h1>
+        <span class="words">总共 520000 字</span>
+        <ul id="toc"><li><a href="/ch/1">第一章 稳健运行</a></li></ul>
+      </div>`);
+    } else if (u.pathname === '/book/203') {
+      mres.end(`<div class="detail">
+        <h1>缺字数传</h1>
+        <ul id="toc"><li><a href="/ch/1">第一章 依然可读</a></li></ul>
+      </div>`);
+    } else {
+      mres.end('ok');
+    }
+  });
+  await new Promise((r) => mockServer.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${mockServer.address().port}`;
+  try {
+    const libDir = copySample('safe-meta-lib');
+    const dataDir = freshDir('safe-meta-data');
+    const app = await startApp(dataDir, libDir);
+    await req(app.port, 'POST', '/api/settings', { enableSourceScripts: true });
+
+    const imp = await req(app.port, 'POST', '/api/sites/import-json', {
+      json: JSON.stringify([{
+        bookSourceName: '自编textContent容错源',
+        bookSourceUrl: baseUrl,
+        searchUrl: '/search?q={{key}}',
+        ruleSearch: { bookList: 'div', name: 'a@text' },
+        ruleBookInfo: {
+          name: 'h1@text',
+          wordCount: 'span.words@text@js:let num = result.textContent.match(/\\d+/)[0]; Math.round(parseInt(num)/10000)+"万字"',
+        },
+        ruleToc: { chapterList: 'id.toc@tag.li', chapterName: 'tag.a@text', chapterUrl: 'tag.a@href' },
+        ruleContent: { content: 'div.c@text' },
+      }]),
+    });
+    const site = imp.library.sites.find((s) => s.name === '自编textContent容错源');
+
+    // 1. result.textContent.match(...) 正常兼容
+    const p1 = await req(app.port, 'POST', '/api/discover/pick', {
+      sourceId: site.id, sourceName: site.name, title: '容错测试传', url: `${baseUrl}/book/202`,
+    });
+    assert.strictEqual(p1.book.wordCount, '52万字');
+    const info1 = await req(app.port, 'GET', `/api/book/info?key=${encodeURIComponent(p1.book.id)}`);
+    assert.strictEqual(info1.units[0].title, '第一章 稳健运行');
+
+    // 2. 当页面缺少 span.words 导致脚本 match() 返回 null 抛错时，依然能正常打开目录
+    const p2 = await req(app.port, 'POST', '/api/discover/pick', {
+      sourceId: site.id, sourceName: site.name, title: '缺字数传', url: `${baseUrl}/book/203`,
+    });
+    const info2 = await req(app.port, 'GET', `/api/book/info?key=${encodeURIComponent(p2.book.id)}`);
+    assert.strictEqual(info2.units[0].title, '第一章 依然可读');
+  } finally {
+    mockServer.close();
+  }
+});
+
+test('Legado 多页目录 nextTocUrl（:not）与多页章节 nextContentUrl（XPath）自动拼接与旧缓存升级', async () => {
+  const http = require('http');
+  const mockServer = http.createServer((mreq, mres) => {
+    const u = new URL(mreq.url, 'http://127.0.0.1');
+    mres.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    if (u.pathname === '/book/301') {
+      mres.end(`
+        <div id="list"><a href="/ch/301_1">第一章 四页合璧</a></div>
+        <div id="pages"><a class="gl" href="#">上一页</a><a class="gr" href="/book/301_p2">下一页</a></div>
+      `);
+    } else if (u.pathname === '/book/301_p2') {
+      mres.end(`
+        <div id="list"><a href="/ch/301_2">第二章 新的征程</a></div>
+        <div id="pages"><a class="gl" href="/book/301">上一页</a><a class="gr" href="#">下一页</a></div>
+      `);
+    } else if (u.pathname === '/ch/301_1') {
+      mres.end(`<div class="con"><p>第一页正文。</p></div>
+        <div class="prenext"><span><a href="/book/301">上一章</a></span><span><a href="/ch/301_1_2">下一页</a></span></div>`);
+    } else if (u.pathname === '/ch/301_1_2') {
+      mres.end(`<div class="con"><p>第二页正文。</p></div>
+        <div class="prenext"><span><a href="/ch/301_1">上一页</a></span><span><a href="/ch/301_1_3">下一页</a></span></div>`);
+    } else if (u.pathname === '/ch/301_1_3') {
+      mres.end(`<div class="con"><p>第三页正文。</p></div>
+        <div class="prenext"><span><a href="/ch/301_1_2">上一页</a></span><span><a href="/ch/301_1_4">下一页</a></span></div>`);
+    } else if (u.pathname === '/ch/301_1_4') {
+      mres.end(`<div class="con"><p>第四页完结段。</p></div>
+        <div class="prenext"><span><a href="/ch/301_1_3">上一页</a></span><span><a href="/ch/301_2">下一章</a></span></div>`);
+    } else if (u.pathname === '/ch/301_2') {
+      mres.end(`<div class="con"><p>第二章独立正文。</p></div>
+        <div class="prenext"><span><a href="/ch/301_1_4">上一章</a></span><span><a href="/book/301">回目录</a></span></div>`);
+    } else {
+      mres.end('not found');
+    }
+  });
+  await new Promise((r) => mockServer.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${mockServer.address().port}`;
+  try {
+    const libDir = copySample('paginate-lib');
+    const dataDir = freshDir('paginate-data');
+    const app = await startApp(dataDir, libDir);
+
+    const imp = await req(app.port, 'POST', '/api/sites/import-json', {
+      json: JSON.stringify([{
+        bookSourceName: '自编分页源',
+        bookSourceUrl: baseUrl,
+        searchUrl: '/search?q={{key}}',
+        ruleSearch: { bookList: 'div', name: 'a@text' },
+        ruleToc: {
+          chapterList: 'id.list@tag.a',
+          chapterName: 'text',
+          chapterUrl: 'href',
+          nextTocUrl: "@css:#pages .gr:not([href='#'])@href",
+        },
+        ruleContent: {
+          content: 'class.con.0@html',
+          nextContentUrl: "//div[@class='prenext']/span/a[text()='下一页']/@href",
+        },
+      }]),
+    });
+    const site = imp.library.sites.find((s) => s.name === '自编分页源');
+    const picked = await req(app.port, 'POST', '/api/discover/pick', {
+      sourceId: site.id, sourceName: site.name, title: '分页合璧', url: `${baseUrl}/book/301`,
+    });
+    const bookId = picked.book.id;
+
+    // 1. 多页目录应正确拼出 2 章
+    const info = await req(app.port, 'GET', `/api/book/info?key=${encodeURIComponent(bookId)}`);
+    assert.deepStrictEqual(info.units.map((u) => u.title), ['第一章 四页合璧', '第二章 新的征程']);
+
+    // 2. 写入不含 v: 2 的旧版单页缓存，打开第一章应自动忽略旧缓存并拼出全部 4 页
+    const crypto = require('crypto');
+    const staleHash = crypto.createHash('sha1').update(`${baseUrl}/ch/301_1`).digest('hex').slice(0, 16);
+    const cacheDir = path.join(dataDir, 'cache', 'online', bookId);
+    fs.mkdirSync(cacheDir, { recursive: true });
+    fs.writeFileSync(path.join(cacheDir, `ch-${staleHash}.json`), JSON.stringify({
+      title: '第一章 四页合璧',
+      url: `${baseUrl}/ch/301_1`,
+      paragraphs: ['第一页正文。'],
+    }), 'utf8');
+
+    const infoWithStale = await req(app.port, 'GET', `/api/book/info?key=${encodeURIComponent(bookId)}`);
+    assert.deepStrictEqual(infoWithStale.cachedIndices, []);
+
+    const ch1Fresh = await req(app.port, 'GET', `/api/book/online-chapter?key=${encodeURIComponent(bookId)}&i=0`);
+    assert.strictEqual(ch1Fresh.cached, false);
+    assert.deepStrictEqual(ch1Fresh.paragraphs, ['第一页正文。', '第二页正文。', '第三页正文。', '第四页完结段。']);
+
+    // 3. 升级为 v: 2 后第二次读取命中缓存
+    const ch1Cached = await req(app.port, 'GET', `/api/book/online-chapter?key=${encodeURIComponent(bookId)}&i=0`);
+    assert.strictEqual(ch1Cached.cached, true);
+    assert.deepStrictEqual(ch1Cached.paragraphs, ['第一页正文。', '第二页正文。', '第三页正文。', '第四页完结段。']);
+
+    // 4. 全本下载也包含全部 4 页内容
+    const pulled = await req(app.port, 'POST', '/api/book/pull-txt', { id: bookId, sourceId: site.id });
+    const txtContent = fs.readFileSync(path.join(libDir, pulled.book.file), 'utf8');
+    assert.ok(txtContent.includes('第一页正文。'));
+    assert.ok(txtContent.includes('第四页完结段。'));
+    assert.ok(txtContent.includes('第二章独立正文。'));
+  } finally {
+    mockServer.close();
+  }
+});

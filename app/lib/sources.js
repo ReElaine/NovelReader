@@ -542,7 +542,8 @@ function detectRasterMime(buf, contentType) {
 }
 
 /** 安全代理拉取外部书籍封面图（防 SSRF / 防防盗链 Referer / 仅允许常见位图 / 内存 LRU 缓存） */
-async function fetchCoverImage(rawUrl, rawReferer = '') {
+async function fetchCoverImage(rawUrl, rawReferer = '', opts = {}) {
+  const timeoutMs = Math.max(1000, Math.min(Number(opts && opts.timeoutMs) || 10000, 20000));
   const safeUrl = assertSafeAjaxUrl(rawUrl);
   let refHeader = '';
   if (rawReferer) {
@@ -572,7 +573,7 @@ async function fetchCoverImage(rawUrl, rawReferer = '') {
     try {
       const pr = await fetchWithProxy(safeUrl, {
         headers,
-        timeoutMs: 10000,
+        timeoutMs,
         maxBytes,
         onRedirect: (nextUrl) => assertSafeAjaxUrl(nextUrl),
       });
@@ -590,7 +591,7 @@ async function fetchCoverImage(rawUrl, rawReferer = '') {
     let cur = safeUrl;
     for (let hop = 0; hop < 5; hop++) {
       const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 10000);
+      const timer = setTimeout(() => ctrl.abort(), timeoutMs);
       let res;
       try {
         res = await fetch(cur, { headers, redirect: 'manual', signal: ctrl.signal });
@@ -633,6 +634,7 @@ module.exports = {
   downloadEbook,
   fetchJsonText,
   fetchCoverImage,
+  detectRasterMime,
   parseLegadoExploreCategories: (site, opts) => legado.parseLegadoExploreCategories(site, encodeGbkPercent, opts),
   fetchLegadoExplore: (site, url, page, opts) => legado.fetchLegadoExplore(site, url, page, encodeGbkPercent, opts),
   fetchLegadoBookInfo: (site, bookUrl, opts) => legado.fetchLegadoBookInfo(site, bookUrl, encodeGbkPercent, opts),

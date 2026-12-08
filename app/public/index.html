@@ -15,7 +15,7 @@
       <nav id="tabs" class="segmented" aria-label="主导航">
         <button data-view="library" class="active">
           <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H19a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6.5a1 1 0 0 1 0-5H20"/></svg>
-          <span>书库</span>
+          <span>书架</span>
         </button>
         <button data-view="sites">
           <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.5"/><path d="M15.8 8.2 14 14l-5.8 1.8L10 10z"/></svg>
@@ -65,7 +65,7 @@
       </div>
     </header>
 
-    <!-- 书库视图 -->
+    <!-- 书架视图 -->
     <section id="view-library" class="view">
       <div class="library-shell">
         <div class="library-main">
@@ -116,7 +116,7 @@
                   <option value="uncataloged">未编目</option>
                 </select>
 
-                <button id="importFilesBtn" class="btn primary" title="直接选择或拖拽 .txt / .epub 文件导入书库">
+                <button id="importFilesBtn" class="btn primary" title="直接选择或拖拽 .txt / .epub 文件导入书架">
                   <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
                   <span>导入 TXT / EPUB</span>
                 </button>
@@ -145,7 +145,7 @@
           <div class="sites-header">
             <div>
               <h1>站内挑书</h1>
-              <p class="muted">直接在软件内搜索或逛推荐分类，看中一键加入书架；回到书库即可在线阅读或下载 TXT。</p>
+              <p class="muted">直接在软件内搜索或逛推荐分类，看中一键加入书架；回到书架即可在线阅读或下载 TXT。</p>
             </div>
             <div class="sites-head-actions">
               <div id="siteModeTabs" class="segmented sm">
@@ -398,9 +398,9 @@
   <div id="reader" class="hidden">
     <header class="reader-bar">
       <div class="r-left">
-        <button id="rBack" class="btn ghost sm" title="返回书库 (Esc)">
+        <button id="rBack" class="btn ghost sm" title="返回书架 (Esc)">
           <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
-          <span>书库</span>
+          <span>书架</span>
         </button>
         <button id="rTocBtn" class="icon-btn" title="目录 (T)" aria-label="打开目录">
           <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
@@ -487,7 +487,7 @@
           <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
           <span>上一章</span>
         </button>
-        <span class="r-nav-hint muted">← / → 切换章节</span>
+        <span class="r-nav-hint muted">↑ / ↓ 滚动 · ← / → 切换章节</span>
         <button id="rNext" class="btn">
           <span>下一章</span>
           <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>
@@ -514,16 +514,18 @@
   </dialog>
 
   <input type="file" id="fileInput" accept=".txt,.epub" hidden>
+  <input type="file" id="coverFileInput" accept="image/jpeg,image/png,image/webp,image/gif,image/avif,image/bmp" hidden>
   <input type="file" id="batchFileInput" accept=".txt,.epub" multiple hidden>
   <div id="dropOverlay" class="drop-overlay hidden" aria-hidden="true">
     <div class="drop-card">
       <div class="empty-icon">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
       </div>
-      <h2>松开即可导入到书库</h2>
+      <h2>松开即可导入到书架</h2>
       <p class="muted">支持单本或批量拖入 .txt / .epub · 自动识别书名、作者并将 TXT 转为 UTF-8</p>
     </div>
   </div>
+  <div id="downloadDock" class="download-dock hidden" aria-live="polite"></div>
   <div id="toast" role="status" aria-live="polite"></div>
   <script src="/app.js"></script>
 </body>

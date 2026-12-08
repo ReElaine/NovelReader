@@ -14,7 +14,7 @@ const txt = require('./lib/txt');
 const epub = require('./lib/epub');
 const finder = require('./lib/finder');
 const winShell = require('./lib/win-shell');
-const { str, today, sanitizeFilename, readJson, writeJson } = require('./lib/util');
+const { str, today, nowIso, toList, sanitizeFilename, readJson, writeJson } = require('./lib/util');
 
 const APP_ROOT = path.resolve(__dirname, '..');
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -37,7 +37,7 @@ const MIME = {
   '.html': 'text/html; charset=utf-8', '.xhtml': 'application/xhtml+xml; charset=utf-8', '.htm': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8', '.webmanifest': 'application/manifest+json; charset=utf-8',
   '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
-  '.webp': 'image/webp', '.ico': 'image/x-icon', '.ttf': 'font/ttf', '.otf': 'font/otf', '.woff': 'font/woff', '.woff2': 'font/woff2',
+  '.webp': 'image/webp', '.avif': 'image/avif', '.bmp': 'image/bmp', '.ico': 'image/x-icon', '.ttf': 'font/ttf', '.otf': 'font/otf', '.woff': 'font/woff', '.woff2': 'font/woff2',
   '.ncx': 'application/xml', '.opf': 'application/xml', '.xml': 'application/xml',
 };
 
@@ -102,6 +102,8 @@ function createApp(opts = {}) {
   let lib = null;
   let lastScan = null;
   const epubCache = new Map();
+  const inFlightOnlineChapters = new Map();
+  const downloadJobs = new Map();
   let allowedHosts = null;
 
   function getLib() {
@@ -163,6 +165,50 @@ function createApp(opts = {}) {
   }
 
   const scriptOpts = () => ({ allowScripts: !!store.settings.enableSourceScripts });
+
+  async function ensureBookLocalCover(l, book, refererUrl, { force = false } = {}) {
+    if (!book || !book.id || !book.coverUrl) return book;
+    if (!force && book.cover) {
+      try {
+        if (fs.existsSync(l.resolveRel(book.cover))) return book;
+      } catch { /* fall through to re-download */ }
+    }
+    try {
+      const img = await sources.fetchCoverImage(book.coverUrl, refererUrl || '', { timeoutMs: 2500 });
+      return l.saveCover(book.id, img.buf, img.mime);
+    } catch {
+      return book;
+    }
+  }
+
+  async function enrichBookMetaFromLegado(site, url, current = {}) {
+    if (!site || site.driver !== 'legado' || !site.rule || !site.rule.ruleBookInfo) return null;
+    if (site.hasScript && !store.settings.enableSourceScripts) return null;
+    if (!/^https?:\/\//i.test(url || '')) return null;
+    const needsEnrich = !str(current.summary) || !str(current.coverUrl) || !str(current.status)
+      || !str(current.wordCount) || !str(current.lastChapter) || !toList(current.tags).length;
+    if (!needsEnrich) return null;
+    try {
+      return await sources.fetchLegadoBookInfo(site, url, scriptOpts());
+    } catch {
+      return null;
+    }
+  }
+
+  function applyMetaPatch(l, curBook, meta) {
+    if (!curBook || !curBook.id || !meta) return curBook;
+    const mergedTags = [...new Set([...toList(curBook.tags), ...toList(meta.tags)])];
+    const patch = {};
+    if (!curBook.author && str(meta.author)) patch.author = str(meta.author);
+    if (!curBook.coverUrl && str(meta.coverUrl)) patch.coverUrl = str(meta.coverUrl);
+    if (!curBook.summary && str(meta.summary)) patch.summary = str(meta.summary);
+    if (!curBook.status && str(meta.status)) patch.status = str(meta.status);
+    if (!curBook.wordCount && str(meta.wordCount)) patch.wordCount = str(meta.wordCount);
+    if (!curBook.lastChapter && str(meta.lastChapter)) patch.lastChapter = str(meta.lastChapter);
+    if (mergedTags.length > toList(curBook.tags).length) patch.tags = mergedTags;
+    if (!Object.keys(patch).length) return curBook;
+    return l.saveBook({ id: curBook.id, ...patch });
+  }
 
   const isLegadoReadable = (site) => !!(
     site && site.driver === 'legado' && site.rule
@@ -257,6 +303,16 @@ function createApp(opts = {}) {
   }
 
   // 在线目录与章节缓存严格写入 store.cacheDir，绝不污染书库目录
+  function rmDirSafe(dir) {
+    if (!fs.existsSync(dir)) return;
+    for (const it of fs.readdirSync(dir, { withFileTypes: true })) {
+      const p = path.join(dir, it.name);
+      if (it.isDirectory()) rmDirSafe(p);
+      else fs.unlinkSync(p);
+    }
+    fs.rmdirSync(dir);
+  }
+
   function onlineBookCacheDir(bookKey) {
     return path.join(store.cacheDir, 'online', sanitizeFilename(String(bookKey || 'book')));
   }
@@ -265,9 +321,206 @@ function createApp(opts = {}) {
     return path.join(onlineBookCacheDir(bookKey), 'toc.json');
   }
 
-  function onlineChapterPath(bookKey, chUrl) {
+  function onlineChapterFileName(chUrl) {
     const hash = crypto.createHash('sha1').update(String(chUrl || '')).digest('hex').slice(0, 16);
-    return path.join(onlineBookCacheDir(bookKey), `ch-${hash}.json`);
+    return `ch-${hash}.json`;
+  }
+
+  function onlineChapterPath(bookKey, chUrl) {
+    return path.join(onlineBookCacheDir(bookKey), onlineChapterFileName(chUrl));
+  }
+
+  const ONLINE_CACHE_VERSION = 2;
+
+  function needsPaginatedCache(online) {
+    return !!(online && online.site && online.site.rule && online.site.rule.ruleContent && online.site.rule.ruleContent.nextContentUrl);
+  }
+
+  function isCacheEntryFresh(cached, requireV2) {
+    return !!(cached && Array.isArray(cached.paragraphs) && cached.paragraphs.length && (!requireV2 || Number(cached.v) >= ONLINE_CACHE_VERSION));
+  }
+
+  function listOnlineCachedIndices(bookKey, chapters, online) {
+    const dir = onlineBookCacheDir(bookKey);
+    let names;
+    try { names = new Set(fs.readdirSync(dir)); } catch { return []; }
+    const requireV2 = needsPaginatedCache(online);
+    const out = [];
+    for (let i = 0; i < (chapters || []).length; i++) {
+      const fn = onlineChapterFileName(chapters[i].url);
+      if (!names.has(fn)) continue;
+      if (requireV2) {
+        const cached = readJson(path.join(dir, fn), null);
+        if (!isCacheEntryFresh(cached, true)) continue;
+      }
+      out.push(i);
+    }
+    return out;
+  }
+
+  async function fetchOnlineChapterShared(book, online, ch, refresh, nextChapterUrl = '') {
+    const bookKey = book.id || book.key;
+    const cachePath = onlineChapterPath(bookKey, ch.url);
+    const requireV2 = needsPaginatedCache(online);
+    if (!refresh) {
+      const cached = readJson(cachePath, null);
+      if (isCacheEntryFresh(cached, requireV2)) {
+        return { paragraphs: cached.paragraphs, cached: true };
+      }
+    }
+    const flightKey = `${bookKey}::${ch.url}`;
+    if (!refresh && inFlightOnlineChapters.has(flightKey)) {
+      const paragraphs = await inFlightOnlineChapters.get(flightKey);
+      return { paragraphs, cached: false };
+    }
+    const task = (async () => {
+      const text = await sources.fetchLegadoChapter(online.site, ch.url, {
+        ...scriptOpts(),
+        book: { title: book.title, name: book.title, author: book.author || '', bookUrl: online.url },
+        chapter: ch,
+        nextChapterUrl,
+      });
+      const paragraphs = String(text || '').split(/\n\n+/).map((s) => s.trim()).filter(Boolean);
+      if (paragraphs.length) {
+        writeJson(cachePath, { v: ONLINE_CACHE_VERSION, title: ch.title, url: ch.url, paragraphs, fetchedAt: nowIso() });
+      }
+      return paragraphs;
+    })().finally(() => {
+      if (inFlightOnlineChapters.get(flightKey) === task) inFlightOnlineChapters.delete(flightKey);
+    });
+    if (!refresh) inFlightOnlineChapters.set(flightKey, task);
+    const paragraphs = await task;
+    return { paragraphs, cached: false };
+  }
+
+  function publicJob(j) {
+    if (!j) return null;
+    const { _cancelled, ...rest } = j;
+    return rest;
+  }
+
+  function listPublicJobs() {
+    return [...downloadJobs.values()].reverse().map(publicJob);
+  }
+
+  function pruneJobs() {
+    if (downloadJobs.size <= 20) return;
+    for (const [jid, j] of downloadJobs.entries()) {
+      if (downloadJobs.size <= 20) break;
+      if (j.status !== 'running') downloadJobs.delete(jid);
+    }
+  }
+
+  function resolvePullPlan(l, id, body) {
+    const book = id ? l.getBook(id) : null;
+    if (!book) throw httpError(404, '书目不存在：' + id);
+    const sites = l.listSites();
+    const preferredSourceId = str(body && body.sourceId);
+    const explicitDlUrl = str(body && body.downloadUrl);
+    const online = resolveBookOnlineSource(book, sites, preferredSourceId);
+    const directs = collectBookDirectDownloads(book);
+    if (explicitDlUrl || (!online && directs.length)) {
+      const dlUrl = explicitDlUrl || directs[0].url;
+      if (!/^https?:\/\//i.test(dlUrl)) throw httpError(400, '无效的下载链接');
+      const dlFmt = str(body && body.downloadFormat) || (!explicitDlUrl && directs[0].format) || (/\.epub(\?|$)/i.test(dlUrl) ? 'epub' : 'txt');
+      const sid = preferredSourceId || (!explicitDlUrl && directs[0].sourceId) || '';
+      const site = sid ? sites.find((s) => s.id === sid) : null;
+      const headers = (site && site.rule && site.rule.headers && typeof site.rule.headers === 'object') ? site.rule.headers : {};
+      return { mode: 'direct', book, dlUrl, dlFmt, headers };
+    }
+    if (!online) throw httpError(400, '这本书未绑定可拉取章节的书源');
+    return { mode: 'txt', book, online, maxChapters: Number(body && body.maxChapters) > 0 ? Number(body.maxChapters) : 0 };
+  }
+
+  async function executeBookPull(l, plan, { onProgress, isCancelled } = {}) {
+    const ensureActive = () => {
+      if (typeof isCancelled === 'function' && isCancelled()) {
+        throw Object.assign(new Error('已取消下载'), { code: 'CANCELLED' });
+      }
+      if (!l.getBook(plan.book.id)) {
+        throw Object.assign(new Error('书籍已从书架移除'), { code: 'CANCELLED' });
+      }
+    };
+    ensureActive();
+    let curBook = plan.book;
+
+    if (plan.mode === 'direct') {
+      if (onProgress) onProgress({ phase: 'downloading', total: 0, done: 0 });
+      const file = await sources.downloadEbook(plan.dlUrl, plan.dlFmt, plan.headers);
+      ensureActive();
+      if (onProgress) onProgress({ phase: 'saving' });
+      curBook = l.importFile(curBook.id, `${curBook.title}${file.ext}`, file.buf, !!curBook.file);
+      try { rmDirSafe(onlineBookCacheDir(curBook.id)); } catch {}
+      return { book: curBook, chapterStats: null };
+    }
+
+    const pulled = await sources.pullLegadoBookToTxt(plan.online.site, {
+      title: curBook.title,
+      author: curBook.author,
+      bookUrl: plan.online.url,
+      maxChapters: plan.maxChapters,
+    }, {
+      ...scriptOpts(),
+      isCancelled,
+      onProgress,
+      onTocFetched: (res) => {
+        if (res && Array.isArray(res.chapters) && res.chapters.length) {
+          writeJson(onlineTocPath(curBook.id), {
+            sourceId: plan.online.site.id,
+            bookUrl: plan.online.url,
+            updatedAt: nowIso(),
+            meta: res.meta || {},
+            chapters: res.chapters,
+          });
+        }
+      },
+      getCachedChapter: (ch) => {
+        const cached = readJson(onlineChapterPath(curBook.id, ch.url), null);
+        return isCacheEntryFresh(cached, needsPaginatedCache(plan.online)) ? cached.paragraphs.join('\n\n') : null;
+      },
+      onChapterFetched: (ch, text) => {
+        const paragraphs = String(text || '').split(/\n\n+/).map((s) => s.trim()).filter(Boolean);
+        if (paragraphs.length) {
+          writeJson(onlineChapterPath(curBook.id, ch.url), {
+            v: ONLINE_CACHE_VERSION,
+            title: ch.title,
+            url: ch.url,
+            paragraphs,
+            fetchedAt: nowIso(),
+          });
+        }
+      },
+    });
+    ensureActive();
+    if (onProgress) {
+      onProgress({
+        phase: 'saving',
+        total: pulled.fetchedChapters + pulled.failedChapters,
+        totalChapters: pulled.totalChapters,
+        done: pulled.fetchedChapters + pulled.failedChapters,
+        fetched: pulled.fetchedChapters,
+        cached: pulled.cachedChapters || 0,
+        failed: pulled.failedChapters,
+        truncated: pulled.truncated,
+      });
+    }
+    const latest = l.getBook(curBook.id) || curBook;
+    curBook = applyMetaPatch(l, latest, pulled.meta);
+    curBook = await ensureBookLocalCover(l, curBook, plan.online.url);
+    curBook = l.importFile(curBook.id, `${curBook.title}.txt`, pulled.buf, !!curBook.file);
+    if (!pulled.truncated && pulled.failedChapters === 0) {
+      try { rmDirSafe(onlineBookCacheDir(curBook.id)); } catch {}
+    }
+    return {
+      book: curBook,
+      chapterStats: {
+        total: pulled.totalChapters,
+        fetched: pulled.fetchedChapters,
+        cached: pulled.cachedChapters || 0,
+        failed: pulled.failedChapters,
+        truncated: pulled.truncated,
+      },
+    };
   }
 
   async function loadOnlineToc(book, online, refresh) {
@@ -332,7 +585,7 @@ function createApp(opts = {}) {
       let libraryError = null;
       try { library = await scanPayload(); } catch (e) { libraryError = e.message; }
       const appInfo = await updater.getInfo(appRoot);
-      return { settings: store.settings, dataDir: store.dir, library, libraryError, hasSample: isLibrary(SAMPLE_DIR), bootId, appInfo };
+      return { settings: store.settings, dataDir: store.dir, library, libraryError, hasSample: isLibrary(SAMPLE_DIR), bootId, appInfo, jobs: listPublicJobs() };
     },
 
     'GET /api/app/update/info': async () => updater.getInfo(appRoot),
@@ -469,6 +722,7 @@ function createApp(opts = {}) {
         bookUrl: online.url,
         units: tocData.chapters.map((c) => ({ title: c.title })),
         toc: tocData.chapters.map((c, i) => ({ title: c.title, index: i, level: 0 })),
+        cachedIndices: listOnlineCachedIndices(b.id || b.key, tocData.chapters, online),
         progress,
       };
     },
@@ -481,107 +735,134 @@ function createApp(opts = {}) {
       const idx = Number(q.get('i')) || 0;
       const ch = tocData.chapters[idx];
       if (!ch) throw httpError(404, '章节不存在');
-      const bookKey = b.id || b.key;
-      const cachePath = onlineChapterPath(bookKey, ch.url);
-      if (q.get('refresh') !== '1') {
-        const cached = readJson(cachePath, null);
-        if (cached && Array.isArray(cached.paragraphs) && cached.paragraphs.length) {
-          return { index: idx, title: ch.title, paragraphs: cached.paragraphs, cached: true };
-        }
-      }
-      const text = await sources.fetchLegadoChapter(online.site, ch.url, {
-        ...scriptOpts(),
-        book: { title: b.title, name: b.title, author: b.author || '', bookUrl: online.url },
-        chapter: ch,
-      });
-      const paragraphs = String(text || '').split(/\n\n+/).map((s) => s.trim()).filter(Boolean);
-      if (paragraphs.length) {
-        writeJson(cachePath, { title: ch.title, url: ch.url, paragraphs, fetchedAt: new Date().toISOString() });
-      }
-      return { index: idx, title: ch.title, paragraphs, cached: false };
+      const nextChUrl = tocData.chapters[idx + 1] ? tocData.chapters[idx + 1].url : '';
+      const { paragraphs, cached } = await fetchOnlineChapterShared(b, online, ch, q.get('refresh') === '1', nextChUrl);
+      return { index: idx, title: ch.title, paragraphs, cached };
     },
 
     'POST /api/book/pull-txt': async ({ body }) => {
       const l = getLib();
-      const id = str(body && body.id);
-      let book = id ? l.getBook(id) : null;
-      if (!book) throw httpError(404, '书目不存在：' + id);
-      const sites = l.listSites();
-      const preferredSourceId = str(body && body.sourceId);
-      const explicitDlUrl = str(body && body.downloadUrl);
-      const online = resolveBookOnlineSource(book, sites, preferredSourceId);
-      const directs = collectBookDirectDownloads(book);
-
-      if (explicitDlUrl || (!online && directs.length)) {
-        const dlUrl = explicitDlUrl || directs[0].url;
-        if (!/^https?:\/\//i.test(dlUrl)) throw httpError(400, '无效的下载链接');
-        const dlFmt = str(body && body.downloadFormat) || (!explicitDlUrl && directs[0].format) || (/\.epub(\?|$)/i.test(dlUrl) ? 'epub' : 'txt');
-        const sid = preferredSourceId || (!explicitDlUrl && directs[0].sourceId) || '';
-        const site = sid ? sites.find((s) => s.id === sid) : null;
-        const headers = (site && site.rule && site.rule.headers && typeof site.rule.headers === 'object') ? site.rule.headers : {};
-        const file = await sources.downloadEbook(dlUrl, dlFmt, headers);
-        book = l.importFile(book.id, `${book.title}${file.ext}`, file.buf, !!book.file);
-        const library = await scanPayload();
-        const enriched = library.books.find((x) => x.id === book.id) || book;
-        return { book: enriched, downloaded: true, chapterStats: null, library };
-      }
-
-      if (!online) throw httpError(400, '这本书未绑定可拉取章节的书源');
-      const pulled = await sources.pullLegadoBookToTxt(online.site, {
-        title: book.title,
-        author: book.author,
-        bookUrl: online.url,
-        maxChapters: Number(body && body.maxChapters) || 300,
-      }, {
-        ...scriptOpts(),
-        onTocFetched: (res) => {
-          if (res && Array.isArray(res.chapters) && res.chapters.length) {
-            writeJson(onlineTocPath(book.id), {
-              sourceId: online.site.id,
-              bookUrl: online.url,
-              updatedAt: new Date().toISOString(),
-              meta: res.meta || {},
-              chapters: res.chapters,
-            });
-          }
-        },
-        getCachedChapter: (ch) => {
-          const cached = readJson(onlineChapterPath(book.id, ch.url), null);
-          return cached && Array.isArray(cached.paragraphs) && cached.paragraphs.length ? cached.paragraphs.join('\n\n') : null;
-        },
-        onChapterFetched: (ch, text) => {
-          const paragraphs = String(text || '').split(/\n\n+/).map((s) => s.trim()).filter(Boolean);
-          if (paragraphs.length) {
-            writeJson(onlineChapterPath(book.id, ch.url), {
-              title: ch.title,
-              url: ch.url,
-              paragraphs,
-              fetchedAt: new Date().toISOString(),
-            });
-          }
-        },
-      });
-      if (pulled.meta && ((pulled.meta.coverUrl && !book.coverUrl) || (pulled.meta.summary && !book.summary))) {
-        book = l.saveBook({
-          id: book.id,
-          coverUrl: book.coverUrl || pulled.meta.coverUrl || undefined,
-          summary: book.summary || pulled.meta.summary || undefined,
-        });
-      }
-      book = l.importFile(book.id, `${book.title}.txt`, pulled.buf, !!book.file);
+      const plan = resolvePullPlan(l, str(body && body.id), body);
+      const result = await executeBookPull(l, plan);
       const library = await scanPayload();
-      const enriched = library.books.find((x) => x.id === book.id) || book;
+      const enriched = library.books.find((x) => x.id === result.book.id) || result.book;
       return {
         book: enriched,
         downloaded: true,
-        chapterStats: {
-          total: pulled.totalChapters,
-          fetched: pulled.fetchedChapters,
-          failed: pulled.failedChapters,
-          truncated: pulled.truncated,
-        },
+        chapterStats: result.chapterStats,
         library,
       };
+    },
+
+    'POST /api/book/pull-txt/start': async ({ body }) => {
+      const l = getLib();
+      const plan = resolvePullPlan(l, str(body && body.id), body);
+      const running = [...downloadJobs.values()].find((j) => j.bookId === plan.book.id && j.status === 'running');
+      if (running) return { job: publicJob(running), alreadyRunning: true };
+
+      const job = {
+        id: 'job-' + crypto.randomBytes(4).toString('hex'),
+        bookId: plan.book.id,
+        bookKey: plan.book.id,
+        title: plan.book.title,
+        mode: plan.mode,
+        status: 'running',
+        phase: plan.mode === 'direct' ? 'downloading' : 'toc',
+        total: 0,
+        totalChapters: 0,
+        done: 0,
+        fetched: 0,
+        cached: 0,
+        failed: 0,
+        truncated: false,
+        currentTitle: '',
+        exportAfter: !!(body && body.exportAfter),
+        error: '',
+        file: '',
+        cancelling: false,
+        startedAt: nowIso(),
+        finishedAt: '',
+        _cancelled: false,
+      };
+      downloadJobs.set(job.id, job);
+      pruneJobs();
+
+      (async () => {
+        try {
+          const result = await executeBookPull(l, plan, {
+            isCancelled: () => job._cancelled,
+            onProgress: (p) => {
+              if (!p) return;
+              if (p.phase !== undefined) job.phase = p.phase;
+              if (p.total !== undefined) job.total = p.total;
+              if (p.totalChapters !== undefined) job.totalChapters = p.totalChapters;
+              if (p.done !== undefined) job.done = p.done;
+              if (p.fetched !== undefined) job.fetched = p.fetched;
+              if (p.cached !== undefined) job.cached = p.cached;
+              if (p.failed !== undefined) job.failed = p.failed;
+              if (p.truncated !== undefined) job.truncated = !!p.truncated;
+              if (p.currentTitle !== undefined) job.currentTitle = p.currentTitle;
+            },
+          });
+          job.status = 'done';
+          job.phase = 'done';
+          job.file = result.book.file || '';
+          if (result.chapterStats) {
+            job.total = result.chapterStats.fetched + result.chapterStats.failed;
+            job.totalChapters = result.chapterStats.total;
+            job.done = job.total;
+            job.fetched = result.chapterStats.fetched;
+            job.cached = result.chapterStats.cached || 0;
+            job.failed = result.chapterStats.failed;
+            job.truncated = !!result.chapterStats.truncated;
+          } else {
+            job.total = 1;
+            job.done = 1;
+          }
+          job.cancelling = false;
+          job.finishedAt = nowIso();
+        } catch (e) {
+          if (job._cancelled || (e && e.code === 'CANCELLED')) {
+            job.status = 'cancelled';
+            job.phase = 'cancelled';
+            job.error = '';
+          } else {
+            job.status = 'error';
+            job.phase = 'error';
+            job.error = (e && e.message) || String(e);
+          }
+          job.cancelling = false;
+          job.finishedAt = nowIso();
+        }
+      })();
+
+      return { job: publicJob(job), alreadyRunning: false };
+    },
+
+    'GET /api/jobs': () => ({ jobs: listPublicJobs() }),
+
+    'POST /api/jobs/cancel': ({ body }) => {
+      const id = str(body && body.id);
+      const job = id ? downloadJobs.get(id) : null;
+      if (!job) throw httpError(404, '下载任务不存在');
+      if (job.status === 'running') {
+        job._cancelled = true;
+        job.cancelling = true;
+      }
+      return { ok: true, job: publicJob(job) };
+    },
+
+    'POST /api/jobs/dismiss': ({ body }) => {
+      const id = str(body && body.id);
+      if (id) {
+        const job = downloadJobs.get(id);
+        if (job && job.status !== 'running') downloadJobs.delete(id);
+      } else {
+        for (const [jid, j] of downloadJobs.entries()) {
+          if (j.status !== 'running') downloadJobs.delete(jid);
+        }
+      }
+      return { jobs: listPublicJobs() };
     },
 
     'GET /api/book/download': ({ q, res }) => {
@@ -617,11 +898,82 @@ function createApp(opts = {}) {
     'POST /api/book/save': async ({ body }) => {
       const l = getLib();
       const fromKey = str(body.fromKey);
-      const book = l.saveBook(body);
+      const prevBook = body.id ? l.getBook(str(body.id)) : null;
+      let book = l.saveBook(body);
       if (fromKey && fromKey !== book.id) store.moveProgress(l.id, fromKey, book.id);
+      if (book.coverUrl) {
+        const ref = (book.sources && book.sources[0] && book.sources[0].url) || '';
+        const changed = !prevBook || prevBook.coverUrl !== book.coverUrl;
+        book = await ensureBookLocalCover(l, book, ref, { force: changed });
+      }
       const library = await scanPayload();
       const enriched = library.books.find((x) => x.id === book.id) || book;
       return { book: enriched, library };
+    },
+
+    'GET /api/book/cover': ({ q, res }) => {
+      const l = getLib();
+      const id = str(q.get('id'));
+      const b = id ? (l.getBook(id) || findBook(id)) : findBook(q.get('key'));
+      if (!b || !b.cover) throw httpError(404, '这本书还没有保存本地封面');
+      const abs = l.resolveRel(b.cover);
+      const coversDir = path.resolve(l.root, 'covers');
+      const prefix = coversDir.endsWith(path.sep) ? coversDir : coversDir + path.sep;
+      const cmp = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+      if (!cmp(abs).startsWith(cmp(prefix)) || !fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+        throw httpError(404, '本地封面文件不存在：' + b.cover);
+      }
+      const buf = fs.readFileSync(abs);
+      const ext = path.extname(abs).toLowerCase();
+      const mime = sources.detectRasterMime(buf, MIME[ext]) || MIME[ext] || 'application/octet-stream';
+      sendBuf(res, buf, mime, {
+        'Cache-Control': 'public, max-age=86400',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "default-src 'none'",
+      });
+      return undefined;
+    },
+
+    'POST /api/book/cover': async ({ q, req }) => {
+      const id = str(q.get('id'));
+      if (!id) throw httpError(400, '缺少书籍 id');
+      const buf = await readBody(req, 5 * 1024 * 1024);
+      const mime = sources.detectRasterMime(buf, req.headers['content-type'] || '');
+      if (!mime) throw httpError(415, '请上传有效的图片文件（JPG / PNG / WebP / GIF / AVIF / BMP）');
+      const book = getLib().saveCover(id, buf, mime);
+      const library = await scanPayload();
+      const enriched = library.books.find((x) => x.id === book.id) || book;
+      return { book: enriched, library };
+    },
+
+    'POST /api/book/delete': async ({ body }) => {
+      const l = getLib();
+      const id = str(body && body.id);
+      const key = str(body && body.key);
+      if (!id && !key) throw httpError(400, '缺少书籍 id 或 key');
+      const res = l.deleteBook({ id, key });
+      if (res.id) {
+        for (const j of downloadJobs.values()) {
+          if (j.bookId === res.id && j.status === 'running') {
+            j._cancelled = true;
+            j.cancelling = true;
+          }
+        }
+      }
+      const progKeys = [res.key, res.id, res.file ? 'file:' + res.file : ''].filter(Boolean);
+      store.deleteProgress(l.id, progKeys);
+      for (const ck of [res.id, res.key].filter(Boolean)) {
+        try { rmDirSafe(onlineBookCacheDir(ck)); } catch {}
+      }
+      if (res.absDeleted) epubCache.delete(res.absDeleted);
+      return {
+        deleted: true,
+        id: res.id,
+        key: res.key,
+        title: res.title,
+        fileDeleted: res.fileDeleted,
+        library: await scanPayload(),
+      };
     },
 
     'POST /api/book/import': async ({ q, req }) => {
@@ -703,8 +1055,18 @@ function createApp(opts = {}) {
     'GET /api/cover': async ({ q, res }) => {
       const url = str(q.get('url'));
       const ref = str(q.get('ref'));
+      const bookId = str(q.get('bookId'));
       if (!url) throw httpError(400, '缺少封面链接');
       const img = await sources.fetchCoverImage(url, ref);
+      if (bookId) {
+        try {
+          const l = getLib();
+          const bk = l.getBook(bookId);
+          if (bk && (!bk.cover || !fs.existsSync(l.resolveRel(bk.cover)))) {
+            l.saveCover(bookId, img.buf, img.mime);
+          }
+        } catch { /* ignore best-effort cover backfill */ }
+      }
       sendBuf(res, img.buf, img.mime, {
         'Cache-Control': 'public, max-age=86400',
         'X-Content-Type-Options': 'nosniff',
@@ -810,55 +1172,71 @@ function createApp(opts = {}) {
         ...(sourceId ? { sourceId } : {}),
         ...(incomingDownloads.length ? { downloads: incomingDownloads } : {}),
       }] : [];
-      const incomingCover = str(body.coverUrl);
+      const site = sourceId ? scan.sites.find((s) => s.id === sourceId) : null;
+      const incomingMeta = {
+        author: existing ? (existing.author || author) : author,
+        status: (existing && existing.status) || str(body.status),
+        tags: [...new Set([...(existing ? toList(existing.tags) : []), ...toList(body.tags)])],
+        summary: (existing && existing.summary) || str(body.summary),
+        coverUrl: (existing && existing.coverUrl) || str(body.coverUrl),
+        wordCount: (existing && existing.wordCount) || str(body.wordCount),
+        lastChapter: (existing && existing.lastChapter) || str(body.lastChapter),
+      };
+      const detailMeta = await enrichBookMetaFromLegado(site, url, incomingMeta);
+      const mergedTags = [...new Set([...incomingMeta.tags, ...(detailMeta ? toList(detailMeta.tags) : [])])];
+      const finalAuthor = incomingMeta.author || (detailMeta && str(detailMeta.author)) || '';
+      const finalStatus = incomingMeta.status || (detailMeta && str(detailMeta.status)) || undefined;
+      const finalSummary = incomingMeta.summary || (detailMeta && str(detailMeta.summary)) || undefined;
+      const finalCoverUrl = incomingMeta.coverUrl || (detailMeta && str(detailMeta.coverUrl)) || undefined;
+      const finalWordCount = incomingMeta.wordCount || (detailMeta && str(detailMeta.wordCount)) || undefined;
+      const finalLastChapter = incomingMeta.lastChapter || (detailMeta && str(detailMeta.lastChapter)) || undefined;
+
       let book;
       if (existing) {
         const mergedSources = [...(existing.sources || []), ...incomingSource];
-        const mergedTags = [...new Set([...(existing.tags || []), ...(Array.isArray(body.tags) ? body.tags : [])])];
         book = l.saveBook({
           id: existing.id,
+          author: finalAuthor,
           sources: mergedSources,
           tags: mergedTags,
-          summary: existing.summary || str(body.summary),
-          coverUrl: existing.coverUrl || incomingCover || undefined,
-          status: existing.status || str(body.status),
+          summary: finalSummary,
+          coverUrl: finalCoverUrl,
+          status: finalStatus,
+          wordCount: finalWordCount,
+          lastChapter: finalLastChapter,
         });
       } else {
         book = l.saveBook({
           title,
-          author,
-          status: str(body.status),
-          tags: Array.isArray(body.tags) ? body.tags : [],
-          summary: str(body.summary),
-          coverUrl: incomingCover || undefined,
+          author: finalAuthor,
+          status: finalStatus,
+          tags: mergedTags,
+          summary: finalSummary,
+          coverUrl: finalCoverUrl,
+          wordCount: finalWordCount,
+          lastChapter: finalLastChapter,
           sources: incomingSource,
         });
       }
+      book = await ensureBookLocalCover(l, book, url);
 
       let downloaded = false;
       let chapterStats = null;
       if (downloadUrl) {
-        const site = sourceId ? scan.sites.find((s) => s.id === sourceId) : null;
         const headers = (site && site.rule && site.rule.headers && typeof site.rule.headers === 'object') ? site.rule.headers : {};
         const file = await sources.downloadEbook(downloadUrl, downloadFormat, headers);
         book = l.importFile(book.id, `${book.title}${file.ext}`, file.buf, !!book.file);
         downloaded = true;
       } else if (body.pullChapters && url && sourceId) {
-        const site = scan.sites.find((s) => s.id === sourceId);
         if (!site || site.driver !== 'legado') throw httpError(400, '该书源不支持章节拉取');
         const pulled = await sources.pullLegadoBookToTxt(site, {
           title: book.title,
           author: book.author,
           bookUrl: url,
-          maxChapters: Number(body.maxChapters) || 200,
+          maxChapters: Number(body.maxChapters) > 0 ? Number(body.maxChapters) : 0,
         }, scriptOpts());
-        if (pulled.meta && ((pulled.meta.coverUrl && !book.coverUrl) || (pulled.meta.summary && !book.summary))) {
-          book = l.saveBook({
-            id: book.id,
-            coverUrl: book.coverUrl || pulled.meta.coverUrl || undefined,
-            summary: book.summary || pulled.meta.summary || undefined,
-          });
-        }
+        book = applyMetaPatch(l, book, pulled.meta);
+        book = await ensureBookLocalCover(l, book, url);
         book = l.importFile(book.id, `${book.title}.txt`, pulled.buf, !!book.file);
         downloaded = true;
         chapterStats = {

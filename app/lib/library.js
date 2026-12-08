@@ -11,7 +11,16 @@ const { parseEpub } = require('./epub');
 const legado = require('./legado');
 
 const BOOK_EXTS = ['.txt', '.epub'];
-const BOOK_ORDER = ['id', 'title', 'author', 'aliases', 'tags', 'status', 'summary', 'coverUrl', 'sources', 'file', 'foundVia', 'notes', 'addedAt', 'updatedAt'];
+const COVER_EXTS = ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.avif', '.bmp'];
+const MIME_TO_COVER_EXT = {
+  'image/jpeg': '.jpg',
+  'image/png': '.png',
+  'image/webp': '.webp',
+  'image/gif': '.gif',
+  'image/avif': '.avif',
+  'image/bmp': '.bmp',
+};
+const BOOK_ORDER = ['id', 'title', 'author', 'aliases', 'tags', 'status', 'wordCount', 'lastChapter', 'summary', 'cover', 'coverUrl', 'sources', 'file', 'foundVia', 'notes', 'addedAt', 'updatedAt'];
 const FIND_ORDER = ['id', 'title', 'status', 'genre', 'platformHints', 'clues', 'evidenceRequired', 'excluded', 'candidates', 'resolvedBookId', 'notes', 'aiReplies', 'createdAt', 'updatedAt'];
 const SITE_ORDER = ['id', 'name', 'kind', 'driver', 'hasScript', 'homeUrl', 'feedUrl', 'searchUrl', 'rule', 'note'];
 const SITE_KINDS = ['正版原站', '资源站', '电子书库', '书评社区'];
@@ -47,7 +56,8 @@ const LIB_README = `# 我的小说库
 阅读进度、界面设置和缓存保存在阅读器自己的本地数据目录，不会进入本仓库。
 
 - \`books/\`：正文。纯文字用 UTF-8 TXT，排版好的 EPUB 保留原文件。一本书保留一个主版本。
-- \`catalog/\`：每本书一个 JSON 书目文件（\`<id>.json\`），记录书名、作者、别名、标签、原站链接和本地正文路径。
+- \`covers/\`：小说封面图片（与书目绑定，随仓库同步，离线可读）。
+- \`catalog/\`：每本书一个 JSON 书目文件（\`<id>.json\`），记录书名、作者、封面、简介、状态、字数、标签、原站链接和本地正文路径。
 - \`to-find/\`：还没确认的小说：剧情线索、AI 候选、证据链接和已排除作品。
 - \`sites.json\`：常用正版原站与网络资源站清单（支持 \`{q}\` 一键搜书，随仓库同步）。
 - 所有路径都是相对本文件夹的路径，使用 \`/\` 分隔。
@@ -59,6 +69,13 @@ const LIB_GITATTRIBUTES = `*.json text eol=lf
 *.md text eol=lf
 *.txt text eol=lf
 *.epub binary
+*.jpg binary
+*.jpeg binary
+*.png binary
+*.webp binary
+*.gif binary
+*.avif binary
+*.bmp binary
 `;
 
 function initLibrary(root, name) {
@@ -151,6 +168,12 @@ function normalizeBook(data, catalogPath) {
   const cu = str(data.coverUrl);
   if (cu && /^https?:\/\//i.test(cu)) b.coverUrl = cu;
   else delete b.coverUrl;
+  if (data.cover) b.cover = normRel(data.cover);
+  else delete b.cover;
+  if (str(data.wordCount)) b.wordCount = str(data.wordCount);
+  else delete b.wordCount;
+  if (str(data.lastChapter)) b.lastChapter = str(data.lastChapter);
+  else delete b.lastChapter;
   if (data.file) b.file = normRel(data.file);
   else delete b.file;
   b.catalogPath = catalogPath;
@@ -264,6 +287,9 @@ class Library {
     const files = this.listFiles('books', BOOK_EXTS);
     const referenced = new Set();
     for (const b of books) {
+      if (b.cover) {
+        try { b.coverExists = fs.existsSync(this.resolveRel(b.cover)); } catch { b.coverExists = false; }
+      }
       if (!b.file) continue;
       referenced.add(b.file.toLowerCase());
       b.format = formatOf(b.file);
@@ -335,7 +361,10 @@ class Library {
       aliases: toList(merged.aliases),
       tags: toList(merged.tags),
       status: str(merged.status) || undefined,
+      wordCount: str(merged.wordCount) || undefined,
+      lastChapter: str(merged.lastChapter) || undefined,
       summary: str(merged.summary) || undefined,
+      cover: merged.cover ? normRel(merged.cover) : undefined,
       coverUrl: (str(merged.coverUrl) && /^https?:\/\//i.test(str(merged.coverUrl))) ? str(merged.coverUrl) : undefined,
       sources: normSources(nextSources),
       file: merged.file ? normRel(merged.file) : undefined,
@@ -344,10 +373,52 @@ class Library {
       addedAt: prev.addedAt || today(),
       updatedAt: today(),
     };
-    for (const k of ['key', 'catalogPath', 'fileExists', 'format', 'uncataloged', 'fromKey', 'canReadOnline', 'onlineSourceId', 'onlineSourceName', 'onlineBookUrl', 'directDownloads']) delete book[k];
+    for (const k of ['key', 'catalogPath', 'fileExists', 'coverExists', 'format', 'uncataloged', 'fromKey', 'canReadOnline', 'onlineSourceId', 'onlineSourceName', 'onlineBookUrl', 'directDownloads']) delete book[k];
     if (book.file) this.resolveRel(book.file);
+    if (book.cover) this.resolveRel(book.cover);
     writeJson(path.join(this.root, rel), ordered(book, BOOK_ORDER));
     return normalizeBook(book, rel);
+  }
+
+  _deleteCoverFile(rel) {
+    if (!rel) return false;
+    const abs = this.resolveRel(rel);
+    const coversDir = path.resolve(this.root, 'covers');
+    const prefix = coversDir.endsWith(path.sep) ? coversDir : coversDir + path.sep;
+    const cmp = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+    const ext = path.extname(abs).toLowerCase();
+    if (!cmp(abs).startsWith(cmp(prefix)) || !COVER_EXTS.includes(ext)) return false;
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) return false;
+    fs.unlinkSync(abs);
+    return true;
+  }
+
+  /** 将封面图片保存到 covers/<id>.<ext> 并绑定到书目（不管是否有本地正文都保存）。 */
+  saveCover(id, buf, mime) {
+    const book = this.getBook(id);
+    if (!book) throw Object.assign(new Error('书目不存在：' + id), { status: 404 });
+    if (!Buffer.isBuffer(buf) || !buf.length) throw Object.assign(new Error('封面内容为空'), { status: 400 });
+    if (buf.length > 5 * 1024 * 1024) throw Object.assign(new Error('封面图片不能超过 5 MB'), { status: 413 });
+    const ext = MIME_TO_COVER_EXT[String(mime || '').toLowerCase()];
+    if (!ext) throw Object.assign(new Error('不支持的封面图片格式：' + mime), { status: 415 });
+    const rel = `covers/${sanitizeFilename(id)}${ext}`;
+    const abs = this.resolveRel(rel);
+    writeFileAtomic(abs, buf);
+    if (book.cover && normRel(book.cover).toLowerCase() !== rel.toLowerCase()) {
+      const oldRel = normRel(book.cover);
+      const index = this._catalogIndex();
+      let shared = false;
+      for (const [otherId, other] of index.entries()) {
+        if (otherId !== id && other.data && other.data.cover && normRel(other.data.cover).toLowerCase() === oldRel.toLowerCase()) {
+          shared = true;
+          break;
+        }
+      }
+      if (!shared) {
+        try { this._deleteCoverFile(oldRel); } catch { /* ignore old cover cleanup */ }
+      }
+    }
+    return this.saveBook({ id, cover: rel });
   }
 
   /** 把上传的正文存进 books/：TXT 统一转为 UTF-8，EPUB 原样保留。 */
@@ -375,6 +446,113 @@ class Library {
     writeFileAtomic(abs, data);
     if (hasOld && oldAbs.toLowerCase() !== abs.toLowerCase()) fs.unlinkSync(oldAbs);
     return this.saveBook({ id, file: rel });
+  }
+
+  _deleteBookFile(rel, { requireExists = false } = {}) {
+    const abs = this.resolveRel(rel);
+    const booksDir = path.resolve(this.root, 'books');
+    const prefix = booksDir.endsWith(path.sep) ? booksDir : booksDir + path.sep;
+    const cmp = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+    const ext = path.extname(abs).toLowerCase();
+    if (!cmp(abs).startsWith(cmp(prefix)) || !BOOK_EXTS.includes(ext)) {
+      throw Object.assign(new Error('只能删除 books/ 目录下的 .txt / .epub 正文文件'), { status: 400 });
+    }
+    if (!fs.existsSync(abs)) {
+      if (requireExists) throw Object.assign(new Error('本地正文文件不存在：' + rel), { status: 404 });
+      return { fileDeleted: false, absDeleted: null };
+    }
+    if (!fs.statSync(abs).isFile()) {
+      throw Object.assign(new Error('目标路径不是文件：' + rel), { status: 400 });
+    }
+    fs.unlinkSync(abs);
+    return { fileDeleted: true, absDeleted: abs };
+  }
+
+  /** 从书库删除书目（及其独占的本地正文）或未编目正文文件。 */
+  deleteBook({ id, key } = {}) {
+    const rawId = str(id);
+    const rawKey = str(key);
+    if (!rawId && !rawKey) throw Object.assign(new Error('缺少要删除的书籍标识'), { status: 400 });
+
+    const cmp = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+    const index = this._catalogIndex();
+
+    const removeCataloged = (bookId) => {
+      const hit = index.get(bookId);
+      if (!hit) throw Object.assign(new Error('书目不存在：' + bookId), { status: 404 });
+      const catAbs = this.resolveRel(hit.rel);
+      const catDir = path.resolve(this.root, 'catalog');
+      const catPrefix = catDir.endsWith(path.sep) ? catDir : catDir + path.sep;
+      if (!cmp(catAbs).startsWith(cmp(catPrefix)) || !catAbs.toLowerCase().endsWith('.json')) {
+        throw Object.assign(new Error('无效的书目文件路径：' + hit.rel), { status: 400 });
+      }
+      const fileRel = hit.data && hit.data.file ? normRel(hit.data.file) : '';
+      let fileDeleted = false;
+      let absDeleted = null;
+      if (fileRel) {
+        let shared = false;
+        for (const [otherId, other] of index.entries()) {
+          if (otherId !== bookId && other.data && other.data.file && normRel(other.data.file).toLowerCase() === fileRel.toLowerCase()) {
+            shared = true;
+            break;
+          }
+        }
+        if (!shared) {
+          ({ fileDeleted, absDeleted } = this._deleteBookFile(fileRel, { requireExists: false }));
+        }
+      }
+      const coverRel = hit.data && hit.data.cover ? normRel(hit.data.cover) : '';
+      if (coverRel) {
+        let coverShared = false;
+        for (const [otherId, other] of index.entries()) {
+          if (otherId !== bookId && other.data && other.data.cover && normRel(other.data.cover).toLowerCase() === coverRel.toLowerCase()) {
+            coverShared = true;
+            break;
+          }
+        }
+        if (!coverShared) {
+          try { this._deleteCoverFile(coverRel); } catch { /* ignore cover cleanup */ }
+        }
+      }
+      if (fs.existsSync(catAbs)) fs.unlinkSync(catAbs);
+      return {
+        deleted: true,
+        id: bookId,
+        key: bookId,
+        title: str(hit.data && hit.data.title) || bookId,
+        file: fileRel,
+        fileDeleted,
+        absDeleted,
+      };
+    };
+
+    if (rawId || !rawKey.startsWith('file:')) {
+      return removeCataloged(rawId || rawKey);
+    }
+
+    const rel = normRel(rawKey.slice(5));
+    // 先校验路径落在 books/ 且扩展名合法，再检查是否已有 catalog 引用
+    const abs = this.resolveRel(rel);
+    const booksDir = path.resolve(this.root, 'books');
+    const prefix = booksDir.endsWith(path.sep) ? booksDir : booksDir + path.sep;
+    if (!cmp(abs).startsWith(cmp(prefix)) || !BOOK_EXTS.includes(path.extname(abs).toLowerCase())) {
+      throw Object.assign(new Error('只能删除 books/ 目录下的 .txt / .epub 正文文件'), { status: 400 });
+    }
+    for (const [cid, entry] of index.entries()) {
+      if (entry.data && entry.data.file && normRel(entry.data.file).toLowerCase() === rel.toLowerCase()) {
+        return removeCataloged(cid);
+      }
+    }
+    const { fileDeleted, absDeleted } = this._deleteBookFile(rel, { requireExists: true });
+    return {
+      deleted: true,
+      id: null,
+      key: rawKey,
+      title: guessFromFilename(rel).title,
+      file: rel,
+      fileDeleted,
+      absDeleted,
+    };
   }
 
   /** 一步导入独立 TXT / EPUB：自动探测书名、作者、简介、编码，建/更书目并把正文存进 books/。 */

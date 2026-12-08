@@ -196,6 +196,12 @@ const BOOTSTRAP_SRC = `(function(bridge, initJson) {
   const _String = String;
   const _Number = Number;
   const _isArray = Array.isArray;
+  if (!Object.prototype.hasOwnProperty.call(String.prototype, 'textContent')) {
+    Object.defineProperty(String.prototype, 'textContent', {
+      get() { return _String(this); },
+      configurable: true,
+    });
+  }
 
   function call(op, args) {
     const raw = bridge(op, _stringify(args || []));
