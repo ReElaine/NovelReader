@@ -37,7 +37,8 @@
 - Git（用于同步书库或应用自动更新）
 
 ### 2. 启动阅读器
-双击根目录的 **`start.cmd`**，或在终端运行：
+- **安装包方式（推荐桌面端）**：从 [GitHub Releases](https://github.com/ReElaine/NovelReader/releases) 下载 `NovelReader-Setup-v*-win-x64.exe` 双击安装（内置便携版 Node.js 与无边框 WebView2 壳，无需预装环境；支持「应用和功能」卸载，关窗口自动退出后台）。安装版会在「设置 → 软件更新」中自动通过 **GitHub Releases + SHA-256 校验** 检查更新，一键静默覆盖升级并重开窗口。
+- **源码运行方式**：双击根目录的 **`start.cmd`**，或在终端运行 `npm start`（源码目录保持通过 Git fast-forward 检查与更新）：
 
 ```powershell
 npm start
@@ -128,6 +129,47 @@ git push -u origin main
 
 ---
 
+## VPS 私有云部署与手机端使用（Android & iOS PWA）
+
+除了本机桌面使用外，NovelReader 支持通过环境变量或启动参数以**服务端安全模式**部署到任意 Linux VPS，在电脑、Android 和 iOS 手机之间共享同一份阅读进度、书架与已缓存章节。
+
+### 1. 一键 Docker Compose 部署（推荐）
+
+```bash
+git clone https://github.com/ReElaine/NovelReader.git
+cd NovelReader
+# 修改 docker-compose.yml 中的 NOVELREADER_PASSWORD 与 NOVELREADER_ALLOWED_HOSTS
+docker compose up -d --build
+```
+
+默认仅把端口映射在宿主机 `127.0.0.1:17890`，再通过反向代理提供 HTTPS 访问：
+- **有域名（Caddy / Nginx）**：参考 [deploy/Caddyfile.example](deploy/Caddyfile.example)（Caddy 自动申请 HTTPS 证书）或 [deploy/nginx.conf.example](deploy/nginx.conf.example)。
+- **无公网域名（Tailscale Serve）**：安装 Tailscale 后执行 `tailscale serve --bg 17890`，即可获得专属内网加密 HTTPS 地址，省去域名和证书配置。
+- **直接用 Node.js + systemd 运行**：参考 [deploy/novelreader.service.example](deploy/novelreader.service.example)。
+
+### 2. 服务端环境变量与安全约束
+
+| 变量 / 参数 | 说明 | 默认值 |
+| --- | --- | --- |
+| `NOVELREADER_HOST` / `--host` | 监听地址；绑定非环回地址必须设置密码（除非显式 `--allow-insecure-no-auth`） | `127.0.0.1` |
+| `NOVELREADER_PORT` / `--port` | 监听端口 | `17890` |
+| `NOVELREADER_PASSWORD` / `--password` | 开启单用户访问密码门禁，签发 `HttpOnly; SameSite=Lax` HMAC 会话 Cookie（HTTPS 下自动附带 `Secure`），单 IP 连续失败 10 次限流 15 分钟 | 空（本机免密） |
+| `NOVELREADER_ALLOWED_HOSTS` / `--allowed-hosts` | 允许的访问 `Host` 白名单（逗号分隔，如 `novel.example.com,127.0.0.1`） | 本机仅环回 / 远程 `*` |
+| `NOVELREADER_TRUST_PROXY` / `--trust-proxy` | 信任反代传入的 `X-Forwarded-Proto` 与 `X-Forwarded-For` | `0` |
+| `NOVELREADER_REMOTE` / `--remote` | 显式开启服务端模式：自动禁用弹出系统文件夹对话框、本机 Explorer、`openExternal`、进程退出及自更新重启接口 | `0` |
+| `NOVELREADER_DATA` / `--data` | 进度、设置、缓存与 `server-secret.key` 数据目录（绝不写入书库仓库） | `%LOCALAPPDATA%\NovelReader` |
+
+> **私有 Git 书库同步提示**：在 VPS 首次连接私有仓库时，建议在 GitHub 生成仅授予你私有书库仓库 `Contents: Read and write` 权限的 **Fine-grained Personal Access Token**，配合 Git credential store 使用；勿将个人主账号密码写进仓库或环境变量。
+
+### 3. 手机端安装为 App（PWA）与触控手势
+
+NovelReader 针对小屏设备提供底部导航栏、全屏书籍详情抽屉、屏幕防熄屏唤醒与移动端底部阅读控制栏：
+- **iOS（Safari）**：打开你的 HTTPS 地址并登录后，点击底部分享按钮 → **「添加到主屏幕」**，即可从桌面像原生 App 一样全屏启动（适配刘海屏与底部安全区）。
+- **Android（Chrome / Edge）**：打开地址并登录后，点击右上角菜单 → **「安装应用」** 或 **「添加到主屏幕」**。
+- **阅读触控手势**：轻点屏幕中部 20%–80% 区域切换沉浸无遮挡阅读；左右大幅横向滑动切换上一章 / 下一章；切回前台时自动刷新其他设备的最新阅读进度。
+
+---
+
 ## 书源与安全策略
 
 - **不内置任何第三方书源**：可通过「挑书 → 书源管理 → 导入书源」导入你自己的 Legado JSON 链接 / 文件 / 文本，或配置 OPDS / 自定义 JSON / HTML 源。
@@ -150,6 +192,10 @@ git push -u origin main
 ```text
 NovelReader/
 ├── start.cmd                     Windows 一键启动脚本（支持更新自动重启）
+├── Dockerfile / docker-compose.yml VPS 容器化部署配置
+├── deploy/                       Caddy / Nginx / systemd 部署模板
+├── tools/build-installer.js      Windows 桌面安装程序打包脚本
+├── .github/workflows/            （可选：将 deploy/github-release.yml.example 复制到此路径开启 tag 自动发版）
 ├── package.json                  脚本入口（零第三方 dependencies）
 ├── app/
 │   ├── server.js                 127.0.0.1 本地 HTTP 服务与 API 路由
@@ -178,6 +224,14 @@ NovelReader/
 
 ```powershell
 npm test                              # 运行全套单元测试与端到端接口测试
+npm run build:win                     # 构建 Windows 安装包与 SHA256SUMS.txt 到 dist/
 node tools/build-sample-library.js    # 重新生成 sample-library/
 node app/server.js --port 17891       # 仅启动服务，不自动打开窗口
+```
+
+发布桌面新版本只需更新 `package.json` 中的 `version` 并打 tag 推送（将 [deploy/github-release.yml.example](deploy/github-release.yml.example) 复制到 `.github/workflows/release.yml` 后，GitHub Actions 会自动测试、打包安装包并创建 Release；也可本地运行 `npm run build:win` 后用 `gh release create` 上传）：
+
+```powershell
+git tag v0.2.0
+git push origin v0.2.0
 ```

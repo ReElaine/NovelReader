@@ -1,0 +1,32 @@
+# systemd 服务配置示例（无需 Docker，直接用 Node.js 18+ 运行）
+# 复制到 /etc/systemd/system/novelreader.service 后执行:
+#   sudo systemctl daemon-reload && sudo systemctl enable --now novelreader
+
+[Unit]
+Description=NovelReader Private Library Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=novelreader
+Group=novelreader
+WorkingDirectory=/opt/NovelReader
+ExecStart=/usr/bin/node /opt/NovelReader/app/server.js
+Restart=on-failure
+RestartSec=5
+
+Environment=NODE_ENV=production
+Environment=NOVELREADER_HOST=127.0.0.1
+Environment=NOVELREADER_PORT=17890
+Environment=NOVELREADER_DATA=/var/lib/novelreader
+Environment=NOVELREADER_REMOTE=1
+Environment=NOVELREADER_TRUST_PROXY=1
+Environment=NOVELREADER_PASSWORD=change-me-to-a-strong-password
+Environment=NOVELREADER_ALLOWED_HOSTS=novel.example.com,127.0.0.1,localhost
+
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

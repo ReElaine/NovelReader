@@ -73,23 +73,84 @@ async function downloadNupkg(url) {
   throw lastErr;
 }
 
+async function ensureWebView2Dlls(targetDir, seedDir) {
+  fs.mkdirSync(targetDir, { recursive: true });
+  const coreDll = path.join(targetDir, 'Microsoft.Web.WebView2.Core.dll');
+  const winformsDll = path.join(targetDir, 'Microsoft.Web.WebView2.WinForms.dll');
+  const loaderDll = path.join(targetDir, 'WebView2Loader.dll');
+  const dllPaths = [coreDll, winformsDll, loaderDll];
+  if (dllPaths.every((p) => fs.existsSync(p))) return { coreDll, winformsDll, loaderDll };
+
+  if (seedDir && fs.existsSync(seedDir)) {
+    const names = ['Microsoft.Web.WebView2.Core.dll', 'Microsoft.Web.WebView2.WinForms.dll', 'WebView2Loader.dll'];
+    if (names.every((n) => fs.existsSync(path.join(seedDir, n)))) {
+      for (const n of names) {
+        writeFileAtomic(path.join(targetDir, n), fs.readFileSync(path.join(seedDir, n)));
+      }
+      return { coreDll, winformsDll, loaderDll };
+    }
+  }
+
+  const { nupkg: nupkgArch } = archPair();
+  console.log(`[NovelReader] 正在准备微软官方 WebView2 窗口组件 (${WEBVIEW2_VER})…`);
+  const buf = await downloadNupkg(NUPKG_URL);
+  const zip = new ZipReader(buf);
+  const files = [
+    ['lib/net462/Microsoft.Web.WebView2.Core.dll', coreDll],
+    ['lib/net462/Microsoft.Web.WebView2.WinForms.dll', winformsDll],
+    [`runtimes/win-${nupkgArch}/native/WebView2Loader.dll`, loaderDll],
+  ];
+  for (const [entryName, outPath] of files) {
+    const data = zip.read(entryName);
+    if (!data) throw new Error(`WebView2 包内缺少文件：${entryName}`);
+    writeFileAtomic(outPath, data);
+  }
+  return { coreDll, winformsDll, loaderDll };
+}
+
+function getBundledShellExe(appRoot) {
+  const bundledDir = path.join(appRoot, 'shell');
+  const bundledExe = path.join(bundledDir, 'NovelReaderShell.exe');
+  const bundledFiles = [
+    bundledExe,
+    path.join(bundledDir, 'Microsoft.Web.WebView2.Core.dll'),
+    path.join(bundledDir, 'Microsoft.Web.WebView2.WinForms.dll'),
+    path.join(bundledDir, 'WebView2Loader.dll'),
+  ];
+  if (!bundledFiles.every((p) => fs.existsSync(p))) return null;
+  const srcPath = path.join(appRoot, 'app', 'win-shell', 'NovelReaderShell.cs');
+  if (fs.existsSync(path.join(appRoot, 'install-meta.json')) || !fs.existsSync(srcPath)) return bundledExe;
+  const meta = readJson(path.join(bundledDir, 'shell-meta.json'), null);
+  const hash = crypto
+    .createHash('sha1')
+    .update(fs.readFileSync(srcPath))
+    .update(`|${WEBVIEW2_VER}|${process.arch}`)
+    .digest('hex')
+    .slice(0, 12);
+  if (meta && meta.hash === hash) return bundledExe;
+  return null;
+}
+
 async function ensureShellExe(appRoot, dataDir) {
   if (process.platform !== 'win32') return null;
+  if (!hasWebView2Runtime()) return null;
+
+  const bundled = getBundledShellExe(appRoot);
+  if (bundled) return bundled;
+
   const csc = findCsc();
-  if (!csc || !hasWebView2Runtime()) return null;
+  if (!csc) return null;
 
   const srcPath = path.join(appRoot, 'app', 'win-shell', 'NovelReaderShell.cs');
   if (!fs.existsSync(srcPath)) return null;
 
-  const { nupkg: nupkgArch, csc: cscArch } = archPair();
+  const { csc: cscArch } = archPair();
   const shellDir = path.join(dataDir, 'shell');
   fs.mkdirSync(shellDir, { recursive: true });
 
-  const coreDll = path.join(shellDir, 'Microsoft.Web.WebView2.Core.dll');
-  const winformsDll = path.join(shellDir, 'Microsoft.Web.WebView2.WinForms.dll');
-  const loaderDll = path.join(shellDir, 'WebView2Loader.dll');
   const exePath = path.join(shellDir, 'NovelReaderShell.exe');
   const metaPath = path.join(shellDir, 'shell-meta.json');
+  const { coreDll, winformsDll, loaderDll } = await ensureWebView2Dlls(shellDir, path.join(appRoot, 'shell'));
 
   const hash = crypto
     .createHash('sha1')
@@ -101,23 +162,6 @@ async function ensureShellExe(appRoot, dataDir) {
   const meta = readJson(metaPath, null);
   const allReady = [exePath, coreDll, winformsDll, loaderDll].every((p) => fs.existsSync(p));
   if (allReady && meta && meta.hash === hash) return exePath;
-
-  const needDlls = ![coreDll, winformsDll, loaderDll].every((p) => fs.existsSync(p));
-  if (needDlls) {
-    console.log(`[NovelReader] 正在准备微软官方 WebView2 窗口组件 (${WEBVIEW2_VER})…`);
-    const buf = await downloadNupkg(NUPKG_URL);
-    const zip = new ZipReader(buf);
-    const files = [
-      ['lib/net462/Microsoft.Web.WebView2.Core.dll', coreDll],
-      ['lib/net462/Microsoft.Web.WebView2.WinForms.dll', winformsDll],
-      [`runtimes/win-${nupkgArch}/native/WebView2Loader.dll`, loaderDll],
-    ];
-    for (const [entryName, outPath] of files) {
-      const data = zip.read(entryName);
-      if (!data) throw new Error(`WebView2 包内缺少文件：${entryName}`);
-      writeFileAtomic(outPath, data);
-    }
-  }
 
   console.log('[NovelReader] 正在编译无边框阅读器窗口…');
   execFileSync(
@@ -155,4 +199,4 @@ async function launchNativeWindow({ url, appRoot, dataDir, theme }) {
   }
 }
 
-module.exports = { findCsc, hasWebView2Runtime, themeBgHex, ensureShellExe, launchNativeWindow, WEBVIEW2_VER };
+module.exports = { findCsc, hasWebView2Runtime, themeBgHex, ensureWebView2Dlls, getBundledShellExe, ensureShellExe, launchNativeWindow, WEBVIEW2_VER };

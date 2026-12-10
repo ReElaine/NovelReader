@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "description": "Windows 本地小说库阅读器（书库与阅读器分离，书库可用 Git 同步）",
+  "repository": "ReElaine/NovelReader",
   "main": "app/server.js",
   "engines": {
     "node": ">=18"
@@ -11,6 +12,8 @@
     "start": "node app/server.js --open",
     "serve": "node app/server.js",
     "sample": "node tools/build-sample-library.js",
+    "build:win": "node tools/build-installer.js",
+    "build:win:light": "node tools/build-installer.js --light",
     "test": "node --test tests/core.test.js"
   },
   "license": "UNLICENSED"

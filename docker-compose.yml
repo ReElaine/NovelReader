@@ -1,0 +1,23 @@
+services:
+  novelreader:
+    build: .
+    container_name: novelreader
+    restart: unless-stopped
+    # 默认仅绑定宿主机 127.0.0.1，配合 Caddy / Nginx / Tailscale 提供 HTTPS
+    ports:
+      - "127.0.0.1:17890:17890"
+    volumes:
+      - ./data:/data
+      # 如私有 Git 书库需要挂载 HTTPS Token / 凭据，可按需取消下面注释：
+      # - ./git-credentials:/home/node/.git-credentials:ro
+    environment:
+      # 必改：设置你的私人访问密码（公网或非本机绑定未设密码会拒绝启动）
+      NOVELREADER_PASSWORD: "change-me-to-a-strong-password"
+      # 建议填写你的域名与本机健康检查域名（逗号分隔）；留空或填 * 允许所有 Host
+      NOVELREADER_ALLOWED_HOSTS: "novel.example.com,127.0.0.1,localhost"
+      NOVELREADER_TRUST_PROXY: "1"
+      # 可选：首次启动自动连接已有本地/挂载书库路径
+      # NOVELREADER_LIBRARY: "/data/libraries/my-library"
+      # 可选：如 VPS 需要经代理访问外部书源站，可设置 HTTP(S)_PROXY
+      # HTTP_PROXY: "http://127.0.0.1:7890"
+      # HTTPS_PROXY: "http://127.0.0.1:7890"

@@ -1,0 +1,11 @@
+# Caddy 2 自动申请 HTTPS 证书反代配置示例
+# 安装 Caddy 后写入 /etc/caddy/Caddyfile 并执行: sudo systemctl reload caddy
+
+novel.example.com {
+    encode gzip zstd
+
+    # 如果你在设置或上传大体积 TXT/EPUB，保留足够请求体上限
+    reverse_proxy 127.0.0.1:17890 {
+        header_up X-Forwarded-Proto {scheme}
+    }
+}

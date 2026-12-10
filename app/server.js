@@ -41,14 +41,104 @@ const MIME = {
   '.ncx': 'application/xml', '.opf': 'application/xml', '.xml': 'application/xml',
 };
 
-function httpError(status, msg) {
-  return Object.assign(new Error(msg), { status });
+function httpError(status, msg, extra) {
+  return Object.assign(new Error(msg), { status, ...(extra ? { extra } : {}) });
 }
 
-function sendJson(res, obj, status = 200) {
+function sendJson(res, obj, status = 200, extraHeaders = {}) {
   const b = Buffer.from(JSON.stringify(obj));
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Length': b.length });
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Length': b.length, ...extraHeaders });
   res.end(b);
+}
+
+const isLoopbackHost = (h) => ['127.0.0.1', 'localhost', '::1'].includes(String(h || '').trim().toLowerCase());
+
+function parseAllowedHosts(val) {
+  if (val === undefined || val === null) return null;
+  if (val === '*') return '*';
+  const arr = Array.isArray(val) ? val : String(val).split(',');
+  const cleaned = arr.map((x) => String(x || '').trim().toLowerCase()).filter(Boolean);
+  if (!cleaned.length) return null;
+  if (cleaned.includes('*')) return '*';
+  return cleaned;
+}
+
+function splitHostPort(hostHeader) {
+  const incoming = String(hostHeader || '').trim().toLowerCase();
+  if (!incoming) return { full: '', name: '' };
+  if (incoming.startsWith('[')) {
+    const end = incoming.indexOf(']');
+    if (end > 0) return { full: incoming, name: incoming.slice(0, end + 1) };
+  }
+  const idx = incoming.lastIndexOf(':');
+  return idx > 0 ? { full: incoming, name: incoming.slice(0, idx) } : { full: incoming, name: incoming };
+}
+
+function isHostAllowed(hostHeader, allowed) {
+  if (!allowed || allowed === '*') return true;
+  const { full, name } = splitHostPort(hostHeader);
+  if (!full) return false;
+  return allowed.some((entry) => {
+    if (entry === full) return true;
+    const hasPort = entry.startsWith('[') ? entry.includes(']:') : entry.includes(':');
+    if (!hasPort && entry === name) return true;
+    if (entry === `${name}:80` || entry === `${name}:443`) return full === name || full === entry;
+    return false;
+  });
+}
+
+function loadOrCreateSecret(dir) {
+  fs.mkdirSync(dir, { recursive: true });
+  const keyFile = path.join(dir, 'server-secret.key');
+  try {
+    if (fs.existsSync(keyFile)) {
+      const existing = fs.readFileSync(keyFile, 'utf8').trim();
+      if (existing.length >= 32) return existing;
+    }
+  } catch { /* recreate below */ }
+  const secret = crypto.randomBytes(32).toString('hex');
+  try {
+    fs.writeFileSync(keyFile, secret + '\n', { encoding: 'utf8', mode: 0o600 });
+  } catch {
+    fs.writeFileSync(keyFile, secret + '\n', 'utf8');
+  }
+  return secret;
+}
+
+function parseCookies(req) {
+  const out = Object.create(null);
+  const raw = String((req && req.headers && req.headers.cookie) || '');
+  if (!raw) return out;
+  for (const part of raw.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    const k = part.slice(0, eq).trim();
+    const v = part.slice(eq + 1).trim();
+    if (!k) continue;
+    try { out[k] = decodeURIComponent(v); } catch { out[k] = v; }
+  }
+  return out;
+}
+
+function isHttpsReq(req, trustProxy) {
+  if (req && req.socket && req.socket.encrypted) return true;
+  if (!trustProxy || !req || !req.headers) return false;
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  return proto === 'https';
+}
+
+function clientIp(req, trustProxy) {
+  if (trustProxy && req && req.headers && req.headers['x-forwarded-for']) {
+    const first = String(req.headers['x-forwarded-for']).split(',')[0].trim();
+    if (first) return first;
+  }
+  return (req && req.socket && req.socket.remoteAddress) || 'unknown';
+}
+
+function safePasswordEqual(input, expected) {
+  const a = crypto.createHash('sha256').update(String(input ?? '')).digest();
+  const b = crypto.createHash('sha256').update(String(expected ?? '')).digest();
+  return crypto.timingSafeEqual(a, b);
 }
 
 function sendBuf(res, buf, type, extra = {}) {
@@ -99,12 +189,68 @@ function createApp(opts = {}) {
   if (opts.libraryPath) store.saveSettings({ libraryPath: path.resolve(opts.libraryPath) });
   const appRoot = path.resolve(opts.appRoot || APP_ROOT);
   const bootId = crypto.randomBytes(6).toString('hex');
+  const password = str(opts.password);
+  const authRequired = !!password;
+  const remoteMode = !!opts.remoteMode;
+  const trustProxy = !!opts.trustProxy;
+  const sessionKey = authRequired
+    ? crypto.createHmac('sha256', loadOrCreateSecret(store.dir)).update(password).digest()
+    : null;
+  const SESSION_TTL_SEC = 30 * 24 * 3600;
+  const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+  const LOGIN_MAX_FAILS = 10;
+  const loginAttempts = new Map();
+
   let lib = null;
   let lastScan = null;
   const epubCache = new Map();
   const inFlightOnlineChapters = new Map();
   const downloadJobs = new Map();
-  let allowedHosts = null;
+  let allowedHosts = opts.allowedHosts !== undefined ? parseAllowedHosts(opts.allowedHosts) : null;
+
+  function signSession() {
+    const exp = Date.now() + SESSION_TTL_SEC * 1000;
+    const sig = crypto.createHmac('sha256', sessionKey).update(String(exp)).digest('hex');
+    return `${exp}.${sig}`;
+  }
+
+  function verifySession(token) {
+    if (!authRequired || !token || typeof token !== 'string') return false;
+    const dot = token.indexOf('.');
+    if (dot <= 0) return false;
+    const expStr = token.slice(0, dot);
+    const sig = token.slice(dot + 1);
+    const exp = Number(expStr);
+    if (!Number.isFinite(exp) || exp <= Date.now()) return false;
+    const expected = crypto.createHmac('sha256', sessionKey).update(expStr).digest('hex');
+    if (sig.length !== expected.length) return false;
+    try {
+      return crypto.timingSafeEqual(Buffer.from(sig, 'utf8'), Buffer.from(expected, 'utf8'));
+    } catch {
+      return false;
+    }
+  }
+
+  function isAuthenticated(req) {
+    if (!authRequired) return true;
+    return verifySession(parseCookies(req).nr_session);
+  }
+
+  function sessionCookieHeader(req, token, maxAge) {
+    const attrs = [
+      `nr_session=${encodeURIComponent(token || '')}`,
+      'HttpOnly',
+      'SameSite=Lax',
+      'Path=/',
+      `Max-Age=${maxAge}`,
+    ];
+    if (isHttpsReq(req, trustProxy)) attrs.push('Secure');
+    return attrs.join('; ');
+  }
+
+  function assertDesktopAllowed() {
+    if (remoteMode) throw httpError(403, '服务端模式下已禁用本机桌面操作');
+  }
 
   function getLib() {
     if (lib) return lib;
@@ -570,9 +716,44 @@ function createApp(opts = {}) {
   }
 
   const routes = {
-    'GET /api/ping': () => ({ app: 'novelreader', bootId, codeHash: CODE_HASH, version: updater.readVersion(appRoot) }),
+    'GET /api/ping': () => (remoteMode
+      ? { app: 'novelreader', ok: true, remoteMode: true }
+      : { app: 'novelreader', bootId, codeHash: CODE_HASH, version: updater.readVersion(appRoot) }),
+
+    'GET /api/auth/status': ({ req }) => ({
+      authRequired,
+      authenticated: isAuthenticated(req),
+      remoteMode,
+    }),
+
+    'POST /api/auth/login': ({ req, res, body }) => {
+      if (!authRequired) return { ok: true, authRequired: false };
+      const ip = clientIp(req, trustProxy);
+      const now = Date.now();
+      const recent = (loginAttempts.get(ip) || []).filter((t) => now - t < LOGIN_WINDOW_MS);
+      if (recent.length >= LOGIN_MAX_FAILS) {
+        loginAttempts.set(ip, recent);
+        throw httpError(429, '登录失败次数过多，请 15 分钟后再试');
+      }
+      if (!safePasswordEqual(body && body.password, password)) {
+        recent.push(now);
+        loginAttempts.set(ip, recent);
+        if (loginAttempts.size > 500) loginAttempts.clear();
+        throw httpError(401, '访问密码错误');
+      }
+      loginAttempts.delete(ip);
+      const token = signSession();
+      sendJson(res, { ok: true }, 200, { 'Set-Cookie': sessionCookieHeader(req, token, SESSION_TTL_SEC) });
+      return undefined;
+    },
+
+    'POST /api/auth/logout': ({ req, res }) => {
+      sendJson(res, { ok: true }, 200, { 'Set-Cookie': sessionCookieHeader(req, '', 0) });
+      return undefined;
+    },
 
     'POST /api/app/shutdown': () => {
+      assertDesktopAllowed();
       if (typeof opts.onShutdown === 'function') {
         setTimeout(() => { try { opts.onShutdown(); } catch { /* ignore */ } }, 80);
         return { ok: true };
@@ -584,21 +765,39 @@ function createApp(opts = {}) {
       let library = null;
       let libraryError = null;
       try { library = await scanPayload(); } catch (e) { libraryError = e.message; }
-      const appInfo = await updater.getInfo(appRoot);
-      return { settings: store.settings, dataDir: store.dir, library, libraryError, hasSample: isLibrary(SAMPLE_DIR), bootId, appInfo, jobs: listPublicJobs() };
+      const updaterOpts = { dataDir: store.dir, apiBase: opts.updateApiBase, launchInstaller: opts.launchInstaller };
+      const appInfo = remoteMode ? { supported: false, remoteMode: true } : await updater.getInfo(appRoot, updaterOpts);
+      return {
+        settings: store.settings,
+        dataDir: store.dir,
+        library,
+        libraryError,
+        hasSample: isLibrary(SAMPLE_DIR),
+        bootId,
+        appInfo,
+        jobs: listPublicJobs(),
+        authRequired,
+        remoteMode,
+      };
     },
 
-    'GET /api/app/update/info': async () => updater.getInfo(appRoot),
+    'GET /api/app/update/info': async () => updater.getInfo(appRoot, { dataDir: store.dir, apiBase: opts.updateApiBase }),
 
-    'GET /api/app/update/check': async () => updater.checkUpdate(appRoot),
+    'GET /api/app/update/check': async () => updater.checkUpdate(appRoot, { dataDir: store.dir, apiBase: opts.updateApiBase }),
 
     'POST /api/app/update/apply': async () => {
-      const res = await updater.applyUpdate(appRoot);
-      const willRestart = !!(res.updated && typeof opts.onRestart === 'function');
+      assertDesktopAllowed();
+      const updaterOpts = { dataDir: store.dir, apiBase: opts.updateApiBase, launchInstaller: opts.launchInstaller };
+      const res = await updater.applyUpdate(appRoot, updaterOpts);
+      const isInstaller = !!(res.updated && res.mode === 'installer');
+      const willRestart = !!(res.updated && (isInstaller ? typeof opts.onShutdown === 'function' : typeof opts.onRestart === 'function'));
       if (willRestart) {
         setTimeout(() => {
-          try { opts.onRestart(); } catch (e) { console.error(e); }
-        }, 280);
+          try {
+            if (isInstaller) opts.onShutdown();
+            else opts.onRestart();
+          } catch (e) { console.error(e); }
+        }, isInstaller ? 350 : 280);
       }
       return { ...res, restarting: willRestart };
     },
@@ -681,9 +880,13 @@ function createApp(opts = {}) {
       return { settings: store.settings, library: await scanPayload() };
     },
 
-    'POST /api/library/pick': async () => ({ path: await pickFolder() }),
+    'POST /api/library/pick': async () => {
+      assertDesktopAllowed();
+      return { path: await pickFolder() };
+    },
 
     'POST /api/library/reveal': () => {
+      assertDesktopAllowed();
       const root = getLib().root;
       if (process.platform === 'win32') spawn('explorer.exe', [root], { detached: true, stdio: 'ignore' }).unref();
       return { ok: true };
@@ -1259,6 +1462,7 @@ function createApp(opts = {}) {
     },
 
     'POST /api/open-url': ({ body }) => {
+      assertDesktopAllowed();
       const url = str(body.url);
       if (!/^https?:\/\//i.test(url)) throw httpError(400, '只能打开 http/https 链接');
       openExternal(url);
@@ -1327,12 +1531,16 @@ function createApp(opts = {}) {
   async function handler(req, res) {
     try {
       const host = req.headers.host || '';
-      if (allowedHosts && !allowedHosts.includes(host)) throw httpError(403, 'Forbidden host');
+      if (!isHostAllowed(host, allowedHosts)) throw httpError(403, 'Forbidden host');
       const u = new URL(req.url, 'http://localhost');
       if (u.pathname.startsWith('/api/')) {
         const fn = routes[`${req.method} ${u.pathname}`];
         if (!fn) throw httpError(404, '未知接口');
         if (req.method === 'POST' && req.headers['x-novelreader'] !== '1') throw httpError(403, '缺少请求头');
+        const isPublicApi = u.pathname === '/api/ping' || u.pathname.startsWith('/api/auth/');
+        if (authRequired && !isPublicApi && !isAuthenticated(req)) {
+          throw httpError(401, '请先登录', { authRequired: true });
+        }
         let body = {};
         if (req.method === 'POST' && (req.headers['content-type'] || '').includes('application/json')) {
           const raw = (await readBody(req, 20 * 1024 * 1024)).toString('utf8');
@@ -1350,13 +1558,13 @@ function createApp(opts = {}) {
     } catch (e) {
       const status = e.status || 500;
       if (status >= 500) console.error(e);
-      if (!res.headersSent) sendJson(res, { error: e.message || String(e) }, status);
+      if (!res.headersSent) sendJson(res, { error: e.message || String(e), ...(e.extra || {}) }, status);
       else res.end();
     }
   }
 
   function setPort(port) {
-    allowedHosts = [`127.0.0.1:${port}`, `localhost:${port}`];
+    if (allowedHosts === null) allowedHosts = [`127.0.0.1:${port}`, `localhost:${port}`];
   }
 
   return { handler, store, setPort };
@@ -1422,15 +1630,44 @@ function requestOldShutdown(port) {
   });
 }
 
+function isTruthyEnv(v) {
+  return ['1', 'true', 'yes', 'on'].includes(String(v || '').trim().toLowerCase());
+}
+
 function parseArgs(argv) {
-  const a = { open: false, managedRestart: false, port: DEFAULT_PORT };
+  const a = {
+    open: false,
+    managedRestart: false,
+    host: str(process.env.NOVELREADER_HOST) || '127.0.0.1',
+    port: Number(process.env.NOVELREADER_PORT) || DEFAULT_PORT,
+    dataDir: str(process.env.NOVELREADER_DATA) || undefined,
+    libraryPath: str(process.env.NOVELREADER_LIBRARY) || undefined,
+    password: str(process.env.NOVELREADER_PASSWORD) || '',
+    allowedHosts: str(process.env.NOVELREADER_ALLOWED_HOSTS) || '',
+    trustProxy: isTruthyEnv(process.env.NOVELREADER_TRUST_PROXY),
+    remote: isTruthyEnv(process.env.NOVELREADER_REMOTE),
+    allowInsecureNoAuth: isTruthyEnv(process.env.NOVELREADER_ALLOW_INSECURE_NO_AUTH),
+  };
   for (let i = 0; i < argv.length; i++) {
-    const k = argv[i];
+    let k = argv[i];
+    let inlineVal;
+    const eq = k.indexOf('=');
+    if (eq > 0 && k.startsWith('--')) {
+      inlineVal = k.slice(eq + 1);
+      k = k.slice(0, eq);
+    }
+    const next = () => (inlineVal !== undefined ? inlineVal : argv[++i]);
     if (k === '--open') a.open = true;
     else if (k === '--managed-restart') a.managedRestart = true;
-    else if (k === '--port') a.port = Number(argv[++i]);
-    else if (k === '--data') a.dataDir = argv[++i];
-    else if (k === '--library') a.libraryPath = argv[++i];
+    else if (k === '--host') a.host = str(next()) || a.host;
+    else if (k === '--port') a.port = Number(next());
+    else if (k === '--data') a.dataDir = next();
+    else if (k === '--library') a.libraryPath = next();
+    else if (k === '--password') a.password = String(next() ?? '');
+    else if (k === '--allowed-hosts') a.allowedHosts = String(next() ?? '');
+    else if (k === '--trust-proxy') a.trustProxy = true;
+    else if (k === '--remote') a.remote = true;
+    else if (k === '--allow-insecure-no-auth') a.allowInsecureNoAuth = true;
   }
   return a;
 }
@@ -1438,30 +1675,41 @@ function parseArgs(argv) {
 async function main() {
   const rawArgv = process.argv.slice(2);
   const args = parseArgs(rawArgv);
-  const running = await pingInfo(args.port);
-  if (running) {
-    const url = `http://127.0.0.1:${args.port}/`;
-    if (running.codeHash && running.codeHash === CODE_HASH) {
-      console.log(`NovelReader 已在运行：${url}`);
-      if (args.open) {
-        const s = new Store(args.dataDir);
-        await openWindow(url, { dataDir: s.dir, theme: s.settings.theme });
+  const nonLoopback = !isLoopbackHost(args.host);
+  const remoteMode = !!(args.remote || nonLoopback || args.password || args.allowedHosts);
+
+  if (nonLoopback && !args.password && !args.allowInsecureNoAuth) {
+    console.error(`安全限制：监听非本机地址 (${args.host}) 必须设置访问密码（NOVELREADER_PASSWORD 或 --password）。`);
+    console.error('如确认处于可信内网隧道中，可显式传入 --allow-insecure-no-auth。');
+    process.exit(1);
+  }
+
+  if (!remoteMode && !nonLoopback) {
+    const running = await pingInfo(args.port);
+    if (running) {
+      const url = `http://127.0.0.1:${args.port}/`;
+      if (running.codeHash && running.codeHash === CODE_HASH) {
+        console.log(`NovelReader 已在运行：${url}`);
+        if (args.open) {
+          const s = new Store(args.dataDir);
+          await openWindow(url, { dataDir: s.dir, theme: s.settings.theme });
+        }
+        return;
       }
-      return;
-    }
-    // 发现端口上跑的是旧版本后台进程，尝试优雅替换
-    console.log('检测到旧版 NovelReader 正在运行，正在切换为最新版本…');
-    const asked = await requestOldShutdown(args.port);
-    let freed = false;
-    if (asked) {
-      for (let i = 0; i < 15; i++) {
-        await new Promise((r) => setTimeout(r, 200));
-        if (!(await pingInfo(args.port))) { freed = true; break; }
+      // 发现端口上跑的是旧版本后台进程，尝试优雅替换
+      console.log('检测到旧版 NovelReader 正在运行，正在切换为最新版本…');
+      const asked = await requestOldShutdown(args.port);
+      let freed = false;
+      if (asked) {
+        for (let i = 0; i < 15; i++) {
+          await new Promise((r) => setTimeout(r, 200));
+          if (!(await pingInfo(args.port))) { freed = true; break; }
+        }
       }
-    }
-    if (!freed) {
-      console.error(`端口 ${args.port} 仍被旧版 NovelReader 占用，请先关闭旧的命令行窗口后再重新启动。`);
-      process.exit(1);
+      if (!freed) {
+        console.error(`端口 ${args.port} 仍被旧版 NovelReader 占用，请先关闭旧的命令行窗口后再重新启动。`);
+        process.exit(1);
+      }
     }
   }
   let server;
@@ -1496,20 +1744,36 @@ async function main() {
     }
   };
 
-  const app = createApp({ dataDir: args.dataDir, libraryPath: args.libraryPath, onRestart: triggerRestart, onShutdown: () => closeAndExit(0) });
+  const app = createApp({
+    dataDir: args.dataDir,
+    libraryPath: args.libraryPath,
+    password: args.password,
+    remoteMode,
+    trustProxy: args.trustProxy,
+    allowedHosts: remoteMode ? (args.allowedHosts || '*') : undefined,
+    onRestart: triggerRestart,
+    onShutdown: () => closeAndExit(0),
+  });
   server = http.createServer(app.handler);
   server.on('error', (e) => {
     console.error(e.code === 'EADDRINUSE' ? `端口 ${args.port} 被其他程序占用，可用 --port 指定其他端口` : e);
     process.exit(1);
   });
-  server.listen(args.port, '127.0.0.1', () => {
+  server.listen(args.port, args.host, () => {
     const port = server.address().port;
     app.setPort(port);
-    const url = `http://127.0.0.1:${port}/`;
-    console.log(`NovelReader 已启动：${url}`);
-    console.log(`本地数据目录：${app.store.dir}`);
-    console.log('关闭这个窗口即可退出阅读器。');
-    if (args.open) {
+    const displayHost = args.host.includes(':') ? `[${args.host}]` : args.host;
+    const url = `http://${displayHost}:${port}/`;
+    if (remoteMode) {
+      console.log(`NovelReader 服务端已启动：${url}`);
+      console.log(`访问认证：${args.password ? '已启用密码保护' : '无密码（已显式允许）'} · AllowedHosts: ${args.allowedHosts || '*'}${args.trustProxy ? ' · TrustProxy' : ''}`);
+      console.log(`数据目录：${app.store.dir}`);
+    } else {
+      console.log(`NovelReader 已启动：${url}`);
+      console.log(`本地数据目录：${app.store.dir}`);
+      console.log('关闭这个窗口即可退出阅读器。');
+    }
+    if (args.open && !remoteMode) {
       openWindow(url, { dataDir: app.store.dir, theme: app.store.settings.theme }).catch((e) => console.error(e));
     }
   });

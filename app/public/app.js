@@ -44,6 +44,10 @@ async function api(url, opts = {}) {
   const data = ct.includes('json') ? await res.json() : await res.text();
   if (!res.ok) {
     const msg = (data && data.error) || res.statusText;
+    if (res.status === 401 && data && data.authRequired) {
+      showAuthGate(msg);
+      throw new Error(msg);
+    }
     if (res.status === 404 && msg === '未知接口') {
       throw new Error('后台服务仍是旧版本，请关闭旧的 NovelReader 命令行窗口后重新双击 start.cmd');
     }
@@ -86,6 +90,7 @@ const S = {
   newKeys: new Set(), knownKeys: null,
   reader: null, prompt: {},
   jobs: [], jobHandled: new Set(), jobPollTimer: null,
+  authRequired: false, remoteMode: false, wakeLock: null,
 };
 const PREFETCH_AHEAD = 5;
 const runningJobFor = (bookId) => (bookId ? S.jobs.find((j) => j.bookId === bookId && j.status === 'running') || null : null);
@@ -178,7 +183,77 @@ function syncThemeColor() {
   const hex = map[theme] || '#f6f5f9';
   const meta = $('#themeColorMeta');
   if (meta) meta.setAttribute('content', hex);
+  const appleMeta = $('#appleStatusBarMeta');
+  if (appleMeta) appleMeta.setAttribute('content', theme === 'dark' ? 'black-translucent' : 'default');
   if (isNativeShell()) postShell(`theme:${hex}:${theme === 'dark' ? '1' : '0'}`);
+}
+
+function showAuthGate(errMsg) {
+  const gate = $('#authGate');
+  if (!gate) return;
+  gate.classList.remove('hidden');
+  const errEl = $('#authError');
+  if (errEl) {
+    errEl.textContent = errMsg || '';
+    errEl.classList.toggle('hidden', !errMsg);
+  }
+  if (window.innerWidth > 720) {
+    setTimeout(() => { try { $('#authPassword').focus(); } catch {} }, 60);
+  }
+}
+
+function hideAuthGate() {
+  const gate = $('#authGate');
+  if (gate) gate.classList.add('hidden');
+  const inp = $('#authPassword');
+  if (inp) inp.value = '';
+  const errEl = $('#authError');
+  if (errEl) { errEl.textContent = ''; errEl.classList.add('hidden'); }
+}
+
+function applyRemoteMode() {
+  document.body.classList.toggle('remote-mode', !!S.remoteMode);
+  const logoutBtn = $('#logoutBtn');
+  if (logoutBtn) logoutBtn.classList.toggle('hidden', !S.authRequired);
+  if (S.remoteMode) {
+    $('#revealBtn').classList.add('hidden');
+    $('#pickBtn').classList.add('hidden');
+    $('#applyUpdateBtn').classList.add('hidden');
+  } else {
+    $('#revealBtn').classList.remove('hidden');
+    $('#pickBtn').classList.remove('hidden');
+  }
+}
+
+async function acquireWakeLock() {
+  if (!('wakeLock' in navigator) || !navigator.wakeLock || S.wakeLock) return;
+  try {
+    const lock = await navigator.wakeLock.request('screen');
+    S.wakeLock = lock;
+    lock.addEventListener('release', () => {
+      if (S.wakeLock === lock) S.wakeLock = null;
+    });
+  } catch { /* ignore unsupported or denied */ }
+}
+
+function releaseWakeLock() {
+  const lock = S.wakeLock;
+  S.wakeLock = null;
+  if (lock) {
+    try { lock.release().catch(() => {}); } catch {}
+  }
+}
+
+function setReaderChromeHidden(hidden) {
+  const el = $('#reader');
+  if (el) el.classList.toggle('reader-chrome-hidden', !!hidden);
+}
+
+function syncReaderNavDisabled(prevDisabled, nextDisabled) {
+  $('#rPrev').disabled = !!prevDisabled;
+  $('#rNext').disabled = !!nextDisabled;
+  if ($('#rbPrev')) $('#rbPrev').disabled = !!prevDisabled;
+  if ($('#rbNext')) $('#rbNext').disabled = !!nextDisabled;
 }
 
 function applySettings() {
@@ -194,6 +269,7 @@ function applySettings() {
   const icon = s.theme === 'dark' ? IC.sun : IC.moon;
   $('#themeBtn').innerHTML = icon;
   $('#rTheme').innerHTML = icon;
+  if ($('#rbThemeBtn')) $('#rbThemeBtn').innerHTML = `${icon}<span>${s.theme === 'dark' ? '浅色' : '深色'}</span>`;
 
   $('#rFontVal').textContent = s.fontSize;
   $('#setFont').value = s.fontSize;
@@ -310,6 +386,8 @@ function renderAll() {
 }
 
 /* ---------------- 软件自动更新 ---------------- */
+const fmtBytes = (n) => (!n ? '' : n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
+
 function renderAppUpdate() {
   const u = S.appUpdate;
   const topBtn = $('#appUpdateBtn');
@@ -327,15 +405,18 @@ function renderAppUpdate() {
     return;
   }
 
+  const isRelease = u.channel === 'release';
   const hasUpdate = !!u.hasUpdate;
   topBtn.classList.toggle('hidden', !hasUpdate);
-  if (hasUpdate) $('#appUpdateLabel').textContent = `新版本 (${u.behindCount || 1})`;
+  if (hasUpdate) {
+    $('#appUpdateLabel').textContent = isRelease ? `新版本 v${u.latestVersion}` : `新版本 (${u.behindCount || 1})`;
+  }
 
   if (!u.supported) {
     badge.className = 'badge';
     badge.textContent = `v${u.version || '0.1.0'}`;
     sum.innerHTML = `<div class="rs-row"><strong>NovelReader v${esc(u.version || '0.1.0')}</strong></div>
-      <div class="muted" style="font-size:12.5px">${esc(u.reason || '当前目录不支持 Git 自动更新')}</div>`;
+      <div class="muted" style="font-size:12.5px">${esc(u.reason || '当前目录不支持自动更新')}</div>`;
     box.classList.add('hidden');
     applyBtn.classList.add('hidden');
     return;
@@ -343,7 +424,7 @@ function renderAppUpdate() {
 
   if (hasUpdate) {
     badge.className = 'badge accent';
-    badge.textContent = `有 ${u.behindCount} 个新提交`;
+    badge.textContent = isRelease ? `发现 v${u.latestVersion}` : `有 ${u.behindCount} 个新提交`;
   } else if (u.checkedAt) {
     badge.className = 'badge ok';
     badge.textContent = '已是最新';
@@ -355,14 +436,21 @@ function renderAppUpdate() {
   sum.innerHTML = `
     <div class="rs-row">
       <strong>NovelReader v${esc(u.version || '0.1.0')}</strong>
-      <span class="badge">${esc(u.branch || 'main')} · ${esc(u.currentHash || '—')}</span>
+      <span class="badge">${isRelease ? `安装版 (${esc(u.arch || 'x64')})` : `${esc(u.branch || 'main')} · ${esc(u.currentHash || '—')}`}</span>
     </div>
     ${u.currentSubject ? `<div class="muted" style="font-size:12.5px">当前提交（${esc(u.currentDate || '')}）：${esc(u.currentSubject)}</div>` : ''}
     ${u.remoteUrl ? `<div class="rs-url">${esc(u.remoteUrl)}</div>` : ''}
-    <div class="muted" style="font-size:12px">网络通道：${u.proxy ? `已自动使用代理 <code>${esc(u.proxy)}</code>` : '直连（未检测到系统代理）'}</div>
+    <div class="muted" style="font-size:12px">更新通道：${isRelease ? 'GitHub Releases 正式版本' : 'Git 源码分支'} · 网络：${u.proxy ? `代理 <code>${esc(u.proxy)}</code>` : '直连'}</div>
+    ${u.note ? `<div class="muted" style="font-size:12px">${esc(u.note)}</div>` : ''}
     ${u.dirty ? '<div class="muted" style="font-size:12px;color:var(--warn)">检测到阅读器源码目录有未提交修改，自动更新前请先提交或还原。</div>' : ''}`;
 
-  if (hasUpdate && u.commits && u.commits.length) {
+  if (hasUpdate && isRelease) {
+    box.classList.remove('hidden');
+    const sizeText = u.assetSize ? ` · ${fmtBytes(u.assetSize)}` : '';
+    const pubDate = u.publishedAt ? ` · ${String(u.publishedAt).slice(0, 10)}` : '';
+    box.innerHTML = `<div><strong>新版本 v${esc(u.latestVersion)}${esc(pubDate)}${esc(sizeText)}</strong>${u.assetName ? ` <span class="muted">(${esc(u.assetName)})</span>` : ''}</div>
+      ${u.releaseNotes ? `<div class="update-notes">${esc(u.releaseNotes)}</div>` : '<div class="muted" style="margin-top:4px">包含最新桌面体验与问题修复。</div>'}`;
+  } else if (hasUpdate && u.commits && u.commits.length) {
     box.classList.remove('hidden');
     box.innerHTML = `<div><strong>可更新内容（最新 ${esc(u.remoteHash || '')}）</strong></div>
       <ul>${u.commits.map((c) => `<li><span class="c-hash">${esc(c.hash)}</span><span>${esc(c.subject)}</span><span class="c-date">${esc(c.date)}</span></li>`).join('')}</ul>`;
@@ -370,7 +458,7 @@ function renderAppUpdate() {
     box.classList.add('hidden');
   }
   applyBtn.classList.toggle('hidden', !hasUpdate);
-  applyBtn.disabled = !!u.dirty;
+  applyBtn.disabled = !!u.dirty || (isRelease && !u.assetUrl);
 }
 
 async function checkAppUpdate(silent = false) {
@@ -381,14 +469,15 @@ async function checkAppUpdate(silent = false) {
     S.appUpdate = res;
     renderAppUpdate();
     if (res.hasUpdate) {
-      if (silent && S.settings.autoApplyUpdate && !res.dirty) {
-        toast(`发现 ${res.behindCount} 个新版本提交，正在自动更新…`);
+      const label = res.channel === 'release' ? `v${res.latestVersion}` : `${res.behindCount} 个新版本提交`;
+      if (silent && S.settings.autoApplyUpdate && !res.dirty && (res.channel !== 'release' || res.assetUrl)) {
+        toast(`发现 ${label}，正在自动更新…`);
         await applyAppUpdate();
       } else if (!silent) {
-        toast(`发现 ${res.behindCount} 个新提交，可点击「立即更新并重启」`);
+        toast(`发现新版本 ${label}，可点击「立即更新并重启」`);
       }
     } else if (!silent) {
-      toast('当前已是最新版本');
+      toast(res.note || '当前已是最新版本');
     }
   } catch (e) {
     if (!silent) toast(e.message, true);
@@ -397,8 +486,8 @@ async function checkAppUpdate(silent = false) {
   }
 }
 
-async function waitForRestartAndReload(oldBootId) {
-  for (let i = 0; i < 40; i++) {
+async function waitForRestartAndReload(oldBootId, maxSteps = 90) {
+  for (let i = 0; i < maxSteps; i++) {
     await new Promise((r) => setTimeout(r, 500));
     try {
       const r = await fetch('/api/ping', { cache: 'no-store' });
@@ -409,15 +498,16 @@ async function waitForRestartAndReload(oldBootId) {
           return;
         }
       }
-    } catch { /* 服务正在重启，继续等待 */ }
+    } catch { /* 服务正在重启或升级覆盖中，继续等待 */ }
   }
-  toast('重启等待超时，请手动刷新页面或重新打开 start.cmd', true);
+  toast('重启等待超时，请手动刷新或重新打开 NovelReader', true);
 }
 
 async function applyAppUpdate() {
   const btns = [$('#applyUpdateBtn'), $('#appUpdateBtn')];
   btns.forEach((b) => { if (b) b.disabled = true; });
-  toast('正在从远端拉取最新版本…');
+  const isRel = S.appUpdate && S.appUpdate.channel === 'release';
+  toast(isRel ? '正在下载安装包并校验（SHA-256），请稍候…' : '正在从远端拉取最新版本…');
   try {
     const oldBootId = S.bootId;
     const res = await api('/api/app/update/apply', { body: {} });
@@ -428,8 +518,10 @@ async function applyAppUpdate() {
       return;
     }
     if (res.restarting) {
-      toast(`已更新至 ${res.currentHash}，正在自动重启并刷新界面…`);
-      await waitForRestartAndReload(oldBootId);
+      toast(res.mode === 'installer'
+        ? `已启动 v${res.version} 安装程序，稍后将自动覆盖升级并重新打开…`
+        : `已更新至 ${res.currentHash}，正在自动重启并刷新界面…`);
+      await waitForRestartAndReload(oldBootId, res.mode === 'installer' ? 100 : 40);
     } else {
       S.appUpdate = { ...res.info, hasUpdate: false, behindCount: 0, commits: [], checkedAt: new Date().toISOString() };
       renderAppUpdate();
@@ -443,12 +535,17 @@ async function applyAppUpdate() {
 function showUpdateModal() {
   const u = S.appUpdate;
   if (!u || !u.hasUpdate) { switchView('settings'); return; }
-  const html = `
-    <p class="confirm-msg">检测到 NovelReader 新版本（落后 <strong>${u.behindCount}</strong> 个提交，<code>${esc(u.currentHash)}</code> → <code>${esc(u.remoteHash)}</code>）。</p>
-    ${u.commits && u.commits.length ? `<div class="update-commits"><ul>${u.commits.map((c) => `<li><span class="c-hash">${esc(c.hash)}</span><span>${esc(c.subject)}</span><span class="c-date">${esc(c.date)}</span></li>`).join('')}</ul></div>` : ''}
-    ${u.dirty ? '<p class="confirm-sub" style="margin-top:10px;color:var(--warn)">阅读器本地目录有未提交修改，无法自动覆盖；请先提交或还原本地修改。</p>' : '<p class="confirm-sub" style="margin-top:10px">更新完成后会自动重启并刷新当前页面，你的书库与阅读进度不会受影响。</p>'}`;
-  openForm('发现新版本', html, async () => {
+  const isRel = u.channel === 'release';
+  const summaryHtml = isRel
+    ? `<p class="confirm-msg">检测到 NovelReader 新版本：<code>v${esc(u.version)}</code> → <code>v${esc(u.latestVersion)}</code>${u.assetSize ? `（${esc(fmtBytes(u.assetSize))}）` : ''}。</p>
+       ${u.releaseNotes ? `<div class="update-commits"><div class="update-notes">${esc(u.releaseNotes)}</div></div>` : ''}
+       ${!u.assetUrl ? '<p class="confirm-sub" style="margin-top:10px;color:var(--warn)">该版本未找到 Windows 安装包，请前往 GitHub Releases 手动下载。</p>' : '<p class="confirm-sub" style="margin-top:10px">点击「立即更新并重启」会自动下载并校验 SHA-256，静默覆盖程序文件后重新打开，你的书库与阅读进度不会受影响。</p>'}`
+    : `<p class="confirm-msg">检测到 NovelReader 新版本（落后 <strong>${u.behindCount}</strong> 个提交，<code>${esc(u.currentHash)}</code> → <code>${esc(u.remoteHash)}</code>）。</p>
+       ${u.commits && u.commits.length ? `<div class="update-commits"><ul>${u.commits.map((c) => `<li><span class="c-hash">${esc(c.hash)}</span><span>${esc(c.subject)}</span><span class="c-date">${esc(c.date)}</span></li>`).join('')}</ul></div>` : ''}
+       ${u.dirty ? '<p class="confirm-sub" style="margin-top:10px;color:var(--warn)">阅读器本地目录有未提交修改，无法自动覆盖；请先提交或还原本地修改。</p>' : '<p class="confirm-sub" style="margin-top:10px">更新完成后会自动重启并刷新当前页面，你的书库与阅读进度不会受影响。</p>'}`;
+  openForm('发现新版本', summaryHtml, async () => {
     if (u.dirty) throw new Error('本地源码目录有未提交修改，请先处理后再更新');
+    if (isRel && !u.assetUrl) throw new Error('该版本未找到适用于当前系统的安装包');
     await applyAppUpdate();
   }, '立即更新并重启', 'accent');
 }
@@ -1748,6 +1845,10 @@ async function openBatchImport(fileList) {
 }
 
 async function openUrl(url) {
+  if (S.remoteMode) {
+    window.open(url, '_blank', 'noopener');
+    return;
+  }
   try {
     await api('/api/open-url', { body: { url } });
   } catch (e) {
@@ -1771,6 +1872,7 @@ function setTocOpen(open) {
   $('#rToc').classList.toggle('hidden', !open);
   $('#rTocBackdrop').classList.toggle('hidden', !open);
   if (open) {
+    setReaderChromeHidden(false);
     $('#rPopover').classList.add('hidden');
     const cur = $('#rToc li.current');
     if (cur) cur.scrollIntoView({ block: 'center' });
@@ -1795,6 +1897,8 @@ async function openBook(key) {
   };
   S.reader = r;
   syncThemeColor();
+  setReaderChromeHidden(false);
+  acquireWakeLock();
   $('#reader').classList.remove('hidden');
   $('#rTocRefreshBtn').classList.add('hidden');
   setTocOpen(false);
@@ -1803,8 +1907,7 @@ async function openBook(key) {
   $('#rChap').textContent = '正在加载目录…';
   $('#rPercent').textContent = '';
   $('#rProgressFill').style.width = '0%';
-  $('#rPrev').disabled = true;
-  $('#rNext').disabled = true;
+  syncReaderNavDisabled(true, true);
   $('#rTocCount').textContent = '';
   $('#rToc ul').innerHTML = '';
   $('#rContent').className = 'txt';
@@ -1927,8 +2030,7 @@ async function gotoUnit(i, { ratio = 0, anchor = '', refresh = false } = {}) {
   const content = $('#rContent');
   const unit = r.info.units[i];
   $('#rChap').textContent = unit.title;
-  $('#rPrev').disabled = i === 0;
-  $('#rNext').disabled = i === r.info.units.length - 1;
+  syncReaderNavDisabled(i === 0, i === r.info.units.length - 1);
   renderToc();
 
   try {
@@ -2068,6 +2170,8 @@ function closeReader() {
   if (r.info && r.info.units && r.info.units[r.unit] && r.chapterReady) {
     saveProgress(true);
   }
+  releaseWakeLock();
+  setReaderChromeHidden(false);
   S.reader = null;
   syncThemeColor();
   $('#reader').classList.add('hidden');
@@ -2440,6 +2544,34 @@ function bind() {
   const toggleTheme = () => updateSettings({ theme: S.settings.theme === 'dark' ? 'light' : 'dark' });
   $('#themeBtn').onclick = toggleTheme;
   $('#rTheme').onclick = toggleTheme;
+  $('#rbThemeBtn').onclick = toggleTheme;
+
+  $('#authForm').onsubmit = async (e) => {
+    e.preventDefault();
+    const btn = $('#authSubmitBtn');
+    const errEl = $('#authError');
+    const pwd = $('#authPassword').value;
+    if (errEl) errEl.classList.add('hidden');
+    btn.disabled = true;
+    try {
+      await api('/api/auth/login', { body: { password: pwd } });
+      hideAuthGate();
+      await loadInitialState();
+    } catch (err) {
+      if (errEl) {
+        errEl.textContent = err.message || '登录失败';
+        errEl.classList.remove('hidden');
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  };
+  $('#logoutBtn').onclick = guard(async () => {
+    await api('/api/auth/logout', { body: {} });
+    if (S.jobPollTimer) { clearInterval(S.jobPollTimer); S.jobPollTimer = null; }
+    closeReader();
+    showAuthGate('已退出登录');
+  });
 
   // 首次远端接入卡片
   $('#onboardForm').onsubmit = guard(async (e) => {
@@ -2838,7 +2970,7 @@ function bind() {
         if (r.prefetchCtrl) { try { r.prefetchCtrl.abort(); } catch {} r.prefetchCtrl = null; }
         if (r.unit >= r.info.units.length) r.unit = Math.max(0, r.info.units.length - 1);
         $('#rTocCount').textContent = `${r.info.toc.length} 项`;
-        $('#rNext').disabled = r.unit >= r.info.units.length - 1;
+        syncReaderNavDisabled(r.unit === 0, r.unit >= r.info.units.length - 1);
         renderToc();
         startPrefetchWindow(r, r.unit);
         toast(`目录已更新（共 ${fresh.units.length} 章）`);
@@ -2853,23 +2985,65 @@ function bind() {
     setTocOpen(false);
     await gotoUnit(t.index, { anchor: t.anchor });
   });
-  $('#rAaBtn').onclick = (e) => {
+  const toggleReaderAa = (e) => {
     e.stopPropagation();
+    setReaderChromeHidden(false);
     setTocOpen(false);
     $('#rPopover').classList.toggle('hidden');
   };
+  $('#rAaBtn').onclick = toggleReaderAa;
+  $('#rbAaBtn').onclick = toggleReaderAa;
+  $('#rbTocBtn').onclick = () => { if (S.reader && S.reader.info) setTocOpen($('#rToc').classList.contains('hidden')); };
   $('#rThemeSwatches').onclick = (e) => { const b = e.target.closest('[data-theme]'); if (b) updateSettings({ theme: b.dataset.theme }); };
   $('#rFamilySwatches').onclick = (e) => { const b = e.target.closest('[data-family]'); if (b) updateSettings({ fontFamily: b.dataset.family }); };
   $('#rLineSlider').oninput = (e) => updateSettings({ lineHeight: Number(e.target.value) });
   $('#rWidthSlider').oninput = (e) => updateSettings({ contentWidth: Number(e.target.value) });
-  $('#rPrev').onclick = guard(() => { if (S.reader && S.reader.info) return gotoUnit(S.reader.unit - 1); });
-  $('#rNext').onclick = guard(() => { if (S.reader && S.reader.info) return gotoUnit(S.reader.unit + 1); });
+  const goPrevUnit = guard(() => { if (S.reader && S.reader.info) return gotoUnit(S.reader.unit - 1); });
+  const goNextUnit = guard(() => { if (S.reader && S.reader.info) return gotoUnit(S.reader.unit + 1); });
+  $('#rPrev').onclick = goPrevUnit;
+  $('#rNext').onclick = goNextUnit;
+  $('#rbPrev').onclick = goPrevUnit;
+  $('#rbNext').onclick = goNextUnit;
   $('#rFontDown').onclick = () => updateSettings({ fontSize: Math.max(12, S.settings.fontSize - 1) });
   $('#rFontUp').onclick = () => updateSettings({ fontSize: Math.min(40, S.settings.fontSize + 1) });
   $('#rPage').addEventListener('scroll', () => { if (S.reader && !S.reader.restoring) { updatePercent(); saveProgress(); } });
   $('#rPage').addEventListener('click', (e) => {
-    if (!$('#rPopover').classList.contains('hidden') && !e.target.closest('#rPopover')) $('#rPopover').classList.add('hidden');
+    if (!$('#rPopover').classList.contains('hidden') && !e.target.closest('#rPopover')) {
+      $('#rPopover').classList.add('hidden');
+      return;
+    }
+    if (!S.reader) return;
+    if (e.target.closest('a, button, input, select, textarea, .r-nav')) return;
+    const sel = window.getSelection && window.getSelection().toString();
+    if (sel) return;
+    const coarse = window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
+    if (window.innerWidth <= 900 || coarse) {
+      const h = window.innerHeight || document.documentElement.clientHeight || 800;
+      if (e.clientY >= h * 0.18 && e.clientY <= h * 0.82) {
+        $('#reader').classList.toggle('reader-chrome-hidden');
+      }
+    }
   });
+  let touchStart = null;
+  $('#rPage').addEventListener('touchstart', (e) => {
+    if (!S.reader || !e.touches || e.touches.length !== 1) { touchStart = null; return; }
+    const t = e.touches[0];
+    touchStart = { x: t.clientX, y: t.clientY, t: Date.now() };
+  }, { passive: true });
+  $('#rPage').addEventListener('touchend', (e) => {
+    if (!touchStart || !S.reader || !S.reader.info) { touchStart = null; return; }
+    const t = e.changedTouches && e.changedTouches[0];
+    const s = touchStart;
+    touchStart = null;
+    if (!t || Date.now() - s.t > 600) return;
+    if (!$('#rToc').classList.contains('hidden') || !$('#rPopover').classList.contains('hidden')) return;
+    const dx = t.clientX - s.x;
+    const dy = t.clientY - s.y;
+    if (Math.abs(dx) > 80 && Math.abs(dx) > Math.abs(dy) * 2.5) {
+      if (dx < 0) goNextUnit();
+      else goPrevUnit();
+    }
+  }, { passive: true });
   $('#rContent').onclick = guard(async (e) => {
     const closeBtn = e.target.closest('[data-close-reader]');
     if (closeBtn) { closeReader(); return; }
@@ -2924,6 +3098,26 @@ function bind() {
     }
   });
   window.addEventListener('pagehide', () => { if (S.reader && S.reader.chapterReady) saveProgress(true); });
+  let lastFgSync = 0;
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible') return;
+    if (S.reader) {
+      acquireWakeLock();
+      return;
+    }
+    const authGate = $('#authGate');
+    if (S.lib && (!authGate || authGate.classList.contains('hidden')) && Date.now() - lastFgSync > 10000) {
+      lastFgSync = Date.now();
+      api('/api/library/scan').then((lib) => {
+        if (!S.reader && lib) {
+          setLibrary(lib);
+          renderContinue();
+          renderBooks();
+          renderBookDetail();
+        }
+      }).catch(() => {});
+    }
+  });
 
   if (isNativeShell()) {
     document.body.classList.add('native-shell');
@@ -2949,24 +3143,44 @@ function bind() {
   }
 }
 
-async function boot() {
-  bind();
+async function loadInitialState() {
   const st = await api('/api/state');
   S.settings = st.settings;
   S.dataDir = st.dataDir;
   S.hasSample = !!st.hasSample;
   S.bootId = st.bootId || '';
   S.appUpdate = st.appInfo || null;
+  S.authRequired = !!st.authRequired;
+  S.remoteMode = !!st.remoteMode;
   applySettings();
+  applyRemoteMode();
   setLibrary(st.library);
   applyJobs(st.jobs || [], { fromBoot: true });
   renderAll();
   if (!st.library && st.settings.libraryPath) {
     toast(`上次的书库不可用：${st.libraryError}`, true);
   }
-  if (S.settings.autoCheckUpdate !== false && S.appUpdate && S.appUpdate.supported) {
+  if (!S.remoteMode && S.settings.autoCheckUpdate !== false && S.appUpdate && S.appUpdate.supported) {
     setTimeout(() => { checkAppUpdate(true); }, 1200);
   }
+}
+
+async function boot() {
+  if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
+  }
+  bind();
+  try {
+    const auth = await api('/api/auth/status');
+    S.authRequired = !!auth.authRequired;
+    S.remoteMode = !!auth.remoteMode;
+    applyRemoteMode();
+    if (auth.authRequired && !auth.authenticated) {
+      showAuthGate();
+      return;
+    }
+  } catch { /* older server or offline fallback */ }
+  await loadInitialState();
 }
 
 boot().catch((e) => toast('启动失败：' + e.message, true));

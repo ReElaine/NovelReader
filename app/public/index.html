@@ -3,9 +3,14 @@
 <head>
   <meta charset="utf-8">
   <title>NovelReader</title>
-  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="theme-color" id="themeColorMeta" content="#f6f5f9">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" id="appleStatusBarMeta">
+  <meta name="apple-mobile-web-app-title" content="NovelReader">
   <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/icon-192.png">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%235e50c4' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20'/%3E%3Cpath d='M13 7l.7 1.6 1.6.7-1.6.7-.7 1.6-.7-1.6-1.6-.7 1.6-.7z'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/style.css">
 </head>
@@ -50,6 +55,9 @@
           </svg>
         </button>
         <button id="themeBtn" class="icon-btn" title="切换主题" aria-label="切换主题"></button>
+        <button id="logoutBtn" class="icon-btn hidden" title="退出登录" aria-label="退出登录">
+          <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+        </button>
         <div class="win-controls" aria-label="窗口控制">
           <button type="button" class="win-btn" data-win="min" title="最小化" aria-label="最小化">
             <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><line x1="2" y1="6" x2="10" y2="6"/></svg>
@@ -494,6 +502,26 @@
         </button>
       </nav>
     </main>
+
+    <footer id="rBottomBar" class="reader-bottom-bar" aria-label="移动端阅读控制">
+      <button id="rbPrev" type="button" class="rb-btn" title="上一章" aria-label="上一章">
+        <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+        <span>上一章</span>
+      </button>
+      <button id="rbTocBtn" type="button" class="rb-btn" title="目录" aria-label="目录">
+        <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+        <span>目录</span>
+      </button>
+      <button id="rbAaBtn" type="button" class="rb-btn" title="阅读排版" aria-label="阅读排版">
+        <span class="rb-aa">Aa</span>
+        <span>排版</span>
+      </button>
+      <button id="rbThemeBtn" type="button" class="rb-btn" title="切换主题" aria-label="切换主题"></button>
+      <button id="rbNext" type="button" class="rb-btn" title="下一章" aria-label="下一章">
+        <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>
+        <span>下一章</span>
+      </button>
+    </footer>
   </div>
 
   <!-- 通用弹窗 -->
@@ -526,6 +554,22 @@
     </div>
   </div>
   <div id="downloadDock" class="download-dock hidden" aria-live="polite"></div>
+  <div id="authGate" class="auth-gate hidden" role="dialog" aria-modal="true" aria-labelledby="authTitle">
+    <div class="auth-card">
+      <div class="empty-icon">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>
+        </svg>
+      </div>
+      <h1 id="authTitle">星光书斋 · 访问验证</h1>
+      <p class="muted">当前服务运行在私有云模式，请输入访问密码解锁你的书架与阅读进度。</p>
+      <form id="authForm" class="auth-form">
+        <input id="authPassword" type="password" autocomplete="current-password" placeholder="请输入访问密码" required>
+        <div id="authError" class="auth-error hidden"></div>
+        <button id="authSubmitBtn" type="submit" class="btn primary lg">进入书斋</button>
+      </form>
+    </div>
+  </div>
   <div id="toast" role="status" aria-live="polite"></div>
   <script src="/app.js"></script>
 </body>

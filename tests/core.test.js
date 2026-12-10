@@ -1638,3 +1638,242 @@ test('Legado 多页目录 nextTocUrl（:not）与多页章节 nextContentUrl（X
     mockServer.close();
   }
 });
+
+test('VPS 远程模式：密码登录 Cookie 鉴权、限流、Host 白名单与本机操作禁用', async () => {
+  const libDir = copySample('vps-lib');
+  const dataDir = freshDir('vps-data');
+  const app = createApp({
+    dataDir,
+    libraryPath: libDir,
+    password: 'test-vps-secret-123',
+    remoteMode: true,
+    allowedHosts: 'novel.example.com,127.0.0.1',
+    trustProxy: true,
+  });
+
+  const callRemote = (method, url, body, headers = {}) => {
+    const data = body === undefined ? null : Buffer.from(JSON.stringify(body));
+    const hdrs = {
+      host: 'novel.example.com',
+      'x-novelreader': '1',
+      ...(data ? { 'content-type': 'application/json' } : {}),
+    };
+    for (const [k, v] of Object.entries(headers)) hdrs[k.toLowerCase()] = v;
+    const reqStream = Readable.from(data ? [data] : []);
+    Object.assign(reqStream, { method, url, headers: hdrs, socket: { remoteAddress: '10.0.0.1' } });
+    return new Promise((resolve, reject) => {
+      const res = {
+        headersSent: false, statusCode: 200, headers: {},
+        writeHead(status, h) { this.statusCode = status; this.headers = h; this.headersSent = true; },
+        end(buf) {
+          buf = buf || Buffer.alloc(0);
+          const isJson = String(this.headers['Content-Type'] || '').includes('json');
+          const out = isJson ? JSON.parse(buf.toString('utf8')) : buf;
+          resolve({ status: this.statusCode, headers: this.headers, data: out });
+        },
+      };
+      app.handler(reqStream, res).catch(reject);
+    });
+  };
+
+  // 1. /api/ping 与 /api/auth/status 在未登录时可访问
+  const ping = await callRemote('GET', '/api/ping');
+  assert.strictEqual(ping.status, 200);
+  assert.deepStrictEqual(ping.data, { app: 'novelreader', ok: true, remoteMode: true });
+
+  const statusAnon = await callRemote('GET', '/api/auth/status');
+  assert.strictEqual(statusAnon.status, 200);
+  assert.deepStrictEqual(statusAnon.data, { authRequired: true, authenticated: false, remoteMode: true });
+
+  // 2. 未登录访问受保护接口返回 401 且包含 authRequired
+  const unauthState = await callRemote('GET', '/api/state');
+  assert.strictEqual(unauthState.status, 401);
+  assert.strictEqual(unauthState.data.authRequired, true);
+
+  // 3. Host 白名单校验（禁止不在名单的 Host）
+  const badHost = await callRemote('GET', '/api/auth/status', undefined, { Host: 'evil.example.net' });
+  assert.strictEqual(badHost.status, 403);
+  const okHostWithPort = await callRemote('GET', '/api/auth/status', undefined, { Host: '127.0.0.1:17890' });
+  assert.strictEqual(okHostWithPort.status, 200);
+
+  // 4. 错误密码 10 次触发单 IP 限流 (429)
+  for (let i = 0; i < 10; i++) {
+    const wrong = await callRemote('POST', '/api/auth/login', { password: 'wrong' }, { 'X-Forwarded-For': '203.0.113.5' });
+    assert.strictEqual(wrong.status, 401);
+  }
+  const limited = await callRemote('POST', '/api/auth/login', { password: 'test-vps-secret-123' }, { 'X-Forwarded-For': '203.0.113.5' });
+  assert.strictEqual(limited.status, 429);
+
+  // 5. 换另一个 IP + HTTPS 反代头正确登录，签发 HttpOnly + Secure Cookie
+  const okLogin = await callRemote(
+    'POST',
+    '/api/auth/login',
+    { password: 'test-vps-secret-123' },
+    { 'X-Forwarded-For': '203.0.113.9', 'X-Forwarded-Proto': 'https' }
+  );
+  assert.strictEqual(okLogin.status, 200);
+  const setCookie = String(okLogin.headers['Set-Cookie'] || '');
+  assert.ok(setCookie.includes('nr_session='));
+  assert.ok(setCookie.includes('HttpOnly'));
+  assert.ok(setCookie.includes('SameSite=Lax'));
+  assert.ok(setCookie.includes('Secure'));
+  assert.ok(fs.existsSync(path.join(dataDir, 'server-secret.key')));
+  assert.ok(!fs.existsSync(path.join(libDir, 'server-secret.key')));
+
+  const cookiePair = setCookie.split(';')[0];
+
+  // 6. 携带 Cookie 可访问 /api/auth/status 与 /api/state
+  const statusAuthed = await callRemote('GET', '/api/auth/status', undefined, { Cookie: cookiePair });
+  assert.strictEqual(statusAuthed.status, 200);
+  assert.strictEqual(statusAuthed.data.authenticated, true);
+
+  const st = await callRemote('GET', '/api/state', undefined, { Cookie: cookiePair });
+  assert.strictEqual(st.status, 200);
+  assert.strictEqual(st.data.authRequired, true);
+  assert.strictEqual(st.data.remoteMode, true);
+  assert.strictEqual(st.data.library.books.length, 3);
+
+  // 7. 服务端模式下禁用本机桌面操作
+  for (const [m, u, b] of [
+    ['POST', '/api/library/pick', {}],
+    ['POST', '/api/library/reveal', {}],
+    ['POST', '/api/open-url', { url: 'https://example.com' }],
+    ['POST', '/api/app/shutdown', {}],
+    ['POST', '/api/app/update/apply', {}],
+  ]) {
+    const blocked = await callRemote(m, u, b, { Cookie: cookiePair });
+    assert.strictEqual(blocked.status, 403, `Expected 403 for ${m} ${u}`);
+  }
+
+  // 8. 退出登录清除 Cookie
+  const logout = await callRemote('POST', '/api/auth/logout', {}, { Cookie: cookiePair });
+  assert.strictEqual(logout.status, 200);
+  assert.ok(String(logout.headers['Set-Cookie'] || '').includes('Max-Age=0'));
+
+  const afterLogout = await callRemote('GET', '/api/state');
+  assert.strictEqual(afterLogout.status, 401);
+});
+
+test('安装版内部更新：GitHub Releases 版本检查、SHA-256 防篡改校验与触发安装', async () => {
+  const http = require('http');
+  const crypto = require('crypto');
+  const { createZip } = require('../app/lib/zip');
+  const updater = require('../app/lib/updater');
+
+  const appInstallDir = freshDir('rel-app-root');
+  const dataDir = freshDir('rel-data');
+  fs.writeFileSync(path.join(appInstallDir, 'package.json'), JSON.stringify({ name: 'novel-reader', version: '0.1.0', repository: 'ReElaine/NovelReader' }, null, 2));
+  fs.writeFileSync(path.join(appInstallDir, 'install-meta.json'), JSON.stringify({ channel: 'release', mode: 'bundled-node', repo: 'ReElaine/NovelReader', version: '0.1.0' }, null, 2));
+  fs.mkdirSync(path.join(appInstallDir, 'app'), { recursive: true });
+  fs.writeFileSync(path.join(appInstallDir, 'app', 'dummy.txt'), 'v1');
+
+  const exeName = `NovelReader-Setup-v0.2.0-win-${process.arch}.exe`;
+  const exeBuf = Buffer.from('MZ-FAKE-SETUP-BINARY-v0.2.0');
+  const zipName = `NovelReader-app-v0.2.0-win-${process.arch}.zip`;
+  const zipBuf = createZip([
+    { name: 'package.json', data: JSON.stringify({ name: 'novel-reader', version: '0.2.0', repository: 'ReElaine/NovelReader' }) },
+    { name: 'app/dummy.txt', data: 'v2-updated' },
+  ]);
+
+  let currentAssetMode = 'exe';
+  let serveTamperedSha = false;
+  let releaseBase = '';
+
+  const mockSrv = http.createServer((mreq, mres) => {
+    if (mreq.url === '/repos/ReElaine/NovelReader/releases/latest') {
+      const activeAsset = currentAssetMode === 'exe'
+        ? { name: exeName, size: exeBuf.length, browser_download_url: `${releaseBase}/dl/${exeName}` }
+        : { name: zipName, size: zipBuf.length, browser_download_url: `${releaseBase}/dl/${zipName}` };
+      mres.writeHead(200, { 'Content-Type': 'application/json' });
+      mres.end(JSON.stringify({
+        tag_name: 'v0.2.0',
+        name: 'NovelReader v0.2.0',
+        body: '- 新增桌面安装包\n- 支持内部 SHA-256 更新',
+        html_url: 'https://github.com/ReElaine/NovelReader/releases/tag/v0.2.0',
+        published_at: '2026-12-10T10:00:00Z',
+        assets: [
+          activeAsset,
+          { name: 'SHA256SUMS.txt', size: 128, browser_download_url: `${releaseBase}/dl/SHA256SUMS.txt` },
+        ],
+      }));
+      return;
+    }
+    if (mreq.url === `/dl/${exeName}`) {
+      mres.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+      mres.end(exeBuf);
+      return;
+    }
+    if (mreq.url === `/dl/${zipName}`) {
+      mres.writeHead(200, { 'Content-Type': 'application/zip' });
+      mres.end(zipBuf);
+      return;
+    }
+    if (mreq.url === '/dl/SHA256SUMS.txt') {
+      const targetBuf = currentAssetMode === 'exe' ? exeBuf : zipBuf;
+      const targetName = currentAssetMode === 'exe' ? exeName : zipName;
+      const hash = serveTamperedSha ? '0'.repeat(64) : crypto.createHash('sha256').update(targetBuf).digest('hex');
+      mres.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+      mres.end(`${hash}  ${targetName}\n`);
+      return;
+    }
+    mres.writeHead(404);
+    mres.end('not found');
+  });
+  await new Promise((r) => mockSrv.listen(0, '127.0.0.1', r));
+  releaseBase = `http://127.0.0.1:${mockSrv.address().port}`;
+
+  try {
+    let launched = null;
+    let shutdownCalled = false;
+    const app = createApp({
+      dataDir,
+      appRoot: appInstallDir,
+      updateApiBase: releaseBase,
+      launchInstaller: async (dest, args) => { launched = { dest, args }; },
+      onShutdown: () => { shutdownCalled = true; },
+    });
+    app.setPort(PORT);
+
+    // 1. 获取当前版本与更新通道
+    const info = await req(app, 'GET', '/api/app/update/info');
+    assert.strictEqual(info.channel, 'release');
+    assert.strictEqual(info.supported, true);
+    assert.strictEqual(info.version, '0.1.0');
+
+    // 2. 检查最新版本
+    const chk = await req(app, 'GET', '/api/app/update/check');
+    assert.strictEqual(chk.hasUpdate, true);
+    assert.strictEqual(chk.latestVersion, '0.2.0');
+    assert.strictEqual(chk.assetName, exeName);
+    assert.ok(chk.releaseNotes.includes('SHA-256'));
+
+    // 3. SHA-256 不匹配时拒绝执行更新
+    serveTamperedSha = true;
+    await assert.rejects(req(app, 'POST', '/api/app/update/apply', {}), /SHA-256 不匹配/);
+    assert.strictEqual(launched, null);
+
+    // 4. 校验通过后下载 .exe 并触发静默升级与退出回调
+    serveTamperedSha = false;
+    const applied = await req(app, 'POST', '/api/app/update/apply', {});
+    assert.strictEqual(applied.updated, true);
+    assert.strictEqual(applied.mode, 'installer');
+    assert.strictEqual(applied.restarting, true);
+    assert.ok(launched && launched.dest.endsWith(exeName));
+    assert.ok(launched.args.includes('/S'));
+    assert.ok(launched.args.includes(`/DIR=${path.resolve(appInstallDir)}`));
+    assert.ok(launched.args.includes('/RELAUNCH'));
+    assert.deepStrictEqual(fs.readFileSync(launched.dest), exeBuf);
+    await new Promise((r) => setTimeout(r, 420));
+    assert.strictEqual(shutdownCalled, true);
+
+    // 5. ZIP 增量解压更新通道同样工作（无 exe 时降级用 zip）
+    currentAssetMode = 'zip';
+    const zipApplied = await updater.applyUpdate(appInstallDir, { dataDir, apiBase: releaseBase });
+    assert.strictEqual(zipApplied.updated, true);
+    assert.strictEqual(zipApplied.mode, 'zip');
+    assert.strictEqual(zipApplied.version, '0.2.0');
+    assert.strictEqual(fs.readFileSync(path.join(appInstallDir, 'app', 'dummy.txt'), 'utf8'), 'v2-updated');
+  } finally {
+    mockSrv.close();
+  }
+});
