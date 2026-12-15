@@ -555,7 +555,7 @@ function createApp(opts = {}) {
     return path.join(onlineBookCacheDir(bookKey), onlineChapterFileName(chUrl));
   }
 
-  const ONLINE_CACHE_VERSION = 2;
+  const ONLINE_CACHE_VERSION = 3;
 
   function needsPaginatedCache(online) {
     return !!(online && online.site && online.site.rule && online.site.rule.ruleContent && online.site.rule.ruleContent.nextContentUrl);

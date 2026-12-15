@@ -652,13 +652,20 @@ function convertLegadoSearchOnly(input) {
 /* ---------------- 声明式规则求值器（CSS / Jsoup / JSONPath / 正则） ---------------- */
 function applyRegexSuffix(val, spec) {
   if (!spec) return val;
-  const parts = spec.split('##');
+  let s = String(spec);
+  const onlyFirst = s.endsWith('###');
+  if (onlyFirst) s = s.slice(0, -3);
+  const parts = s.split('##');
   const pattern = parts[0];
   if (!pattern || pattern.length > 260) return val;
-  const replacement = parts[1] || '';
-  const onlyFirst = parts.length >= 3 && parts[2] === '';
+  const replacement = parts[1] ?? '';
   try {
-    const re = new RegExp(pattern, onlyFirst ? '' : 'g');
+    if (onlyFirst) {
+      const re = new RegExp(pattern);
+      const m = re.exec(String(val || ''));
+      return m ? m[0].replace(re, replacement) : '';
+    }
+    const re = new RegExp(pattern, 'g');
     return String(val || '').replace(re, replacement);
   } catch {
     return val;
@@ -685,6 +692,20 @@ function matchesSimpleSelector(node, sel) {
   const containsChecks = [];
   s = s.replace(/:contains\((['"]?)([^)'"]*)\1\)/gi, (_, __, txt) => {
     if (txt) containsChecks.push(txt);
+    return '';
+  });
+  const containsOwnChecks = [];
+  s = s.replace(/:containsOwn\((['"]?)([^)'"]*)\1\)/gi, (_, __, txt) => {
+    if (txt) containsOwnChecks.push(txt);
+    return '';
+  });
+  const posChecks = [];
+  s = s.replace(/:(eq|lt|gt|nth-child|nth-of-type)\(\s*(\d+)\s*\)/gi, (_, fn, num) => {
+    posChecks.push({ fn: fn.toLowerCase(), n: Number(num) });
+    return '';
+  });
+  s = s.replace(/:(first-child|last-child)(?![a-z-])/gi, (_, fn) => {
+    posChecks.push({ fn: fn.toLowerCase(), n: 0 });
     return '';
   });
   // 提取属性匹配 [k=v] / [k]
@@ -718,6 +739,25 @@ function matchesSimpleSelector(node, sel) {
   }
   for (const sub of containsChecks) {
     if (!node.text().includes(sub)) return false;
+  }
+  for (const sub of containsOwnChecks) {
+    if (!node.ownText().includes(sub)) return false;
+  }
+  if (posChecks.length) {
+    const sibs = node.parent ? node.parent.elements() : [node];
+    const sibIdx = sibs.indexOf(node);
+    for (const pc of posChecks) {
+      if (pc.fn === 'eq' && sibIdx !== pc.n) return false;
+      if (pc.fn === 'lt' && !(sibIdx < pc.n)) return false;
+      if (pc.fn === 'gt' && !(sibIdx > pc.n)) return false;
+      if (pc.fn === 'nth-child' && sibIdx + 1 !== pc.n) return false;
+      if (pc.fn === 'first-child' && sibIdx !== 0) return false;
+      if (pc.fn === 'last-child' && sibIdx !== sibs.length - 1) return false;
+      if (pc.fn === 'nth-of-type') {
+        const sameTag = sibs.filter((x) => x.tag === node.tag);
+        if (sameTag.indexOf(node) + 1 !== pc.n) return false;
+      }
+    }
   }
   for (const neg of negChecks) {
     const subs = neg.split(',').map((x) => x.trim()).filter(Boolean);
@@ -1001,7 +1041,24 @@ function selectElementsStep(nodes, step) {
     }
   }
 
-  // 转换 Jsoup 前缀：class.xxx / id.xxx / tag.xxx
+  // 转换 Jsoup 前缀：class.xxx / id.xxx / tag.xxx / text.xxx（匹配自身文本包含）
+  if (s.startsWith('text.')) {
+    const needle = s.slice(5).trim();
+    const matched = [];
+    const seen = new Set();
+    if (needle) {
+      for (const r of nodes) {
+        const pool = r.tag === '#root' ? r.descendants() : [r, ...r.descendants()];
+        for (const el of pool) {
+          if (!seen.has(el) && el.tag !== '#text' && el.tag !== '#root' && el.ownText().includes(needle)) {
+            seen.add(el);
+            matched.push(el);
+          }
+        }
+      }
+    }
+    return indexSpec ? applyIndexFilter(matched, indexSpec) : matched;
+  }
   let css = s;
   if (s.startsWith('class.')) {
     css = s.slice(6).trim().split(/\s+/).filter(Boolean).map((c) => '.' + c).join('');
@@ -1342,7 +1399,7 @@ function extractValueFromNodes(nodes, prop) {
 
 function evalSingleRuleString(ctx, rule, rt) {
   const { expr, regexSpec } = splitRuleAndRegex(rule);
-  if (!expr) return '';
+  if (!expr) return regexSpec ? applyRegexSuffix(textFromCtx(ctx), regexSpec).trim() : '';
   let val = '';
   if (expr.includes('{{') && expr.includes('}}')) {
     val = expr.replace(/\{\{([^}]+)\}\}/g, (_, inner) => {
@@ -2128,12 +2185,25 @@ function evalUrlCandidates(ctx, rawRule, rt) {
   const segs = splitRuleSegments(s);
   if (segs.some((seg) => seg.type === 'js') || s.includes('{{')) {
     const single = safeEvalStr(ctx, s, rt);
-    return single ? single.split(/\r?\n/).map((x) => x.trim()).filter(Boolean) : [];
+    if (!single) return [];
+    if (single.startsWith('[')) {
+      try {
+        const arr = JSON.parse(single);
+        if (Array.isArray(arr)) return arr.map((x) => String(x || '').trim()).filter(Boolean);
+      } catch { /* fall through */ }
+    }
+    return single.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
   }
   const out = [];
   for (const branch of s.split('||')) {
     const { expr, regexSpec } = splitRuleAndRegex(branch.trim());
-    if (!expr) continue;
+    if (!expr) {
+      if (regexSpec) {
+        const v = applyRegexSuffix(textFromCtx(ctx), regexSpec).trim();
+        if (v) { out.push(v); break; }
+      }
+      continue;
+    }
     let items = [];
     if (isXPathExpr(expr)) {
       const xp = evalXPath([ctx.node], expr);
@@ -2263,12 +2333,31 @@ async function fetchLegadoToc(site, bookUrl, encodeGbk, opts = {}) {
   return { meta, chapters, tocUrl: tocPage.url };
 }
 
-function cleanChapterParagraphs(rawText, rc) {
+function cleanChapterParagraphs(rawText, rc, ctx, rt) {
   let text = String(rawText || '');
   if (rc && rc.replaceRegex) {
-    for (const line of String(rc.replaceRegex).split('\n')) {
-      const spec = line.trim().replace(/^##/, '');
-      if (spec) text = applyRegexSuffix(text, spec);
+    const rawRep = String(rc.replaceRegex);
+    const segs = splitRuleSegments(rawRep);
+    const hasJs = segs.some((seg) => seg.type === 'js');
+    if (hasJs) {
+      for (const seg of segs) {
+        if (seg.type === 'rule') {
+          for (const line of seg.code.split('\n')) {
+            const spec = line.trim().replace(/^##/, '');
+            if (spec) text = applyRegexSuffix(text, spec);
+          }
+        } else if (rt && rt.allowScripts) {
+          try {
+            const out = execLegadoJs(seg.code, ctx || makeDocCtx({ text, url: '', contentType: '' }), rt, text);
+            if (typeof out === 'string') text = out;
+          } catch { /* ignore failing replaceRegex script */ }
+        }
+      }
+    } else {
+      for (const line of rawRep.split('\n')) {
+        const spec = line.trim().replace(/^##/, '');
+        if (spec) text = applyRegexSuffix(text, spec);
+      }
     }
   }
   text = htmlContentToText(text);
@@ -2308,15 +2397,21 @@ async function fetchLegadoChapter(site, chapterUrl, encodeGbk, opts = {}) {
       if (initVal) ctx = makeDocCtx({ text: initVal, url: page.url, contentType: '' });
     }
     const raw = evalString(ctx, rc.content, rt);
-    pageParts.push(...cleanChapterParagraphs(raw, rc));
+    pageParts.push(...cleanChapterParagraphs(raw, rc, ctx, rt));
 
     if (!rc.nextContentUrl) break;
-    const nextRaw = safeEvalStr(ctx, rc.nextContentUrl, rt);
-    if (!nextRaw || nextRaw === '#' || /^javascript:/i.test(nextRaw)) break;
-    const nextReq = resolveUrlMaybeSpec(nextRaw, page.url, rt.encodeGbk, rt, headers);
-    if (!nextReq.url || seenUrls.has(nextReq.url) || (bookPageUrl && nextReq.url === bookPageUrl) || (nextChapterUrl && nextReq.url === nextChapterUrl)) {
+    const candidates = evalUrlCandidates(ctx, rc.nextContentUrl, rt);
+    let nextReq = null;
+    for (const cand of candidates) {
+      if (!cand || cand === '#' || /^javascript:/i.test(cand)) continue;
+      const spec = resolveUrlMaybeSpec(cand, page.url, rt.encodeGbk, rt, headers);
+      if (!spec.url || seenUrls.has(spec.url) || (bookPageUrl && spec.url === bookPageUrl) || (nextChapterUrl && spec.url === nextChapterUrl)) {
+        continue;
+      }
+      nextReq = spec;
       break;
     }
+    if (!nextReq) break;
     curReq = nextReq;
     await new Promise((r) => setTimeout(r, 40));
   }

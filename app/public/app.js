@@ -1168,22 +1168,20 @@ function renderDiscoverList() {
     const shownTags = dedupPickTags(it, 2);
 
     return `<li class="pick-card" data-idx="${idx}">
-      <div class="pick-top" data-dact="preview" data-idx="${idx}">
-        ${coverHtml(it, '', fmt)}
-        <div class="pick-meta">
-          <div class="pick-title">${esc(it.title)}</div>
-          <div class="pick-author">${esc(authorLine)}${it.ratingText ? ` <span class="pick-rating">★ ${esc(it.ratingText)}</span>` : ''}</div>
-          <div class="pick-tags">
-            <span class="badge">${esc(it.sourceName)}</span>
-            ${shownTags.map((t) => `<span class="badge">${esc(t)}</span>`).join('')}
-          </div>
+      <div class="pick-cover-wrap" data-dact="preview" data-idx="${idx}">${coverHtml(it, '', fmt)}</div>
+      <div class="pick-body">
+        <div class="pick-head">
+          <div class="pick-title" data-dact="preview" data-idx="${idx}" title="${esc(it.title)}">${esc(it.title)}</div>
+          <div class="pick-head-act">${mainBtn}</div>
         </div>
-      </div>
-      ${it.summary ? `<div class="pick-summary" data-dact="preview" data-idx="${idx}">${esc(it.summary)}</div>` : ''}
-      <div class="pick-actions">
-        ${mainBtn}
-        <span class="spacer"></span>
-        ${it.url ? `<button class="icon-btn sm" data-dact="open-ext" data-url="${esc(it.url)}" title="原页">${IC.ext}</button>` : ''}
+        <div class="pick-author">${esc(authorLine)}${it.ratingText ? ` <span class="pick-rating">★ ${esc(it.ratingText)}</span>` : ''}</div>
+        ${it.summary ? `<div class="pick-summary" data-dact="preview" data-idx="${idx}">${esc(it.summary)}</div>` : ''}
+        <div class="pick-foot">
+          <span class="badge">${esc(it.sourceName)}</span>
+          ${shownTags.map((t) => `<span class="badge">${esc(t)}</span>`).join('')}
+          <span class="spacer"></span>
+          ${it.url ? `<button class="icon-btn sm" data-dact="open-ext" data-url="${esc(it.url)}" title="原页">${IC.ext}</button>` : ''}
+        </div>
       </div>
     </li>`;
   }).join('');

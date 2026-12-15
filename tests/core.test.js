@@ -2413,3 +2413,93 @@ test('Legado 受限书源过滤：webView、验证码、登录墙与付费墙在
     mockSrv.close();
   }
 });
+
+test('Legado 分页选择器：text.下一页、:eq(2)、### 仅首匹配提取与 @js replaceRegex', async () => {
+  const http = require('http');
+  const legado = require('../app/lib/legado');
+  const mockSrv = http.createServer((mreq, mres) => {
+    const u = new URL(mreq.url, 'http://127.0.0.1');
+    mres.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    if (u.pathname === '/c/1') {
+      mres.end(`<div class="top"><a href="/c/1_2">下一页</a></div>
+        <div class="con"><p>「第一段」</p></div>
+        <div class="prenext"><span><a href="/b">上一章</a></span><span><a href="/b">目录</a></span><span><a href="/c/1_2">下一页</a></span></div>`);
+    } else if (u.pathname === '/c/1_2') {
+      mres.end(`<div class="con"><p>「第二段」</p></div>
+        <div class="prenext"><span><a href="/c/1">上一页</a></span><span><a href="/b">目录</a></span><span><a href="/c/1_3">下一页</a></span></div>`);
+    } else if (u.pathname === '/c/1_3') {
+      mres.end(`<div class="con"><p>「第三段」</p></div>
+        <div class="prenext"><span><a href="/c/1_2">上一页</a></span><span><a href="/b">目录</a></span><span><a href="/c/1_4">下一页</a></span></div>`);
+    } else if (u.pathname === '/c/1_4') {
+      mres.end(`<div class="con"><p>「第四段」(本章完)</p></div>
+        <div class="prenext"><span><a href="/c/1_3">上一页</a></span><span><a href="/b">目录</a></span><span><a href="/c/2">下一章</a></span></div>`);
+    } else if (u.pathname === '/r/1') {
+      mres.end('<div class="con"><p>正则第一页</p></div><script>var url_next="/r/1_2";</script>');
+    } else if (u.pathname === '/r/1_2') {
+      mres.end('<div class="con"><p>正则第二页</p></div><script>var url_next="/r/2";</script>');
+    } else {
+      mres.end('ok');
+    }
+  });
+  await new Promise((r) => mockSrv.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${mockSrv.address().port}`;
+  try {
+    // 1. text.下一页@href（含顶部/底部重复按钮）+ @js replaceRegex
+    const sText = {
+      driver: 'legado',
+      homeUrl: baseUrl,
+      rule: {
+        bookSourceUrl: baseUrl,
+        ruleContent: {
+          content: '.con@html',
+          nextContentUrl: 'text.下一页@href',
+          replaceRegex: '##\\(本章完\\)\n@js:result.replace(/「/g,"“").replace(/」/g,"”")',
+        },
+      },
+    };
+    const out1 = await legado.fetchLegadoChapter(sText, `${baseUrl}/c/1`, encodeURIComponent, {
+      allowScripts: true,
+      book: { bookUrl: `${baseUrl}/b` },
+      nextChapterUrl: `${baseUrl}/c/2`,
+    });
+    assert.strictEqual(out1, '“第一段”\n\n“第二段”\n\n“第三段”\n\n“第四段”');
+
+    // 2. @css:.prenext span:eq(2) a@href（第4页为下一章，应自动停在 nextChapterUrl 前）
+    const sEq = {
+      driver: 'legado',
+      homeUrl: baseUrl,
+      rule: {
+        bookSourceUrl: baseUrl,
+        ruleContent: {
+          content: '@css:.con p@text',
+          nextContentUrl: '@css:.prenext span:eq(2) a@href',
+        },
+      },
+    };
+    const out2 = await legado.fetchLegadoChapter(sEq, `${baseUrl}/c/1`, encodeURIComponent, {
+      book: { bookUrl: `${baseUrl}/b` },
+      nextChapterUrl: `${baseUrl}/c/2`,
+    });
+    assert.strictEqual(out2, '「第一段」\n\n「第二段」\n\n「第三段」\n\n「第四段」(本章完)');
+
+    // 3. 纯正则 ### 提取首匹配（##var url_next="([^"]*)"##$1###）
+    const sRe = {
+      driver: 'legado',
+      homeUrl: baseUrl,
+      rule: {
+        bookSourceUrl: baseUrl,
+        ruleContent: {
+          content: '.con@html',
+          nextContentUrl: '##var url_next="([^"]*)"##$1###',
+        },
+      },
+    };
+    const out3 = await legado.fetchLegadoChapter(sRe, `${baseUrl}/r/1`, encodeURIComponent, {
+      book: { bookUrl: `${baseUrl}/b` },
+      nextChapterUrl: `${baseUrl}/r/2`,
+    });
+    assert.strictEqual(out3, '正则第一页\n\n正则第二页');
+  } finally {
+    mockSrv.close();
+  }
+});
