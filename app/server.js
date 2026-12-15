@@ -1290,6 +1290,23 @@ function createApp(opts = {}) {
       return { library: await scanPayload() };
     },
 
+    'POST /api/sites/delete-many': async ({ body }) => {
+      const res = getLib().deleteSites(body && body.ids);
+      return { removed: res.removed, library: await scanPayload() };
+    },
+
+    'POST /api/sites/check': async ({ body }) => {
+      const all = getLib().listSites();
+      const ids = Array.isArray(body && body.siteIds) ? new Set(body.siteIds.map((x) => str(x)).filter(Boolean)) : null;
+      const targets = (ids ? all.filter((s) => ids.has(s.id)) : all).slice(0, 20);
+      const results = await sources.probeSites(targets, {
+        ...scriptOpts(),
+        query: str(body && body.query),
+        timeoutMs: Number(body && body.timeoutMs) || 7500,
+      });
+      return { results };
+    },
+
     'POST /api/sites/presets': async () => {
       const res = getLib().importPresetSites();
       return { added: res.added, upgraded: res.upgraded, library: await scanPayload() };

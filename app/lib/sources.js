@@ -491,7 +491,10 @@ async function searchSites(sites, query, siteId, opts = {}) {
   }
   const MAX_MULTI = 12;
   const truncatedCount = !siteId && pool.length > MAX_MULTI ? pool.length - MAX_MULTI : 0;
-  const active = truncatedCount ? pool.slice(0, MAX_MULTI) : pool;
+  const orderedPool = !siteId
+    ? [...pool].sort((a, b) => ((a.hasScript ? 1 : 0) - (b.hasScript ? 1 : 0)))
+    : pool;
+  const active = truncatedCount ? orderedPool.slice(0, MAX_MULTI) : orderedPool;
 
   const settled = new Array(active.length);
   let cursor = 0;
@@ -526,6 +529,84 @@ async function searchSites(sites, query, siteId, opts = {}) {
     statuses.push({ id: '_more', name: `另有 ${truncatedCount} 个书源未参与全搜`, ok: true, count: 0 });
   }
   return { results, statuses };
+}
+
+/** 探测单个书源是否实际可用且能返回书目（用于书源管理一键测活与清理无效源） */
+async function probeSite(site, opts = {}) {
+  const started = Date.now();
+  const base = { id: site && site.id, name: site && site.name, driver: site && site.driver };
+  if (!site || !site.driver || site.driver === 'link') {
+    return { ...base, ok: true, skipped: true, count: 0, ms: 0, reason: '外链导航跳过测活' };
+  }
+  if (site.driver === 'legado') {
+    const gates = legado.detectSourceGates(site);
+    if (gates.length) {
+      return { ...base, ok: false, count: 0, ms: 0, gates, reason: gates.map((g) => legado.GATE_REASONS[g]).join('；') };
+    }
+    if (site.hasScript && !opts.allowScripts) {
+      return { ...base, ok: false, count: 0, ms: 0, reason: '脚本开关未开启' };
+    }
+  }
+  const timeoutMs = Number(opts.timeoutMs) > 0 ? Math.max(2500, Math.min(15000, Number(opts.timeoutMs))) : 7500;
+  const query = str(opts.query) || '天';
+  const probeOpts = {
+    ...opts,
+    timeoutMs,
+    ...(typeof opts.getSourceState === 'function' ? { sourceState: opts.getSourceState(site) } : {}),
+    onSourceStateChange: null,
+  };
+  let lastErr = '';
+  try {
+    if (site.driver === 'legado' && site.rule && site.rule.exploreUrl) {
+      try {
+        const cats = legado.parseLegadoExploreCategories(site, encodeGbkPercent, probeOpts);
+        const first = cats.find((c) => !c.isGroup && c.url);
+        if (first) {
+          const ex = await legado.fetchLegadoExplore(site, first.url, 1, encodeGbkPercent, probeOpts);
+          if (ex && Array.isArray(ex.results) && ex.results.length > 0) {
+            return { ...base, ok: true, count: ex.results.length, via: 'explore', ms: Date.now() - started };
+          }
+        }
+      } catch (e) {
+        lastErr = e.message || String(e);
+      }
+    }
+    if (canDirectSearch(site)) {
+      try {
+        const list = await queryOneSite(site, query, probeOpts);
+        if (Array.isArray(list) && list.length > 0) {
+          return { ...base, ok: true, count: list.length, via: 'search', ms: Date.now() - started };
+        }
+      } catch (e) {
+        lastErr = e.message || String(e);
+      }
+    }
+  } catch (e) {
+    lastErr = e.message || String(e);
+  }
+  return {
+    ...base,
+    ok: false,
+    empty: !lastErr,
+    count: 0,
+    ms: Date.now() - started,
+    reason: lastErr ? lastErr.slice(0, 80) : '返回 0 本（无内容或规则失效）',
+  };
+}
+
+/** 并发探测一批书源（受控并发 4） */
+async function probeSites(sites, opts = {}) {
+  const list = Array.isArray(sites) ? sites : [];
+  const results = new Array(list.length);
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < list.length) {
+      const i = cursor++;
+      results[i] = await probeSite(list[i], opts);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, list.length) }, worker));
+  return results;
 }
 
 /** 从远程 HTTP/HTTPS URL 拉取书源 JSON 原文（自动支持系统代理，绝不执行脚本） */
@@ -676,6 +757,8 @@ module.exports = {
   canDirectSearch,
   canBrowse,
   searchSites,
+  probeSite,
+  probeSites,
   downloadEbook,
   fetchJsonText,
   fetchCoverImage,

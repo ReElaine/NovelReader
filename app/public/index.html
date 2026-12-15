@@ -151,35 +151,33 @@
       <div class="sites-wrap">
         <div class="sites-inner">
           <div class="sites-header">
-            <div>
-              <h1>站内挑书</h1>
-              <p class="muted">直接在软件内搜索或逛推荐分类，看中一键加入书架；回到书架即可在线阅读或下载 TXT。</p>
-            </div>
+            <h1>挑书</h1>
             <div class="sites-head-actions">
               <div id="siteModeTabs" class="segmented sm">
                 <button type="button" data-smode="discover" class="active">挑书</button>
-                <button type="button" data-smode="manage">书源管理 <span id="siteCountBadge" class="muted"></span></button>
+                <button type="button" data-smode="manage">书源 <span id="siteCountBadge" class="muted"></span></button>
               </div>
             </div>
           </div>
 
           <!-- 子模式 A：站内挑书（默认） -->
           <div id="discoverPane">
-            <form id="discoverForm" class="site-search-bar">
+            <form id="discoverForm" class="discover-bar">
               <div class="search-wrap">
                 <svg class="ic search-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                   <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
                 </svg>
-                <input id="siteQuery" type="search" placeholder="输入书名、作者或关键词站内搜书；留空可逛推荐 / 分类 / 排行或 OPDS 书单…">
+                <input id="siteQuery" type="search" placeholder="搜索书名或作者…">
               </div>
-              <button type="submit" id="discoverSearchBtn" class="btn primary">站内搜书</button>
-              <button type="button" id="discoverBrowseBtn" class="btn">推荐 / 逛书单</button>
+              <select id="discoverSourceSelect" class="discover-src-select hidden" aria-label="选择书源"></select>
+              <button type="button" id="discoverBrowseBtn" class="btn ghost">逛逛</button>
+              <button type="submit" id="discoverSearchBtn" class="btn primary">搜索</button>
             </form>
 
             <div id="discoverSourceBar" class="source-chip-bar"></div>
             <div id="discoverExploreBar" class="explore-bar hidden"></div>
-            <div id="discoverStatuses" class="discover-statuses"></div>
-            <div id="discoverFilterBar" class="discover-filter-bar hidden"></div>
+            <div id="discoverMetaBar" class="discover-meta-bar hidden"></div>
+            <div id="discoverStatuses" class="discover-statuses hidden"></div>
             <ul id="discoverList" class="discover-grid"></ul>
             <div id="discoverPager" class="discover-pager hidden"></div>
           </div>
@@ -189,20 +187,23 @@
             <div class="site-search-bar">
               <div id="siteKindGroup" class="pill-group" role="tablist" aria-label="站点类型筛选">
                 <button class="pill active" data-kind="all">全部</button>
-                <button class="pill" data-kind="正版原站">正版原站</button>
-                <button class="pill" data-kind="电子书库">电子书库</button>
+                <button class="pill" data-kind="正版原站">正版</button>
+                <button class="pill" data-kind="电子书库">电子书</button>
                 <button class="pill" data-kind="资源站">资源站</button>
-                <button class="pill" data-kind="书评社区">书评社区</button>
+                <button class="pill" data-kind="书评社区">书评</button>
               </div>
-              <input id="siteManageSearch" type="search" class="site-manage-search" placeholder="筛选书源名称 / 分组…">
+              <input id="siteManageSearch" type="search" class="site-manage-search" placeholder="筛选书源…">
               <div class="spacer"></div>
-              <button id="importSitesJsonBtn" class="btn sm">导入书源 (链接 / JSON)</button>
+              <button id="checkSitesBtn" class="btn sm" title="逐个探测书源是否能返回书目">检测可用性</button>
+              <button id="pruneSitesBtn" class="btn ghost sm hidden" title="一键移除已失效、空结果或被过滤的书源">清理无效</button>
+              <button id="importSitesJsonBtn" class="btn sm">导入书源</button>
               <button id="clearSitesBtn" class="btn ghost sm" title="清空已配置书源">清空</button>
               <button id="newSiteBtn" class="btn primary sm">
                 <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
-                <span>添加书源</span>
+                <span>添加</span>
               </button>
             </div>
+            <div id="siteCheckBar" class="site-check-bar hidden"></div>
             <ul id="siteList" class="site-grid"></ul>
           </div>
         </div>

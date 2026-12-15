@@ -86,7 +86,8 @@ const S = {
   lib: null, books: [], findings: [], sites: [], progress: {}, git: null,
   view: 'library', selBook: null, selFind: null, tag: null, filter: 'all', siteKind: 'all',
   siteMode: 'discover', discoverSiteId: '', discoverLoading: false, discoverResults: [], discoverStatuses: [], discoverTouched: false,
-  discoverFilter: 'all', discoverQueryFilter: '', discoverSort: 'default', siteManageQuery: '',
+  discoverFilter: 'all', discoverSort: 'default', discoverStatusOpen: false, siteManageQuery: '',
+  siteChecks: {}, siteChecking: false, siteCheckStop: false, siteCheckMsg: '',
   exploreCats: {}, exploreActive: null, exploreExpanded: false, exploreFilter: '',
   newKeys: new Set(), knownKeys: null,
   reader: null, prompt: {},
@@ -103,8 +104,10 @@ const DRIVER_LABELS = {
   html: '自定义 HTML',
   link: '外链导航',
 };
-const GATE_LABELS = { webView: 'webView', captcha: '验证码', login: '登录墙', paywall: '付费墙' };
+const GATE_LABELS = { webView: 'webView', captcha: '验证码', login: '登录墙', paywall: '付费墙', nonNovel: '非小说', dead: '已失效', jvm: '不兼容' };
 const isGatedSite = (s) => !!(s && Array.isArray(s.gates) && s.gates.length);
+const isBadCheckedSite = (s) => !!(s && S.siteChecks[s.id] && !S.siteChecks[s.id].ok && !S.siteChecks[s.id].skipped);
+const isUsableSite = (s) => isDirectSite(s) && !isGatedSite(s) && !isBadCheckedSite(s);
 const isDirectSite = (s) => !!(s && s.driver && s.driver !== 'link');
 const hasExplore = (s) => !!(s && s.driver === 'legado' && s.rule && s.rule.exploreUrl);
 const isExploreOnlySite = (s) => !!(s && s.driver === 'legado' && hasExplore(s) && !s.searchUrl);
@@ -558,8 +561,8 @@ function showUpdateModal() {
 
 function resetDiscoverFilters() {
   S.discoverFilter = 'all';
-  S.discoverQueryFilter = '';
   S.discoverSort = 'default';
+  S.discoverStatusOpen = false;
 }
 
 function resetDiscover() {
@@ -568,6 +571,8 @@ function resetDiscover() {
   S.discoverStatuses = [];
   S.discoverTouched = false;
   S.discoverLoading = false;
+  S.siteChecks = {};
+  S.siteCheckMsg = '';
   resetDiscoverFilters();
   S.exploreCats = {};
   S.exploreActive = null;
@@ -893,17 +898,15 @@ function setSiteMode(mode) {
 
 function renderExploreChipsHtml(site, cats) {
   const q = String(S.exploreFilter || '').trim().toLowerCase();
-  const LIMIT = 28;
+  const isExpanded = !!S.exploreExpanded || !!q;
   const filtered = q
     ? cats.filter((c) => !c.isGroup && String(c.title || '').toLowerCase().includes(q))
-    : cats;
-  const isExpanded = !!S.exploreExpanded || !!q;
-  const shown = isExpanded ? filtered : filtered.slice(0, LIMIT);
+    : (isExpanded ? cats : cats.filter((c) => !c.isGroup).slice(0, 14));
   const activeUrl = S.exploreActive && S.exploreActive.siteId === site.id ? S.exploreActive.url : '';
-  if (!shown.length) {
-    return '<span class="muted" style="font-size:12px">没有匹配的频道</span>';
+  if (!filtered.length) {
+    return '<span class="muted" style="font-size:12px">无匹配频道</span>';
   }
-  return shown.map((c) => c.isGroup
+  return filtered.map((c) => c.isGroup
     ? `<span class="explore-group">${esc(c.title)}</span>`
     : `<button type="button" class="explore-chip ${activeUrl === c.url ? 'active' : ''}" data-ex-url="${esc(c.url)}" data-ex-title="${esc(c.title)}">${esc(c.title)}</button>`
   ).join('');
@@ -917,59 +920,74 @@ function updateExploreChipsOnly() {
   if (!site || !entry || !wrap) return;
   const cats = entry.categories || [];
   const q = String(S.exploreFilter || '').trim();
-  const hasGroups = !q && cats.some((c) => c.isGroup);
-  wrap.classList.toggle('expanded', !!S.exploreExpanded || !!q);
-  wrap.classList.toggle('has-groups', hasGroups);
+  const isExpanded = !!S.exploreExpanded || !!q;
+  wrap.classList.toggle('expanded', isExpanded);
+  wrap.classList.toggle('has-groups', isExpanded && !q && cats.some((c) => c.isGroup));
   wrap.innerHTML = renderExploreChipsHtml(site, cats);
-  const toggleBtn = $('[data-ex-toggle]', bar);
-  if (toggleBtn) toggleBtn.classList.toggle('hidden', !!q);
 }
 
 function renderExploreBar() {
   const bar = $('#discoverExploreBar');
   const site = S.discoverSiteId ? S.sites.find((s) => s.id === S.discoverSiteId) : null;
-  if (!S.lib || !site || !hasExplore(site)) {
+  if (!S.lib || !site || !hasExplore(site) || isGatedSite(site)) {
     bar.classList.add('hidden');
+    bar.classList.remove('is-open');
     bar.innerHTML = '';
     return;
   }
   bar.classList.remove('hidden');
   const varsBtn = hasSourceVarsUi(site)
-    ? '<button type="button" class="btn ghost sm" data-ex-vars="1" title="配置该书源的筛选选项、变量或请求头（仅存本机）">源筛选 / 变量</button>'
+    ? '<button type="button" class="btn ghost sm" data-ex-vars="1" title="源筛选 / 变量（仅存本机）">筛选</button>'
     : '';
   const entry = S.exploreCats[site.id];
   if (!entry || entry.loading) {
-    bar.innerHTML = `<div class="explore-bar-head"><div><strong>${esc(site.name)} · 推荐 / 分类 / 排行</strong> <span class="muted">正在解析频道…</span></div><div class="explore-bar-actions">${varsBtn}</div></div>`;
+    bar.classList.remove('is-open');
+    bar.innerHTML = `<div class="explore-row"><span class="muted" style="font-size:12px">加载频道…</span>${varsBtn}</div>`;
     return;
   }
   if (entry.error) {
-    bar.innerHTML = `<div class="explore-bar-head"><div><strong>${esc(site.name)} · 推荐 / 分类 / 排行</strong> <span class="badge warn">${esc(entry.error)}</span></div><div class="explore-bar-actions">${varsBtn}</div></div>`;
+    bar.classList.remove('is-open');
+    bar.innerHTML = `<div class="explore-row"><span class="muted" style="font-size:12px">${esc(entry.error)}</span>${varsBtn}</div>`;
     return;
   }
   const cats = entry.categories || [];
-  if (!cats.length) {
+  const channelCount = cats.filter((c) => !c.isGroup).length;
+  if (!channelCount) {
     if (varsBtn) {
-      bar.innerHTML = `<div class="explore-bar-head"><div><strong>${esc(site.name)}</strong> <span class="muted">未解析出分类频道</span></div><div class="explore-bar-actions">${varsBtn}</div></div>`;
+      bar.classList.remove('is-open');
+      bar.innerHTML = `<div class="explore-row">${varsBtn}</div>`;
     } else {
       bar.classList.add('hidden');
+      bar.classList.remove('is-open');
       bar.innerHTML = '';
     }
     return;
   }
-  const LIMIT = 28;
-  const channelCount = cats.filter((c) => !c.isGroup).length;
   const q = String(S.exploreFilter || '').trim();
+  const isExpanded = !!S.exploreExpanded || !!q;
+  bar.classList.toggle('is-open', isExpanded);
+  if (!isExpanded) {
+    bar.innerHTML = `
+      <div class="explore-row">
+        <div class="explore-chips" data-ex-chips="1">${renderExploreChipsHtml(site, cats)}</div>
+        <div class="explore-bar-actions">
+          ${channelCount > 14 ? `<button type="button" class="btn ghost sm" data-ex-toggle="1">全部 (${channelCount})</button>` : ''}
+          ${varsBtn}
+        </div>
+      </div>`;
+    return;
+  }
   const hasGroups = !q && cats.some((c) => c.isGroup);
   bar.innerHTML = `
     <div class="explore-bar-head">
-      <div><strong>${esc(site.name)}</strong> <span class="muted">推荐 · 分类 · 排行（${channelCount} 个频道）</span></div>
+      <span class="muted">${esc(site.name)} · ${channelCount} 个频道</span>
       <div class="explore-bar-actions">
-        ${cats.length > 24 ? `<input type="search" class="explore-filter-input" data-ex-filter="1" value="${esc(S.exploreFilter)}" placeholder="筛选频道…">` : ''}
+        ${channelCount > 24 ? `<input type="search" class="explore-filter-input" data-ex-filter="1" value="${esc(S.exploreFilter)}" placeholder="搜频道…">` : ''}
         ${varsBtn}
-        ${cats.length > LIMIT ? `<button type="button" class="btn ghost sm${q ? ' hidden' : ''}" data-ex-toggle="1">${S.exploreExpanded ? '收起' : `展开全部 (${channelCount})`}</button>` : ''}
+        <button type="button" class="btn ghost sm" data-ex-toggle="1">收起</button>
       </div>
     </div>
-    <div class="explore-chips${S.exploreExpanded || q ? ' expanded' : ''}${hasGroups ? ' has-groups' : ''}" data-ex-chips="1">
+    <div class="explore-chips expanded${hasGroups ? ' has-groups' : ''}" data-ex-chips="1">
       ${renderExploreChipsHtml(site, cats)}
     </div>`;
 }
@@ -1004,10 +1022,12 @@ async function runExplore(siteId, url, title, pageNum = 1) {
     const data = await api('/api/discover/explore?' + params.toString());
     S.discoverResults = data.results || [];
     S.exploreActive = { siteId, url, title, page: data.page || pageNum, hasMore: !!data.hasMore };
-    S.discoverStatuses = [{ id: siteId, name: `${data.siteName} · ${title} (第 ${data.page || pageNum} 页)`, ok: true, count: S.discoverResults.length }];
+    S.discoverStatuses = [{ id: siteId, name: `${data.siteName} · ${title}`, ok: true, count: S.discoverResults.length }];
+    return S.discoverResults;
   } catch (e) {
     S.discoverResults = [];
-    S.discoverStatuses = [{ id: siteId, name: title || '频道加载失败', ok: false, count: 0, error: e.message }];
+    S.discoverStatuses = [{ id: siteId, name: title || '加载失败', ok: false, count: 0, error: e.message }];
+    return [];
   } finally {
     S.discoverLoading = false;
     renderDiscover();
@@ -1035,7 +1055,6 @@ function dedupPickTags(it, limit = 5) {
 
 function getFilteredDiscoverEntries() {
   const f = S.discoverFilter || 'all';
-  const q = String(S.discoverQueryFilter || '').trim().toLowerCase();
   const entries = [];
   for (let i = 0; i < S.discoverResults.length; i++) {
     const it = S.discoverResults[i];
@@ -1047,10 +1066,6 @@ function getFilteredDiscoverEntries() {
     if (f === 'rated' && !(Number.isFinite(Number(it.rating)) && it.rating !== null && it.rating !== '')) continue;
     if (f === 'read' && !it.canPullChapters) continue;
     if (f === 'dl' && !dls.length) continue;
-    if (q) {
-      const hay = `${it.title || ''} ${it.author || ''} ${it.sourceName || ''} ${tags.join(' ')}`.toLowerCase();
-      if (!hay.includes(q)) continue;
-    }
     entries.push({ it, origIdx: i });
   }
   if (S.discoverSort === 'rating') {
@@ -1065,49 +1080,73 @@ function getFilteredDiscoverEntries() {
   return entries;
 }
 
-function renderDiscoverFilterBar() {
-  const bar = $('#discoverFilterBar');
-  if (!S.lib || S.discoverLoading || !S.discoverResults.length) {
-    bar.classList.add('hidden');
-    bar.innerHTML = '';
+function renderDiscoverMetaBar(shownCount) {
+  const metaBar = $('#discoverMetaBar');
+  const statusEl = $('#discoverStatuses');
+  const realStatuses = (S.discoverStatuses || []).filter((st) => st.id !== '_more');
+  const badCount = realStatuses.filter((st) => !st.ok || (st.count === 0 && !st.note)).length;
+  const noteStatus = realStatuses.length === 1 && realStatuses[0].note ? realStatuses[0].note : '';
+  const hasResults = S.discoverResults.length > 0;
+  if (!S.lib || S.discoverLoading || (!hasResults && !realStatuses.length)) {
+    metaBar.classList.add('hidden');
+    statusEl.classList.add('hidden');
+    metaBar.innerHTML = '';
+    statusEl.innerHTML = '';
     return;
   }
-  bar.classList.remove('hidden');
-  const pills = [
-    ['all', '全部'],
-    ['done', '完结'],
-    ['serial', '连载'],
-    ['rated', '有评分'],
-    ['read', '可直读'],
-    ['dl', '有直链'],
-  ];
-  bar.innerHTML = `
-    <div class="pill-group sm">
-      ${pills.map(([k, label]) => `<button type="button" class="pill ${S.discoverFilter === k ? 'active' : ''}" data-dfilter="${k}">${label}</button>`).join('')}
+  const parts = [];
+  if (hasResults) {
+    parts.push(shownCount === S.discoverResults.length ? `共 ${shownCount} 本` : `显示 ${shownCount} / ${S.discoverResults.length} 本`);
+  } else if (noteStatus) {
+    parts.push(noteStatus);
+  }
+  if (badCount > 0 && !noteStatus) {
+    parts.push(`${badCount} 个源无结果或失败`);
+  }
+  const selSite = S.discoverSiteId ? S.sites.find((s) => s.id === S.discoverSiteId) : null;
+  const inlineVars = selSite && hasSourceVarsUi(selSite) && !hasExplore(selSite)
+    ? `<button type="button" class="link-btn" data-dvars="${esc(selSite.id)}">源筛选</button>`
+    : '';
+  metaBar.classList.remove('hidden');
+  metaBar.innerHTML = `
+    <div class="discover-meta-left">
+      <span>${esc(parts.join(' · ') || '暂无结果')}</span>
+      ${realStatuses.length > 1 || (realStatuses.length === 1 && !realStatuses[0].ok) ? `<button type="button" class="link-btn" data-dstat-toggle="1">${S.discoverStatusOpen ? '收起' : '详情'}</button>` : ''}
+      ${badCount > 0 ? '<button type="button" class="link-btn" data-dact="goto-check">检测并清理</button>' : ''}
+      ${inlineVars}
     </div>
-    <input type="search" class="discover-q-filter" data-dqfilter="1" value="${esc(S.discoverQueryFilter)}" placeholder="二次筛选书名 / 作者 / 标签…">
-    <select class="discover-sort-select" data-dsort="1" aria-label="排序方式">
-      <option value="default" ${S.discoverSort === 'default' ? 'selected' : ''}>默认排序</option>
-      <option value="rating" ${S.discoverSort === 'rating' ? 'selected' : ''}>评分从高到低</option>
-      <option value="words" ${S.discoverSort === 'words' ? 'selected' : ''}>字数从多到少</option>
-    </select>
-    <span class="muted" style="font-size:12px" data-dfilter-count="1"></span>`;
+    ${hasResults ? `<div class="discover-meta-right">
+      <select class="discover-mini-select" data-dfilter-sel="1" aria-label="筛选">
+        <option value="all" ${S.discoverFilter === 'all' ? 'selected' : ''}>全部</option>
+        <option value="done" ${S.discoverFilter === 'done' ? 'selected' : ''}>完结</option>
+        <option value="serial" ${S.discoverFilter === 'serial' ? 'selected' : ''}>连载</option>
+        <option value="rated" ${S.discoverFilter === 'rated' ? 'selected' : ''}>有评分</option>
+        <option value="read" ${S.discoverFilter === 'read' ? 'selected' : ''}>可直读</option>
+        <option value="dl" ${S.discoverFilter === 'dl' ? 'selected' : ''}>有直链</option>
+      </select>
+      <select class="discover-mini-select" data-dsort="1" aria-label="排序">
+        <option value="default" ${S.discoverSort === 'default' ? 'selected' : ''}>默认排序</option>
+        <option value="rating" ${S.discoverSort === 'rating' ? 'selected' : ''}>按评分</option>
+        <option value="words" ${S.discoverSort === 'words' ? 'selected' : ''}>按字数</option>
+      </select>
+    </div>` : ''}`;
+
+  statusEl.classList.toggle('hidden', !S.discoverStatusOpen);
+  statusEl.innerHTML = S.discoverStatusOpen ? S.discoverStatuses.map((st) =>
+    st.ok
+      ? `<span class="badge ${st.count ? 'ok' : ''}">${esc(st.name)}${st.note && !st.count ? ` · ${esc(st.note)}` : (st.id === '_more' ? '' : ` · ${st.count}`)}</span>`
+      : `<span class="badge warn" title="${esc(st.error || '')}">${esc(st.name)} · ${esc((st.error || '不可用').slice(0, 24))}</span>`
+  ).join('') : '';
 }
 
 function renderDiscoverList() {
   const listEl = $('#discoverList');
   const entries = getFilteredDiscoverEntries();
-  const cntEl = $('[data-dfilter-count]', $('#discoverFilterBar'));
-  if (cntEl) {
-    cntEl.textContent = entries.length === S.discoverResults.length
-      ? `${entries.length} 本`
-      : `显示 ${entries.length} / ${S.discoverResults.length} 本`;
-  }
+  renderDiscoverMetaBar(entries.length);
   if (!entries.length) {
     listEl.innerHTML = `<li class="empty-state">
-      <div class="empty-icon">${IC.search}</div>
       <h3>当前筛选条件下暂无结果</h3>
-      <p>试试切回「全部」或清空二次筛选关键词。</p>
+      <p>切回「全部」试试。</p>
     </li>`;
     return;
   }
@@ -1115,147 +1154,130 @@ function renderDiscoverList() {
     const dls = Array.isArray(it.downloads) ? it.downloads : [];
     const fmt = dls[0] ? dls[0].format.toUpperCase() : (it.canPullChapters ? '在线' : '原站');
     let mainBtn = '';
-    let secBtn = '';
     if (it.existingBookId) {
       if (it.existingHasFile || it.existingCanReadOnline) {
-        mainBtn = `<button class="btn primary sm" data-dact="read-book" data-bid="${esc(it.existingBookId)}">${IC.bookOpen}<span>去阅读</span></button>`;
-        secBtn = `<button class="btn ghost sm" data-dact="goto-book" data-bid="${esc(it.existingBookId)}">已在书架</button>`;
+        mainBtn = `<button class="btn primary sm" data-dact="read-book" data-bid="${esc(it.existingBookId)}">阅读</button>`;
       } else {
-        mainBtn = `<button class="btn sm" data-dact="goto-book" data-bid="${esc(it.existingBookId)}">${IC.check}<span>已在书架 · 查看</span></button>`;
+        mainBtn = `<button class="btn sm" data-dact="goto-book" data-bid="${esc(it.existingBookId)}">已在书架</button>`;
       }
     } else {
-      mainBtn = `<button class="btn primary sm" data-dact="pick" data-idx="${idx}">${IC.plus}<span>加入书架</span></button>`;
+      mainBtn = `<button class="btn sm" data-dact="pick" data-idx="${idx}">${IC.plus}<span>加入书架</span></button>`;
     }
 
-    const summaryHtml = it.summary
-      ? `<div class="pick-summary">${esc(it.summary)}</div>`
-      : (it.hasBookInfo ? '<div class="pick-summary empty" data-dact="preview" data-idx="' + idx + '" style="cursor:pointer">点击卡片加载封面与完整简介…</div>' : '');
     const authorLine = [it.author || '佚名', it.status, it.wordCount].filter(Boolean).join(' · ');
-    const lastChLine = [it.lastChapter ? `最新：${it.lastChapter}` : '', it.updatedAt].filter(Boolean).join(' · ');
-    const shownTags = dedupPickTags(it, 5);
+    const shownTags = dedupPickTags(it, 2);
 
     return `<li class="pick-card" data-idx="${idx}">
       <div class="pick-top" data-dact="preview" data-idx="${idx}">
         ${coverHtml(it, '', fmt)}
         <div class="pick-meta">
           <div class="pick-title">${esc(it.title)}</div>
-          <div class="pick-author">${esc(authorLine)}</div>
+          <div class="pick-author">${esc(authorLine)}${it.ratingText ? ` <span class="pick-rating">★ ${esc(it.ratingText)}</span>` : ''}</div>
           <div class="pick-tags">
-            ${it.ratingText ? `<span class="badge rating">★ ${esc(it.ratingText)}</span>` : ''}
-            ${it.popularity ? `<span class="badge hot">${esc(it.popularity)}</span>` : ''}
-            <span class="badge accent">${esc(it.sourceName)}</span>
-            ${it.canPullChapters ? '<span class="badge ok">可在线读</span>' : ''}
-            ${dls.map((d) => `<span class="badge ok">${esc(d.label || d.format.toUpperCase())}</span>`).join('')}
+            <span class="badge">${esc(it.sourceName)}</span>
             ${shownTags.map((t) => `<span class="badge">${esc(t)}</span>`).join('')}
           </div>
         </div>
       </div>
-      ${summaryHtml}
-      ${lastChLine ? `<div class="pick-lastch" title="${esc(lastChLine)}">${esc(lastChLine)}</div>` : ''}
+      ${it.summary ? `<div class="pick-summary" data-dact="preview" data-idx="${idx}">${esc(it.summary)}</div>` : ''}
       <div class="pick-actions">
         ${mainBtn}
-        ${secBtn}
         <span class="spacer"></span>
-        ${it.url ? `<button class="icon-btn sm" data-dact="open-ext" data-url="${esc(it.url)}" title="在浏览器查看原页">${IC.ext}</button>` : ''}
+        ${it.url ? `<button class="icon-btn sm" data-dact="open-ext" data-url="${esc(it.url)}" title="原页">${IC.ext}</button>` : ''}
       </div>
     </li>`;
   }).join('');
 }
 
 function renderDiscover() {
-  $('#siteCountBadge').textContent = S.lib ? `(${S.sites.length})` : '';
+  const usableCount = S.lib ? S.sites.filter(isUsableSite).length : 0;
+  $('#siteCountBadge').textContent = S.lib ? (usableCount === S.sites.length ? `${S.sites.length}` : `${usableCount}/${S.sites.length}`) : '';
   const chipBar = $('#discoverSourceBar');
-  const statusEl = $('#discoverStatuses');
-  const filterBar = $('#discoverFilterBar');
+  const srcSelect = $('#discoverSourceSelect');
   const listEl = $('#discoverList');
   const pagerEl = $('#discoverPager');
 
   if (!S.lib) {
     chipBar.innerHTML = '';
+    srcSelect.classList.add('hidden');
     $('#discoverExploreBar').classList.add('hidden');
-    statusEl.innerHTML = '';
-    filterBar.classList.add('hidden');
+    renderDiscoverMetaBar(0);
     pagerEl.classList.add('hidden');
     listEl.innerHTML = `<li class="empty-state">
-      <div class="empty-icon">${IC.globe}</div>
       <h3>请先连接书库</h3>
-      <p>连接你的远端书库后，就能在软件内直接搜书挑书、一键入库并同步到 GitHub。</p>
-      <button class="btn primary" data-go="library">前往连接书库</button>
+      <button class="btn primary" data-go="library">连接书库</button>
     </li>`;
     return;
   }
 
-  const directSites = S.sites.filter((s) => isDirectSite(s) && !isGatedSite(s));
+  const directSites = S.sites.filter(isUsableSite);
   if (S.discoverSiteId && !directSites.some((s) => s.id === S.discoverSiteId)) S.discoverSiteId = '';
-  const selSite = S.discoverSiteId ? directSites.find((s) => s.id === S.discoverSiteId) : null;
 
-  chipBar.innerHTML = directSites.length ? [
-    `<button type="button" class="source-chip ${!S.discoverSiteId ? 'active' : ''}" data-dsite="">全部直连源 <span class="chip-sub">${directSites.length}</span></button>`,
-    ...directSites.map((s) => {
-      let sub = '';
-      if (s.hasScript && !S.settings.enableSourceScripts) sub = '脚本关';
-      else if (isExploreOnlySite(s)) sub = '仅发现';
-      else if (hasSourceDownloads(s)) sub = '直下';
-      else if (hasExplore(s)) sub = '推荐/分类';
-      else if (isBrowsableSite(s)) sub = '可逛/直下';
-      return `<button type="button" class="source-chip ${S.discoverSiteId === s.id ? 'active' : ''}" data-dsite="${esc(s.id)}">${esc(s.name)}${sub ? ` <span class="chip-sub">${sub}</span>` : ''}</button>`;
-    }),
-    ...(selSite && hasSourceVarsUi(selSite) && !hasExplore(selSite)
-      ? [`<button type="button" class="btn ghost sm" data-dvars="${esc(selSite.id)}" title="配置该书源的筛选选项、变量或请求头（仅存本机）">源筛选 / 变量</button>`]
-      : []),
-  ].join('') : '';
+  if (directSites.length > 8) {
+    chipBar.innerHTML = '';
+    srcSelect.classList.remove('hidden');
+    srcSelect.innerHTML = [
+      `<option value="">全部书源 (${directSites.length})</option>`,
+      ...directSites.map((s) => `<option value="${esc(s.id)}" ${S.discoverSiteId === s.id ? 'selected' : ''}>${esc(s.name)}</option>`),
+    ].join('');
+  } else {
+    srcSelect.classList.add('hidden');
+    const selSite = S.discoverSiteId ? directSites.find((s) => s.id === S.discoverSiteId) : null;
+    chipBar.innerHTML = directSites.length ? [
+      `<button type="button" class="source-chip ${!S.discoverSiteId ? 'active' : ''}" data-dsite="">全部</button>`,
+      ...directSites.map((s) => `<button type="button" class="source-chip ${S.discoverSiteId === s.id ? 'active' : ''}" data-dsite="${esc(s.id)}">${esc(s.name)}</button>`),
+      ...(selSite && hasSourceVarsUi(selSite) && !hasExplore(selSite)
+        ? [`<button type="button" class="btn ghost sm" data-dvars="${esc(selSite.id)}">筛选</button>`]
+        : []),
+    ].join('') : '';
+  }
 
   renderExploreBar();
 
-  statusEl.innerHTML = S.discoverStatuses.map((st) =>
-    st.ok
-      ? `<span class="badge ${st.count ? 'ok' : ''}">${esc(st.name)}${st.note && !st.count ? ` · ${esc(st.note)}` : ` · ${st.count} 本`}</span>`
-      : `<span class="badge warn" title="${esc(st.error || '')}">${esc(st.name)} · ${esc((st.error || '不可用').slice(0, 26))}</span>`
-  ).join('');
-
   if (S.discoverLoading) {
-    filterBar.classList.add('hidden');
+    renderDiscoverMetaBar(0);
     pagerEl.classList.add('hidden');
-    listEl.innerHTML = `<li class="loading-state"><div class="spinner"></div><div>${S.exploreActive ? `正在加载「${esc(S.exploreActive.title)}」…` : '正在从书源检索书籍…'}</div></li>`;
+    listEl.innerHTML = `<li class="loading-state"><div class="spinner"></div><div>${S.exploreActive ? `正在加载「${esc(S.exploreActive.title)}」…` : '搜索中…'}</div></li>`;
     return;
   }
 
   if (!directSites.length) {
-    filterBar.classList.add('hidden');
+    renderDiscoverMetaBar(0);
     pagerEl.classList.add('hidden');
+    const hasOld = S.sites.length > 0;
     listEl.innerHTML = `<li class="empty-state">
-      <div class="empty-icon">${IC.sparkles}</div>
-      <h3>还没有配置站内书源</h3>
-      <p>可导入标准 Legado 3.0 书源（支持远程链接 / 本地文件 / JSON 粘贴；含脚本书源需先在设置中开启），或添加你自己的 OPDS / 自定义书源。</p>
+      <h3>${hasOld ? '当前没有可用书源' : '还没有书源'}</h3>
+      <p>${hasOld ? '已有书源均已被过滤或失效，请前往书源页清理或重新导入。' : '导入 Legado 书源或添加 OPDS 书库即可开始挑书。'}</p>
       <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
-        <button class="btn primary" data-dact="import-json">${IC.upload}<span>导入书源 (链接 / JSON)</span></button>
-        <button class="btn" data-dact="add-opds">${IC.plus}<span>添加 OPDS / 自定义书源</span></button>
+        <button class="btn primary" data-dact="import-json">导入书源</button>
+        ${hasOld ? '<button class="btn" data-dact="goto-check">管理书源</button>' : ''}
       </div>
     </li>`;
     return;
   }
 
   if (!S.discoverResults.length) {
-    filterBar.classList.add('hidden');
+    renderDiscoverMetaBar(0);
     pagerEl.classList.add('hidden');
     const hasBrowse = directSites.some(isBrowsableSite);
     listEl.innerHTML = `<li class="empty-state">
-      <div class="empty-icon">${IC.search}</div>
-      <h3>${S.discoverTouched ? '没有检索到匹配的书' : '在软件内直接挑书'}</h3>
-      <p>${S.discoverTouched ? '换个关键词试试，或切换到其他书源 / 分类频道。' : '在上方输入书名或作者即可并发搜书；点击带「推荐/分类」的书源或点「推荐 / 逛书单」可直接浏览各站排行榜与分类。'}</p>
-      ${hasBrowse ? `<button class="btn primary" data-dact="browse-now">${IC.bookOpen}<span>逛推荐 / 分类 / 排行</span></button>` : ''}
+      <h3>${S.discoverTouched ? '没有找到结果' : '搜一本想看的书'}</h3>
+      <p>${S.discoverTouched ? '换个关键词、切换书源，或检测清理无效源。' : '输入书名或作者检索，也可以随便逛逛。'}</p>
+      <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
+        ${!S.discoverTouched && hasBrowse ? '<button class="btn primary" data-dact="browse-now">随便逛逛</button>' : ''}
+        ${S.discoverTouched ? '<button class="btn" data-dact="goto-check">检测并清理无效源</button>' : ''}
+      </div>
     </li>`;
     return;
   }
 
-  renderDiscoverFilterBar();
   renderDiscoverList();
 
   if (S.exploreActive && (S.exploreActive.page > 1 || S.exploreActive.hasMore)) {
     pagerEl.classList.remove('hidden');
     pagerEl.innerHTML = `
       <button type="button" class="btn sm" data-ex-page="${S.exploreActive.page - 1}" ${S.exploreActive.page <= 1 ? 'disabled' : ''}>上一页</button>
-      <span class="muted">${esc(S.exploreActive.title)} · 第 ${S.exploreActive.page} 页</span>
+      <span class="muted">第 ${S.exploreActive.page} 页</span>
       <button type="button" class="btn sm" data-ex-page="${S.exploreActive.page + 1}" ${!S.exploreActive.hasMore ? 'disabled' : ''}>下一页</button>`;
   } else {
     pagerEl.classList.add('hidden');
@@ -1525,50 +1547,142 @@ function visibleSites() {
   });
 }
 
+function invalidSiteIds() {
+  return S.sites.filter((s) => isGatedSite(s) || isBadCheckedSite(s)).map((s) => s.id);
+}
+
+function updateSiteCheckControls(progressText) {
+  if (progressText !== undefined) S.siteCheckMsg = progressText;
+  const pruneBtn = $('#pruneSitesBtn');
+  const checkBtn = $('#checkSitesBtn');
+  const bar = $('#siteCheckBar');
+  const bad = invalidSiteIds();
+  if (pruneBtn) {
+    pruneBtn.classList.toggle('hidden', !bad.length || S.siteChecking);
+    pruneBtn.textContent = `清理无效 (${bad.length})`;
+  }
+  if (checkBtn) {
+    checkBtn.disabled = S.siteChecking;
+    checkBtn.textContent = S.siteChecking ? '检测中…' : '检测可用性';
+  }
+  if (bar) {
+    if (S.siteChecking || S.siteCheckMsg) {
+      bar.classList.remove('hidden');
+      bar.innerHTML = `<span>${esc(S.siteCheckMsg)}</span>${S.siteChecking ? '<button type="button" class="btn ghost sm" data-check-stop="1">停止</button>' : ''}`;
+    } else {
+      bar.classList.add('hidden');
+      bar.innerHTML = '';
+    }
+  }
+}
+
+async function runSitesHealthCheck() {
+  if (!S.lib || S.siteChecking) return;
+  const targets = S.sites.filter((s) => s.driver && s.driver !== 'link');
+  if (!targets.length) { toast('没有可检测的书源'); return; }
+  S.siteChecking = true;
+  S.siteCheckStop = false;
+  S.siteChecks = {};
+  S.siteCheckMsg = '';
+  let done = 0;
+  let okCnt = 0;
+  let badCnt = 0;
+  updateSiteCheckControls(`正在检测 0 / ${targets.length}…`);
+  renderSites();
+  const BATCH = 8;
+  try {
+    for (let i = 0; i < targets.length; i += BATCH) {
+      if (S.siteCheckStop) break;
+      const chunk = targets.slice(i, i + BATCH).map((s) => s.id);
+      const r = await api('/api/sites/check', { body: { siteIds: chunk, timeoutMs: 7500 } });
+      for (const item of (r && r.results) || []) {
+        S.siteChecks[item.id] = item;
+        if (!item.skipped) {
+          if (item.ok) okCnt++;
+          else badCnt++;
+        }
+      }
+      done += chunk.length;
+      updateSiteCheckControls(`正在检测 ${Math.min(done, targets.length)} / ${targets.length} · 可用 ${okCnt} · 无效 ${badCnt}`);
+      renderSites();
+      renderDiscover();
+    }
+    const stopped = S.siteCheckStop;
+    S.siteChecking = false;
+    const summary = stopped
+      ? `已停止：已检测 ${done} / ${targets.length}，可用 ${okCnt}，无效 ${badCnt}`
+      : `检测完成：可用 ${okCnt} 个，无效 ${badCnt} 个`;
+    updateSiteCheckControls(badCnt > 0 ? summary : '');
+    toast(summary, badCnt > 0 && okCnt === 0);
+  } catch (e) {
+    S.siteChecking = false;
+    updateSiteCheckControls('');
+    throw e;
+  }
+}
+
+async function pruneInvalidSites() {
+  const ids = invalidSiteIds();
+  if (!ids.length) { toast('当前没有需要清理的无效书源'); return; }
+  const ok = await openConfirm('清理无效书源', `确定移除这 ${ids.length} 个失效、空结果或被过滤的书源吗？`, '只会从 sites.json 移除书源，不影响书架里已保存的书目。', '确认清理', 'danger');
+  if (!ok) return;
+  const r = await api('/api/sites/delete-many', { body: { ids } });
+  for (const id of ids) delete S.siteChecks[id];
+  S.siteCheckMsg = '';
+  setLibrary(r.library);
+  renderAll();
+  toast(`已清理 ${r.removed} 个无效书源`);
+}
+
 function renderSites() {
   const el = $('#siteList');
+  updateSiteCheckControls();
   if (!S.lib) {
     el.innerHTML = `<li class="empty-state">
-      <div class="empty-icon">${IC.globe}</div>
       <h3>请先连接书库</h3>
-      <p>书源清单保存在你的远端书库 <code>sites.json</code> 中，连接书库后即可维护并多端同步。</p>
-      <button class="btn primary" data-go="library">前往连接书库</button>
+      <button class="btn primary" data-go="library">连接书库</button>
     </li>`;
     return;
   }
   const list = visibleSites();
   if (!list.length) {
     el.innerHTML = `<li class="empty-state">
-      <div class="empty-icon">${IC.globe}</div>
-      <h3>${S.sites.length ? '该筛选条件下暂无书源' : '书源列表为空'}</h3>
-      <p>点上方「导入书源 (链接 / JSON)」导入 Legado 声明式书源，或点「添加书源」配置你的 OPDS / 自定义书源。</p>
+      <h3>${S.sites.length ? '没有匹配的书源' : '书源列表为空'}</h3>
     </li>`;
     return;
   }
   el.innerHTML = list.map((s) => {
     const tone = hashTone(s.id + s.name);
     const badgeCls = SITE_KIND_BADGE[s.kind] || '';
+    const chk = S.siteChecks[s.id];
     const direct = isDirectSite(s) && !isGatedSite(s);
-    const hasJsLib = !!(s.driver === 'legado' && s.rule && s.rule.jsLib);
-    const gateBadge = isGatedSite(s)
-      ? `<span class="badge warn" style="margin-right:4px" title="该书源依赖受限能力，已自动过滤不再请求">已过滤：${esc(s.gates.map((g) => GATE_LABELS[g] || g).join(' / '))}</span>`
-      : '';
+    let statusBadge = '';
+    if (isGatedSite(s)) {
+      statusBadge = `<span class="badge warn" title="已自动过滤，不再请求">已过滤：${esc(s.gates.map((g) => GATE_LABELS[g] || g).join('/'))}</span>`;
+    } else if (chk && !chk.skipped) {
+      statusBadge = chk.ok
+        ? `<span class="badge ok">可用 · ${chk.count}本</span>`
+        : `<span class="badge warn" title="${esc(chk.reason || '')}">${chk.empty ? '空结果' : '失效'}</span>`;
+    }
+    const noteText = (chk && !chk.ok && !chk.skipped && chk.reason)
+      ? chk.reason
+      : (s.note || '');
     return `<li class="site-card" data-sid="${esc(s.id)}">
       <div class="site-card-top">
         <div class="site-avatar tone-${tone}">${esc(firstGlyph(s.name))}</div>
         <div style="min-width:0;flex:1">
-          <div class="site-card-title">${esc(s.name)} <span class="badge ${badgeCls}">${esc(s.kind)}</span>${s.group ? ` <span class="badge">${esc(s.group)}</span>` : ''}</div>
-          <div class="site-card-host"><span class="badge ${direct ? 'ok' : ''}" style="margin-right:4px">${esc(DRIVER_LABELS[s.driver] || s.driver || '外链导航')}</span>${gateBadge}${isExploreOnlySite(s) ? '<span class="badge accent" style="margin-right:4px">仅发现</span>' : (hasExplore(s) ? '<span class="badge ok" style="margin-right:4px">分类/排行</span>' : '')}${hasSourceDownloads(s) ? '<span class="badge ok" style="margin-right:4px">直下</span>' : ''}${hasSourceVarsUi(s) ? '<span class="badge" style="margin-right:4px">筛选</span>' : ''}${hasJsLib ? '<span class="badge" style="margin-right:4px">jsLib</span>' : ''}${s.hasScript ? `<span class="badge warn" style="margin-right:4px">含脚本</span>${!S.settings.enableSourceScripts ? '<span class="badge" style="margin-right:4px" title="前往「设置 → 书源与安全」开启后即可运行">已禁用</span>' : ''}` : ''}${esc(hostOf(s.feedUrl || s.homeUrl || s.searchUrl))}</div>
+          <div class="site-card-title">${esc(s.name)} <span class="badge ${badgeCls}">${esc(s.kind)}</span></div>
+          <div class="site-card-host" style="display:flex;flex-wrap:wrap;align-items:center;gap:4px">${statusBadge}${isExploreOnlySite(s) ? '<span class="badge">仅发现</span>' : ''}${s.hasScript ? '<span class="badge">脚本</span>' : ''}<span>${esc(hostOf(s.feedUrl || s.homeUrl || s.searchUrl))}</span></div>
         </div>
       </div>
-      <div class="site-card-note">${esc(s.note || (direct ? '支持在软件内直接搜书挑书' : '外部浏览器快捷入口'))}</div>
+      ${noteText ? `<div class="site-card-note">${esc(noteText)}</div>` : ''}
       <div class="site-card-actions">
-        ${direct ? `<button class="btn primary sm" data-sact="discover">${IC.search}<span>站内挑书</span></button>` : (s.searchUrl ? `<button class="btn sm" data-sact="search">${IC.ext}<span>外部搜索</span></button>` : '')}
-        ${hasSourceVarsUi(s) ? '<button class="btn ghost sm" data-sact="vars">筛选/变量</button>' : ''}
-        ${s.homeUrl ? `<button class="btn ghost sm" data-sact="home">${IC.ext}<span>首页</span></button>` : ''}
+        ${direct ? '<button class="btn sm" data-sact="discover">挑书</button>' : ''}
+        ${hasSourceVarsUi(s) && !isGatedSite(s) ? '<button class="btn ghost sm" data-sact="vars">筛选</button>' : ''}
         <span class="spacer"></span>
-        <button class="icon-btn sm" data-sact="edit" title="编辑书源">${IC.edit}</button>
-        <button class="icon-btn sm" data-sact="del" title="删除书源">${IC.trash}</button>
+        ${s.homeUrl ? `<button class="icon-btn sm" data-sact="home" title="首页">${IC.ext}</button>` : ''}
+        <button class="icon-btn sm" data-sact="edit" title="编辑">${IC.edit}</button>
+        <button class="icon-btn sm" data-sact="del" title="删除">${IC.trash}</button>
       </div>
     </li>`;
   }).join('');
@@ -1626,8 +1740,8 @@ function editSite(site) {
 function importSitesJsonModal() {
   const scriptsOn = !!S.settings.enableSourceScripts;
   const scriptBanner = scriptsOn
-    ? `<div class="callout info" style="margin:0 0 12px">${IC.alert}<div>书源脚本开关：<strong>已开启</strong>（允许导入含 <code>&lt;js&gt;</code>/<code>@js:</code>/<code>jsLib</code> 的书源，将在隔离沙盒内运行；自动过滤 <code>webView</code>、验证码、登录墙与付费墙书源）。</div></div>`
-    : `<div class="callout warn" style="margin:0 0 12px">${IC.alert}<div>书源脚本开关：<strong>已关闭（默认）</strong>，将跳过含脚本以及依赖 <code>webView</code>、验证码、登录墙或付费墙的条目。如需导入含脚本书源，可前往 <a href="#" id="goScriptSettingLink"><strong>设置 → 书源与安全</strong></a> 开启。</div></div>`;
+    ? `<div class="callout info" style="margin:0 0 12px">${IC.alert}<div>脚本开关：<strong>已开启</strong>（隔离沙盒运行；自动过滤 <code>webView</code>、验证码、登录墙、付费墙、非小说、已失效及不兼容源）。</div></div>`
+    : `<div class="callout warn" style="margin:0 0 12px">${IC.alert}<div>脚本开关：<strong>已关闭</strong>，将跳过含脚本及受限/失效/不兼容条目。如需开启脚本，请前往 <a href="#" id="goScriptSettingLink"><strong>设置 → 书源与安全</strong></a>。</div></div>`;
   let previewState = null;
 
   openForm('导入书源（链接 / 文件 / JSON）', `
@@ -1675,10 +1789,10 @@ function importSitesJsonModal() {
     okBtn.disabled = true;
     okBtn.textContent = url || /^https?:\/\//i.test(json) ? '正在拉取并解析…' : '正在解析…';
     try {
-      const r = await api('/api/sites/import-json', { body: { url, json, allowSearchOnly } });
+      const r = await api('/api/sites/import-json', { body: { url, json, allowSearchOnly, skipErrorComment: true } });
       setLibrary(r.library);
       renderAll();
-      const msg = `共检测 ${r.total} 条：新增 ${r.added} 条${r.updated ? `，更新 ${r.updated} 条` : ''}${r.scriptSourceCount ? `，含脚本 ${r.scriptSourceCount} 条` : ''}${r.searchOnlyCount ? `，仅搜书 ${r.searchOnlyCount} 条` : ''}${r.skippedCount ? `，跳过 ${r.skippedCount} 条` : ''}`;
+      const msg = `共检测 ${r.total} 条：新增 ${r.added} 条${r.updated ? `，更新 ${r.updated} 条` : ''}${r.skippedCount ? `，跳过 ${r.skippedCount} 条` : ''}${r.added > 1 ? '（可点「检测可用性」筛掉空源）' : ''}`;
       toast(msg, r.added === 0 && r.updated === 0 && r.skippedCount > 0);
       if (r.skippedCount > 0 && r.skippedSample && r.skippedSample.length) {
         setTimeout(() => {
@@ -3230,48 +3344,12 @@ function bind() {
     e.preventDefault();
     await runDiscover($('#siteQuery').value, S.discoverSiteId);
   });
-  const browseNow = async () => {
-    $('#siteQuery').value = '';
-    const selSite = S.discoverSiteId ? S.sites.find((s) => s.id === S.discoverSiteId) : null;
-    if (selSite && hasExplore(selSite)) {
-      const cats = await loadExploreCats(selSite.id);
-      const first = cats.find((c) => !c.isGroup && c.url);
-      if (first) { await runExplore(selSite.id, first.url, first.title, 1); return; }
-    }
-    const browsable = S.sites.filter((s) => isBrowsableSite(s) && !isGatedSite(s));
-    if (!browsable.length) { toast('当前没有带推荐/分类/排行或 OPDS 书单的书源（旧书源请重新导入一次以补全分类规则）', true); return; }
-    const feedOnly = browsable.filter((s) => !hasExplore(s));
-    if (feedOnly.length && !selSite) {
-      await runDiscover('', '');
-      return;
-    }
-    const target = browsable.find((s) => hasExplore(s) && (!s.hasScript || S.settings.enableSourceScripts)) || browsable[0];
-    if (hasExplore(target)) {
-      S.discoverSiteId = target.id;
-      S.exploreExpanded = false;
-      S.exploreFilter = '';
-      const cats = await loadExploreCats(target.id);
-      const first = cats.find((c) => !c.isGroup && c.url);
-      if (first) await runExplore(target.id, first.url, first.title, 1);
-      else toast('该书源未解析出可用分类频道', true);
-    } else {
-      await runDiscover('', target.id);
-    }
-  };
-  $('#discoverBrowseBtn').onclick = guard(browseNow);
-  $('#discoverSourceBar').onclick = guard(async (e) => {
-    const vBtn = e.target.closest('[data-dvars]');
-    if (vBtn) {
-      const vs = S.sites.find((s) => s.id === vBtn.dataset.dvars);
-      if (vs) await openSourceVarsModal(vs);
-      return;
-    }
-    const c = e.target.closest('[data-dsite]');
-    if (!c) return;
-    S.discoverSiteId = c.dataset.dsite;
+  const switchDiscoverSite = async (sid) => {
+    S.discoverSiteId = sid;
     S.exploreExpanded = false;
     S.exploreFilter = '';
     S.exploreActive = null;
+    S.discoverStatusOpen = false;
     renderDiscover();
     const q = $('#siteQuery').value.trim();
     const site = S.sites.find((s) => s.id === S.discoverSiteId);
@@ -3287,6 +3365,52 @@ function bind() {
       return;
     }
     if (q || !S.discoverSiteId || isBrowsableSite(site)) await runDiscover(q, S.discoverSiteId);
+  };
+  const browseNow = async () => {
+    $('#siteQuery').value = '';
+    const selSite = S.discoverSiteId ? S.sites.find((s) => s.id === S.discoverSiteId) : null;
+    if (selSite && hasExplore(selSite) && !isGatedSite(selSite)) {
+      const cats = await loadExploreCats(selSite.id);
+      const first = cats.find((c) => !c.isGroup && c.url);
+      if (first) { await runExplore(selSite.id, first.url, first.title, 1); return; }
+    }
+    const browsable = S.sites.filter((s) => isBrowsableSite(s) && !isGatedSite(s) && !isBadCheckedSite(s));
+    if (!browsable.length) { toast('没有可浏览的书源', true); return; }
+    const feedOnly = browsable.filter((s) => !hasExplore(s));
+    if (feedOnly.length && !selSite) {
+      await runDiscover('', '');
+      return;
+    }
+    const candidates = browsable
+      .filter((s) => hasExplore(s) && (!s.hasScript || S.settings.enableSourceScripts))
+      .sort((a, b) => ((S.siteChecks[b.id]?.ok ? 1 : 0) - (S.siteChecks[a.id]?.ok ? 1 : 0)));
+    const pool = candidates.length ? candidates : browsable;
+    for (const target of pool.slice(0, 4)) {
+      if (!hasExplore(target)) { await runDiscover('', target.id); return; }
+      S.discoverSiteId = target.id;
+      S.exploreExpanded = false;
+      S.exploreFilter = '';
+      const cats = await loadExploreCats(target.id);
+      const first = cats.find((c) => !c.isGroup && c.url);
+      if (!first) continue;
+      const got = await runExplore(target.id, first.url, first.title, 1);
+      if (got && got.length) return;
+    }
+    toast('前几个书源均无内容，可在「书源」页点「检测可用性」清理无效源', true);
+  };
+  $('#discoverBrowseBtn').onclick = guard(browseNow);
+  $('#discoverSourceSelect').onchange = guard(async (e) => {
+    await switchDiscoverSite(e.target.value);
+  });
+  $('#discoverSourceBar').onclick = guard(async (e) => {
+    const vBtn = e.target.closest('[data-dvars]');
+    if (vBtn) {
+      const vs = S.sites.find((s) => s.id === vBtn.dataset.dvars);
+      if (vs) await openSourceVarsModal(vs);
+      return;
+    }
+    const c = e.target.closest('[data-dsite]');
+    if (c) await switchDiscoverSite(c.dataset.dsite);
   });
   $('#discoverExploreBar').onclick = guard(async (e) => {
     if (e.target.closest('[data-ex-vars]')) {
@@ -3310,21 +3434,29 @@ function bind() {
       updateExploreChipsOnly();
     }
   };
-  $('#discoverFilterBar').onclick = (e) => {
-    const b = e.target.closest('[data-dfilter]');
-    if (!b) return;
-    S.discoverFilter = b.dataset.dfilter;
-    $$('[data-dfilter]', $('#discoverFilterBar')).forEach((p) => p.classList.toggle('active', p.dataset.dfilter === S.discoverFilter));
-    renderDiscoverList();
-  };
-  $('#discoverFilterBar').oninput = (e) => {
-    if (e.target.matches('[data-dqfilter]')) {
-      S.discoverQueryFilter = e.target.value;
-      renderDiscoverList();
+  $('#discoverMetaBar').onclick = guard(async (e) => {
+    if (e.target.closest('[data-dstat-toggle]')) {
+      S.discoverStatusOpen = !S.discoverStatusOpen;
+      renderDiscoverMetaBar(getFilteredDiscoverEntries().length);
+      return;
     }
-  };
-  $('#discoverFilterBar').onchange = (e) => {
-    if (e.target.matches('[data-dsort]')) {
+    const vBtn = e.target.closest('[data-dvars]');
+    if (vBtn) {
+      const vs = S.sites.find((s) => s.id === vBtn.dataset.dvars);
+      if (vs) await openSourceVarsModal(vs);
+      return;
+    }
+    if (e.target.closest('[data-dact="goto-check"]')) {
+      setSiteMode('manage');
+      renderSites();
+      if (!S.siteChecking && !Object.keys(S.siteChecks).length) await runSitesHealthCheck();
+    }
+  });
+  $('#discoverMetaBar').onchange = (e) => {
+    if (e.target.matches('[data-dfilter-sel]')) {
+      S.discoverFilter = e.target.value;
+      renderDiscoverList();
+    } else if (e.target.matches('[data-dsort]')) {
       S.discoverSort = e.target.value;
       renderDiscoverList();
     }
@@ -3345,6 +3477,7 @@ function bind() {
     if (act === 'import-json') importSitesJsonModal();
     else if (act === 'add-opds') { setSiteMode('manage'); editSite({ kind: '电子书库', driver: 'opds' }); }
     else if (act === 'browse-now') await browseNow();
+    else if (act === 'goto-check') { setSiteMode('manage'); renderSites(); if (!S.siteChecking) await runSitesHealthCheck(); }
     else if (act === 'pick') await pickResult(Number(actEl.dataset.idx), actEl);
     else if (act === 'preview') previewResult(Number(actEl.dataset.idx));
     else if (act === 'read-book') await openBook(actEl.dataset.bid);
@@ -3352,6 +3485,11 @@ function bind() {
     else if (act === 'open-ext') await openUrl(actEl.dataset.url);
   });
 
+  $('#checkSitesBtn').onclick = guard(runSitesHealthCheck);
+  $('#pruneSitesBtn').onclick = guard(pruneInvalidSites);
+  $('#siteCheckBar').onclick = (e) => {
+    if (e.target.closest('[data-check-stop]')) { S.siteCheckStop = true; }
+  };
   $('#newSiteBtn').onclick = () => S.lib ? editSite(null) : toast('请先连接书库', true);
   $('#importSitesJsonBtn').onclick = () => S.lib ? importSitesJsonModal() : toast('请先连接书库', true);
   $('#clearSitesBtn').onclick = guard(async () => {

@@ -213,11 +213,17 @@ const LOGIN_UI_PWD_RE = /["']?type["']?\s*:\s*["']password["']/i;
 const LOGIN_UI_AUTH_RE = /["']?name["']?\s*:\s*["'][^"']*(?:登录|登入|账号|帐号|用户名|密码|手机号|注册|cookie|token|鉴权)[^"']*["']/i;
 const LOGIN_CMT_RE = /(?:需要|必须|需|要|请先|须|仅限|先)\s*(?:在[^\s，。、；]{1,10})?(?:登录|登入|注册)|(?:登录|登入)(?:后才|后可|后使用|后查看|后更新|后阅读|后搜索|阅读|可见|才能|方可|购买)/i;
 const PAY_CMT_RE = /(?:VIP|vip|付费|收费)\s*(?:章节|章|内容|阅读|才)|(?:需要|必须|需|要)\s*(?:付费|购买|订阅|充值|开会员)|付费墙|购买章节|仅免费章|付费试读|仅限试读/i;
+const NON_NOVEL_GROUP_RE = /漫画|听书|有声|影视|视频|电影|音乐|游戏|广播剧|图片|壁纸/;
+const DEAD_CMT_RE = /\/\/\s*Error:|"error:|\berror\s*:\s*org\.mozilla|(?:^|[\s，。、；！：:])(?:寄了|彻底寄了|已失效|彻底失效|书源失效|搜索失效|发现失效|目录失效|搜索目录失效|无法访问|网站打不开|站点打不开|打不开|已关闭|已关站|已停运|已停服|已废弃|已挂|挂了|已跑路)(?:$|[\s，。、；！])/i;
+const UNSUPPORTED_JVM_RE = /\bPackages\.[a-zA-Z_]|\bimportClass\s*\(|\bimportPackage\s*\(|\bJavaImporter\s*\(|\borg\.jsoup\.Jsoup\b|\bjavax\.crypto\.|\bjava\.(?:security|io|net|nio|util|lang)\.[A-Z]|\bandroid\.[a-z]+\./;
 const GATE_REASONS = {
   webView: '依赖 webView 无头浏览器（已自动过滤）',
   captcha: '包含验证码 / 人机验证（已自动过滤）',
   login: '需要登录（登录墙，已自动过滤）',
   paywall: '包含 VIP / 付费墙规则（已自动过滤）',
+  nonNovel: '非小说类分组（漫画/听书/影视等，已自动过滤）',
+  dead: '备注标记为失效或异常（已自动过滤）',
+  jvm: '依赖 Android/Java 专属接口（已自动过滤）',
 };
 const SCRIPT_DISABLED_ERR = '该书源包含动态脚本，当前脚本开关已关闭。如需使用，请先前往「设置 → 书源与安全」开启「启用 Legado 书源脚本」。';
 
@@ -233,6 +239,7 @@ function detectSourceGates(input) {
     ? {
       ...input.rule,
       searchUrl: input.searchUrl || input.rule.searchUrl,
+      bookSourceGroup: input.group || input.rule.bookSourceGroup || '',
       bookSourceComment: input.rule.bookSourceComment || input.note || '',
     }
     : input;
@@ -278,6 +285,16 @@ function detectSourceGates(input) {
     || isActiveRuleValue(raw.ruleContent && raw.ruleContent.payAction);
   if (hasPayRule || PAY_CMT_RE.test(cleanCmt)) {
     gates.push('paywall');
+  }
+  if (NON_NOVEL_GROUP_RE.test(str(raw.bookSourceGroup))) {
+    gates.push('nonNovel');
+  }
+  if (DEAD_CMT_RE.test(str(raw.bookSourceComment))) {
+    gates.push('dead');
+  }
+  const codeNoUrls = mainBlob.replace(/https?:\/\/[^\s"'`<>)]+/gi, '');
+  if (UNSUPPORTED_JVM_RE.test(codeNoUrls)) {
+    gates.push('jvm');
   }
   return gates;
 }
@@ -1184,6 +1201,7 @@ function createRuntime(site, encodeGbk, opts = {}) {
     book: opts.book || {},
     chapter: opts.chapter || {},
     jsDepth: Number(opts.jsDepth) || 0,
+    timeoutMs: Number(opts.timeoutMs) > 0 ? Math.max(2000, Math.min(30000, Number(opts.timeoutMs))) : 15000,
   };
 }
 
@@ -1725,7 +1743,7 @@ function safeEvalStr(ctx, rule, rt) {
 }
 
 async function fetchPageWithRuntime(reqSpec, rt) {
-  const page = await fetchPage({ ...reqSpec, cookieMap: rt.cookieMap });
+  const page = await fetchPage({ timeoutMs: rt && rt.timeoutMs ? rt.timeoutMs : 15000, ...reqSpec, cookieMap: rt.cookieMap });
   checkBlocked(page);
   if (reqSpec.bodyJs && rt && rt.allowScripts) {
     try {

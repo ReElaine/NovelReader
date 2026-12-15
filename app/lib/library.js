@@ -26,7 +26,7 @@ const SITE_ORDER = ['id', 'name', 'kind', 'group', 'driver', 'hasScript', 'homeU
 const SITE_KINDS = ['正版原站', '资源站', '电子书库', '书评社区'];
 const SITE_DRIVERS = ['link', 'opds', 'json', 'html', 'legado'];
 const PRESET_SITES = [];
-const HAS_ERR_COMMENT_RE = /\/\/\s*Error:|"error:|error:\s*org\.mozilla/i;
+const HAS_ERR_COMMENT_RE = /\/\/\s*Error:|"error:|\berror\s*:\s*org\.mozilla/i;
 
 function siteUrlKey(s) {
   return str((s && s.rule && s.rule.bookSourceUrl) || (s && s.homeUrl)).toLowerCase();
@@ -763,6 +763,16 @@ class Library {
     if (next.length === list.length) throw Object.assign(new Error('资源站不存在：' + id), { status: 404 });
     this._writeSites(next);
     return next;
+  }
+
+  deleteSites(ids) {
+    const drop = new Set((Array.isArray(ids) ? ids : []).map((x) => str(x)).filter(Boolean));
+    const list = this.listSites();
+    if (!drop.size) return { removed: 0, sites: list };
+    const next = list.filter((x) => !drop.has(x.id));
+    const removed = list.length - next.length;
+    if (removed > 0) this._writeSites(next);
+    return { removed, sites: next };
   }
 
   clearSites(driver) {

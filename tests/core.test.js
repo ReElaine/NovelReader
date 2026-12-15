@@ -2287,14 +2287,20 @@ test('Legado 受限书源过滤：webView、验证码、登录墙与付费墙在
       base('PAY-pay', 'https://pay2.example.com', { ruleToc: { chapterList: 'li', chapterName: 'a@text', isPay: '$.paid' } }),
       base('PAY-action', 'https://pay3.example.com', { ruleContent: { content: 'p@text', payAction: '/buy' } }),
       base('PAY-comment', 'https://pay4.example.com', { bookSourceComment: 'VIP章节要登录购买' }),
+      base('NONNOVEL-comic', 'https://cm1.example.com', { bookSourceGroup: '漫画 书源' }),
+      base('DEAD-err', 'https://d1.example.com', { bookSourceComment: '// Error: 搜索失效' }),
+      base('DEAD-note', 'https://d2.example.com', { bookSourceComment: '寄了，这回彻底寄了' }),
+      base('JVM-jsoup', 'https://j1.example.com', { searchUrl: '/s?q={{key}}@js:org.jsoup.Jsoup.parse(result)' }),
+      base('JVM-pkg', 'https://j2.example.com', { jsLib: 'var x = new JavaImporter();' }),
     ];
     const allowed = [
       base('CLEAN-negated', `${baseUrl}/#clean`, {
         searchUrl: '/s-clean?q={{key}}',
         bookSourceComment: '免费小说站，无需登录，无验证码，无需付费，全本免费阅读。',
-        loginUrl: 'https://home.example.com/',
+        loginUrl: 'https://android.example.com/',
         loginUi: JSON.stringify([{ name: '排序', type: 'select', chars: ['热门', '最新'] }]),
       }),
+      base('CLEAN-empty', `${baseUrl}/#empty`, { searchUrl: '/s-empty?q={{key}}' }),
       base('CLEAN-401', `${baseUrl}/#rt401`, { searchUrl: '/s-401?q={{key}}' }),
       base('CLEAN-402', `${baseUrl}/#rt402`, { searchUrl: '/s-402?q={{key}}' }),
       base('CLEAN-cap', `${baseUrl}/#rtcap`, { searchUrl: '/s-challenge?q={{key}}' }),
@@ -2382,7 +2388,26 @@ test('Legado 受限书源过滤：webView、验证码、登录墙与付费墙在
     assert.strictEqual(sCap.ok, false);
     assert.ok(sCap.error.includes('验证码'));
 
-    // 6. detectSourceGates 对非 Legado 源返回空数组
+    // 6. POST /api/sites/check 测活与 POST /api/sites/delete-many 批量清理
+    const chkRes = await req(app.port, 'POST', '/api/sites/check', {
+      siteIds: st.library.sites.filter((s) => s.driver === 'legado').map((s) => s.id),
+      timeoutMs: 3000,
+    });
+    const byName = new Map(chkRes.results.map((r) => [r.name, r]));
+    assert.strictEqual(byName.get('CLEAN-negated').ok, true);
+    assert.strictEqual(byName.get('CLEAN-negated').count, 1);
+    assert.strictEqual(byName.get('CLEAN-empty').ok, false);
+    assert.strictEqual(byName.get('CLEAN-empty').empty, true);
+    assert.strictEqual(byName.get('CLEAN-401').ok, false);
+    assert.strictEqual(byName.get('历史付费源').ok, false);
+
+    const dropIds = chkRes.results.filter((r) => !r.ok).map((r) => r.id);
+    const delRes = await req(app.port, 'POST', '/api/sites/delete-many', { ids: dropIds });
+    assert.strictEqual(delRes.removed, dropIds.length);
+    assert.ok(!delRes.library.sites.some((s) => s.name === 'CLEAN-empty' || s.name === '历史付费源'));
+    assert.ok(delRes.library.sites.some((s) => s.name === 'CLEAN-negated'));
+
+    // 7. detectSourceGates 对非 Legado 源返回空数组
     assert.deepStrictEqual(legado.detectSourceGates({ driver: 'opds', homeUrl: 'https://opds.example.com/login' }), []);
   } finally {
     mockSrv.close();
