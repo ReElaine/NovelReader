@@ -22,10 +22,45 @@ const MIME_TO_COVER_EXT = {
 };
 const BOOK_ORDER = ['id', 'title', 'author', 'aliases', 'tags', 'status', 'wordCount', 'lastChapter', 'summary', 'cover', 'coverUrl', 'sources', 'file', 'foundVia', 'notes', 'addedAt', 'updatedAt'];
 const FIND_ORDER = ['id', 'title', 'status', 'genre', 'platformHints', 'clues', 'evidenceRequired', 'excluded', 'candidates', 'resolvedBookId', 'notes', 'aiReplies', 'createdAt', 'updatedAt'];
-const SITE_ORDER = ['id', 'name', 'kind', 'driver', 'hasScript', 'homeUrl', 'feedUrl', 'searchUrl', 'rule', 'note'];
+const SITE_ORDER = ['id', 'name', 'kind', 'group', 'driver', 'hasScript', 'homeUrl', 'feedUrl', 'searchUrl', 'rule', 'note'];
 const SITE_KINDS = ['正版原站', '资源站', '电子书库', '书评社区'];
 const SITE_DRIVERS = ['link', 'opds', 'json', 'html', 'legado'];
 const PRESET_SITES = [];
+const HAS_ERR_COMMENT_RE = /\/\/\s*Error:|"error:|error:\s*org\.mozilla/i;
+
+function siteUrlKey(s) {
+  return str((s && s.rule && s.rule.bookSourceUrl) || (s && s.homeUrl)).toLowerCase();
+}
+
+function splitSiteGroups(raw) {
+  return str(raw).split(/[,，;；]/).map((x) => x.trim()).filter(Boolean);
+}
+
+function disambiguateSiteName(baseName, rawUrl, usedNamesLower) {
+  const base = str(baseName) || '未命名书源';
+  if (!usedNamesLower.has(base.toLowerCase())) return base;
+  const u = str(rawUrl);
+  const hashIdx = u.indexOf('#');
+  if (hashIdx >= 0) {
+    const tag = u.slice(hashIdx + 1).trim();
+    if (tag && tag.length <= 16 && !/\s/.test(tag)) {
+      const cand = `${base} · ${tag}`;
+      if (!usedNamesLower.has(cand.toLowerCase())) return cand;
+    }
+  }
+  try {
+    const host = new URL(u).hostname.replace(/^www\./i, '');
+    if (host && host.length <= 28) {
+      const cand = `${base} (${host})`;
+      if (!usedNamesLower.has(cand.toLowerCase())) return cand;
+    }
+  } catch { /* ignore invalid URL */ }
+  for (let n = 2; n < 999; n++) {
+    const cand = `${base} (${n})`;
+    if (!usedNamesLower.has(cand.toLowerCase())) return cand;
+  }
+  return `${base} (${crypto.randomBytes(2).toString('hex')})`;
+}
 
 const toPosix = (p) => p.split(path.sep).join('/');
 const formatOf = (f) => (path.extname(f || '').toLowerCase() === '.epub' ? 'epub' : 'txt');
@@ -665,6 +700,8 @@ class Library {
       kind: SITE_KINDS.includes(s.kind) ? s.kind : (driver === 'opds' ? '电子书库' : '资源站'),
       driver,
     };
+    const group = str(s.group);
+    if (group) out.group = group;
     if (homeUrl) out.homeUrl = homeUrl;
     if (feedUrl) out.feedUrl = feedUrl;
     if (searchUrl) out.searchUrl = searchUrl;
@@ -772,20 +809,214 @@ class Library {
     return [parsed];
   }
 
-  importSitesJson(raw, { allowSearchOnly = false, allowScripts = false } = {}) {
-    const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+  _buildSiteLookup(list) {
+    const byId = new Map();
+    const byUrl = new Map();
+    const byName = new Map();
+    const usedNamesLower = new Set();
+    for (let i = 0; i < list.length; i++) {
+      const x = list[i];
+      if (x.id) byId.set(x.id, i);
+      const uk = siteUrlKey(x);
+      if (uk) {
+        if (!byUrl.has(uk)) byUrl.set(uk, []);
+        byUrl.get(uk).push(i);
+      }
+      const nk = x.name.toLowerCase();
+      usedNamesLower.add(nk);
+      if (!byName.has(nk)) byName.set(nk, []);
+      byName.get(nk).push(i);
+    }
+    return { byId, byUrl, byName, usedNamesLower };
+  }
+
+  _matchExistingSite(list, lookup, { id, name, urlKey, isLegado }) {
+    if (id && lookup.byId.has(id)) return lookup.byId.get(id);
+    const nk = str(name).toLowerCase();
+    if (isLegado && urlKey && lookup.byUrl.has(urlKey)) {
+      const urlHits = lookup.byUrl.get(urlKey);
+      for (const idx of urlHits) {
+        const xNk = list[idx].name.toLowerCase();
+        if (!nk || xNk === nk || xNk.startsWith(nk + ' (') || xNk.startsWith(nk + ' · ')) return idx;
+      }
+    }
+    const nameHits = nk ? lookup.byName.get(nk) : null;
+    if (nameHits) {
+      for (const idx of nameHits) {
+        const xUk = siteUrlKey(list[idx]);
+        if (!urlKey || !xUk || xUk === urlKey) return idx;
+      }
+    }
+    return -1;
+  }
+
+  previewSitesJson(raw, { allowSearchOnly = false, allowScripts = false } = {}) {
+    const parsed = typeof raw === 'string' ? JSON.parse(stripBom(raw)) : raw;
     const arr = this._extractSourceArray(parsed);
     if (!arr) throw Object.assign(new Error('书源 JSON 必须是对象或数组'), { status: 400 });
     const list = this.listSites();
+    const lookup = this._buildSiteLookup(list);
+    const groupCounts = new Map();
+    const items = [];
+    for (let i = 0; i < arr.length; i++) {
+      const item = arr[i];
+      const isLeg = legado.isLegadoSource(item);
+      let name = '';
+      let url = '';
+      let group = '';
+      let kind = '';
+      let sourceType = 0;
+      let ok = false;
+      let searchOnly = false;
+      let isExploreOnly = false;
+      let hasScript = false;
+      let hasExplore = false;
+      let hasJsLib = false;
+      let hasLoginUi = false;
+      let hasDownload = false;
+      let hasErrorComment = false;
+      let gates = [];
+      let reasons = [];
+      let explicitId = str(item && item.id);
+
+      if (isLeg) {
+        const check = legado.inspectLegadoSource(item, { allowScripts });
+        gates = Array.isArray(check.gates) ? check.gates : [];
+        const rawItem = check.normalized || item || {};
+        name = str(rawItem.bookSourceName) || '未命名书源';
+        url = str(rawItem.bookSourceUrl);
+        group = str(rawItem.bookSourceGroup);
+        sourceType = Number(check.sourceType || rawItem.bookSourceType || 0);
+        isExploreOnly = !!check.isExploreOnly;
+        hasExplore = !!str(rawItem.exploreUrl);
+        hasJsLib = !!str(rawItem.jsLib);
+        hasLoginUi = !!(typeof rawItem.loginUi === 'string'
+          ? rawItem.loginUi.trim()
+          : (Array.isArray(rawItem.loginUi) && rawItem.loginUi.length));
+        hasDownload = !!(rawItem.ruleBookInfo && str(rawItem.ruleBookInfo.downloadUrls));
+        hasErrorComment = HAS_ERR_COMMENT_RE.test(str(rawItem.bookSourceComment));
+        if (check.ok) {
+          const conv = legado.convertLegadoSource(item, { allowScripts });
+          ok = !!conv.ok;
+          if (conv.ok && conv.site) {
+            kind = conv.site.kind || '';
+            hasScript = !!conv.site.hasScript;
+            hasExplore = !!(conv.site.rule && conv.site.rule.exploreUrl);
+            hasJsLib = !!(conv.site.rule && conv.site.rule.jsLib);
+            hasLoginUi = !!(conv.site.rule && conv.site.rule.loginUi);
+          } else {
+            reasons = conv.reasons || check.reasons || [];
+          }
+        } else {
+          hasScript = !!check.hasScript;
+          reasons = check.reasons || [];
+          if (allowSearchOnly) {
+            const so = legado.convertLegadoSearchOnly(item);
+            if (so) {
+              ok = true;
+              searchOnly = true;
+              kind = so.kind || '';
+              hasScript = !!so.hasScript;
+              reasons = [];
+            }
+          }
+        }
+        explicitId = '';
+      } else {
+        const s = this._normalizeSite(item);
+        name = str(item && (item.name || item.bookSourceName)) || '未知项';
+        url = s ? (s.homeUrl || s.feedUrl || s.searchUrl || '') : '';
+        group = s ? (s.group || '') : str(item && item.group);
+        if (!s) {
+          reasons = ['缺少名称或有效地址'];
+        } else if (s.driver === 'legado' && legado.detectSourceGates(s).length) {
+          gates = legado.detectSourceGates(s);
+          kind = s.kind || '';
+          hasScript = !!s.hasScript;
+          reasons = gates.map((g) => legado.GATE_REASONS[g]);
+        } else if (!allowScripts && s.hasScript) {
+          hasScript = true;
+          kind = s.kind || '';
+          reasons = ['包含动态脚本（请在「设置 → 书源与安全」开启脚本开关后再导入）'];
+        } else {
+          ok = true;
+          kind = s.kind || '';
+          hasScript = !!s.hasScript;
+          hasExplore = !!(s.feedUrl || s.driver === 'opds');
+        }
+      }
+
+      const urlKey = url.toLowerCase();
+      const existIdx = this._matchExistingSite(list, lookup, { id: explicitId, name, urlKey, isLegado: isLeg });
+      const isUpdate = existIdx >= 0;
+      if (searchOnly && existIdx >= 0 && list[existIdx].rule?.ruleToc) {
+        ok = false;
+        reasons = ['已存在支持目录的书源，保留原规则'];
+      }
+      const tokens = splitSiteGroups(group);
+      if (tokens.length) {
+        for (const t of new Set(tokens)) groupCounts.set(t, (groupCounts.get(t) || 0) + 1);
+      } else {
+        groupCounts.set('未分组', (groupCounts.get('未分组') || 0) + 1);
+      }
+      items.push({
+        index: i,
+        name,
+        url,
+        group,
+        kind,
+        sourceType,
+        ok,
+        searchOnly,
+        isExploreOnly,
+        hasScript,
+        hasExplore,
+        hasJsLib,
+        hasLoginUi,
+        hasDownload,
+        hasErrorComment,
+        gates,
+        reasons,
+        isUpdate,
+      });
+    }
+    const groups = [...groupCounts.entries()]
+      .sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0], 'zh-CN'))
+      .map(([name, count]) => ({ name, count }));
+    return { total: arr.length, groups, items };
+  }
+
+  importSitesJson(raw, { allowSearchOnly = false, allowScripts = false, selectedIndices = null, groups = null, skipErrorComment = false } = {}) {
+    const parsed = typeof raw === 'string' ? JSON.parse(stripBom(raw)) : raw;
+    const arr = this._extractSourceArray(parsed);
+    if (!arr) throw Object.assign(new Error('书源 JSON 必须是对象或数组'), { status: 400 });
+    const selSet = Array.isArray(selectedIndices) ? new Set(selectedIndices.map((n) => Number(n))) : null;
+    const grpSet = Array.isArray(groups) && groups.length ? new Set(groups.map((g) => str(g)).filter(Boolean)) : null;
+    const list = this.listSites();
+    const lookup = this._buildSiteLookup(list);
     let added = 0;
     let updated = 0;
     let searchOnlyCount = 0;
     let scriptSourceCount = 0;
     const skipped = [];
-    for (const item of arr) {
+    for (let i = 0; i < arr.length; i++) {
+      if (selSet && !selSet.has(i)) continue;
+      const item = arr[i];
+      const isLeg = legado.isLegadoSource(item);
+      if (grpSet) {
+        const rawGroup = isLeg ? str(item && item.bookSourceGroup) : str(item && item.group);
+        const tokens = splitSiteGroups(rawGroup);
+        const matched = tokens.length ? tokens.some((t) => grpSet.has(t)) : grpSet.has('未分组');
+        if (!matched) continue;
+      }
+      if (skipErrorComment && isLeg && HAS_ERR_COMMENT_RE.test(str(item && item.bookSourceComment))) {
+        skipped.push({ name: str(item && item.bookSourceName) || '未命名书源', reasons: ['备注包含 Error 错误标记（已跳过）'] });
+        continue;
+      }
       let candidate = item;
       let searchOnly = false;
-      if (legado.isLegadoSource(item)) {
+      const hadExplicitId = !isLeg && !!str(item && item.id);
+      if (isLeg) {
         const conv = legado.convertLegadoSource(item, { allowScripts });
         candidate = conv.ok ? conv.site : allowSearchOnly && legado.convertLegadoSearchOnly(item);
         if (!candidate) {
@@ -803,15 +1034,63 @@ class Library {
         skipped.push({ name: s.name, reasons: ['包含动态脚本（请在「设置 → 书源与安全」开启脚本开关后再导入）'] });
         continue;
       }
-      const idx = list.findIndex((x) => x.id === s.id || x.name.toLowerCase() === s.name.toLowerCase());
+      if (!isLeg && s.driver === 'legado') {
+        const g = legado.detectSourceGates(s);
+        if (g.length) {
+          skipped.push({ name: s.name, reasons: g.map((k) => legado.GATE_REASONS[k]) });
+          continue;
+        }
+      }
+      const urlKey = siteUrlKey(s);
+      const idx = this._matchExistingSite(list, lookup, {
+        id: hadExplicitId ? s.id : '',
+        name: s.name,
+        urlKey,
+        isLegado: s.driver === 'legado',
+      });
       if (searchOnly && idx >= 0 && list[idx].rule?.ruleToc) {
         skipped.push({ name: s.name, reasons: ['已存在支持目录的书源，保留原规则'] });
         continue;
       }
       if (searchOnly) searchOnlyCount++;
       if (s.hasScript) scriptSourceCount++;
-      if (idx >= 0) { list[idx] = { ...s, id: list[idx].id }; updated++; }
-      else { list.push(s); added++; }
+      if (idx >= 0) {
+        const prev = list[idx];
+        const prevNk = prev.name.toLowerCase();
+        const nextSite = { ...s, id: prev.id };
+        if (nextSite.name.toLowerCase() !== prevNk && lookup.usedNamesLower.has(nextSite.name.toLowerCase())) {
+          nextSite.name = prev.name;
+        }
+        list[idx] = nextSite;
+        if (prevNk !== nextSite.name.toLowerCase()) {
+          const prevArr = lookup.byName.get(prevNk);
+          if (prevArr) lookup.byName.set(prevNk, prevArr.filter((x) => x !== idx));
+          const nk = nextSite.name.toLowerCase();
+          if (!lookup.byName.has(nk)) lookup.byName.set(nk, []);
+          lookup.byName.get(nk).push(idx);
+          lookup.usedNamesLower.add(nk);
+        }
+        if (urlKey) {
+          if (!lookup.byUrl.has(urlKey)) lookup.byUrl.set(urlKey, []);
+          if (!lookup.byUrl.get(urlKey).includes(idx)) lookup.byUrl.get(urlKey).push(idx);
+        }
+        updated++;
+      } else {
+        const rawUrl = str((s.rule && s.rule.bookSourceUrl) || s.homeUrl);
+        s.name = disambiguateSiteName(s.name, rawUrl, lookup.usedNamesLower);
+        const newIdx = list.length;
+        list.push(s);
+        lookup.byId.set(s.id, newIdx);
+        if (urlKey) {
+          if (!lookup.byUrl.has(urlKey)) lookup.byUrl.set(urlKey, []);
+          lookup.byUrl.get(urlKey).push(newIdx);
+        }
+        const nk = s.name.toLowerCase();
+        lookup.usedNamesLower.add(nk);
+        if (!lookup.byName.has(nk)) lookup.byName.set(nk, []);
+        lookup.byName.get(nk).push(newIdx);
+        added++;
+      }
     }
     if (added > 0 || updated > 0) this._writeSites(list);
     return { added, updated, searchOnlyCount, scriptSourceCount, skippedCount: skipped.length, skippedSample: skipped.slice(0, 12), total: arr.length, sites: list };

@@ -206,7 +206,34 @@ function createApp(opts = {}) {
   const epubCache = new Map();
   const inFlightOnlineChapters = new Map();
   const downloadJobs = new Map();
+  const importPreviewCache = new Map();
+  const IMPORT_PREVIEW_TTL_MS = 10 * 60 * 1000;
   let allowedHosts = opts.allowedHosts !== undefined ? parseAllowedHosts(opts.allowedHosts) : null;
+
+  function putImportPreview(rawText) {
+    const now = Date.now();
+    for (const [k, v] of importPreviewCache.entries()) {
+      if (now - v.at > IMPORT_PREVIEW_TTL_MS) importPreviewCache.delete(k);
+    }
+    const token = crypto.randomBytes(8).toString('hex');
+    importPreviewCache.set(token, { raw: rawText, at: now });
+    while (importPreviewCache.size > 2) {
+      importPreviewCache.delete(importPreviewCache.keys().next().value);
+    }
+    return token;
+  }
+
+  function getImportPreview(token) {
+    const t = str(token);
+    if (!t) return null;
+    const hit = importPreviewCache.get(t);
+    if (!hit) return null;
+    if (Date.now() - hit.at > IMPORT_PREVIEW_TTL_MS) {
+      importPreviewCache.delete(t);
+      return null;
+    }
+    return hit.raw;
+  }
 
   function signSession() {
     const exp = Date.now() + SESSION_TTL_SEC * 1000;
@@ -277,7 +304,11 @@ function createApp(opts = {}) {
       if (directDownloads.length) b.directDownloads = directDownloads;
     }
     const gitStatus = await git.getStatus(l.root);
-    return { ...lastScan, progress: store.getProgress(lastScan.libraryId), git: gitStatus };
+    const sites = lastScan.sites.map((s) => {
+      const gates = s.driver === 'legado' ? sources.detectSourceGates(s) : [];
+      return gates.length ? { ...s, gates } : s;
+    });
+    return { ...lastScan, sites, progress: store.getProgress(lastScan.libraryId), git: gitStatus };
   }
 
   function findBook(key) {
@@ -310,7 +341,52 @@ function createApp(opts = {}) {
     return book;
   }
 
-  const scriptOpts = () => ({ allowScripts: !!store.settings.enableSourceScripts });
+  const sourceStateKey = (site) => str((site && site.rule && site.rule.bookSourceUrl) || (site && site.homeUrl) || (site && site.id));
+  const isLegadoUrlArg = (u) => {
+    const s = str(u);
+    return /^https?:\/\//i.test(s) || (s.startsWith('/') && s.includes(',{'));
+  };
+
+  const scriptOpts = (site) => {
+    const base = { allowScripts: !!store.settings.enableSourceScripts };
+    if (!site) {
+      return {
+        ...base,
+        getSourceState: (s) => store.getSourceState(sourceStateKey(s)),
+        onSourceStateChange: (s, patch) => store.saveSourceState(sourceStateKey(s), { mergeLoginInfo: true, ...patch }),
+      };
+    }
+    const sk = sourceStateKey(site);
+    return {
+      ...base,
+      sourceState: sk ? store.getSourceState(sk) : null,
+      onSourceStateChange: sk ? (patch) => store.saveSourceState(sk, { mergeLoginInfo: true, ...patch }) : null,
+    };
+  };
+
+  function buildOnlineTocView(chapters) {
+    const readable = [];
+    const toc = [];
+    for (const c of chapters || []) {
+      if (!c) continue;
+      if (c.isVip || c.isPay) continue;
+      if (c.isVolume || !c.url) {
+        toc.push({ title: c.title, index: -1, level: 0, isVolume: true });
+        continue;
+      }
+      const unitIdx = readable.length;
+      readable.push(c);
+      toc.push({
+        title: c.title,
+        index: unitIdx,
+        level: 0,
+        ...(c.isVip ? { isVip: true } : {}),
+        ...(c.isPay ? { isPay: true } : {}),
+        ...(c.updateTime ? { updateTime: c.updateTime } : {}),
+      });
+    }
+    return { readable, toc };
+  }
 
   async function ensureBookLocalCover(l, book, refererUrl, { force = false } = {}) {
     if (!book || !book.id || !book.coverUrl) return book;
@@ -330,12 +406,14 @@ function createApp(opts = {}) {
   async function enrichBookMetaFromLegado(site, url, current = {}) {
     if (!site || site.driver !== 'legado' || !site.rule || !site.rule.ruleBookInfo) return null;
     if (site.hasScript && !store.settings.enableSourceScripts) return null;
-    if (!/^https?:\/\//i.test(url || '')) return null;
-    const needsEnrich = !str(current.summary) || !str(current.coverUrl) || !str(current.status)
+    if (sources.detectSourceGates(site).length) return null;
+    if (!isLegadoUrlArg(url)) return null;
+    const wantsDl = !!(site.rule.ruleBookInfo.downloadUrls && !collectBookDirectDownloads({ sources: [{ downloads: current.downloads }] }).length);
+    const needsEnrich = wantsDl || !str(current.summary) || !str(current.coverUrl) || !str(current.status)
       || !str(current.wordCount) || !str(current.lastChapter) || !toList(current.tags).length;
     if (!needsEnrich) return null;
     try {
-      return await sources.fetchLegadoBookInfo(site, url, scriptOpts());
+      return await sources.fetchLegadoBookInfo(site, url, scriptOpts(site));
     } catch {
       return null;
     }
@@ -358,6 +436,7 @@ function createApp(opts = {}) {
 
   const isLegadoReadable = (site) => !!(
     site && site.driver === 'legado' && site.rule
+    && !sources.detectSourceGates(site).length
     && site.rule.ruleToc && site.rule.ruleToc.chapterList && site.rule.ruleToc.chapterName
     && site.rule.ruleContent && site.rule.ruleContent.content
   );
@@ -521,7 +600,7 @@ function createApp(opts = {}) {
     }
     const task = (async () => {
       const text = await sources.fetchLegadoChapter(online.site, ch.url, {
-        ...scriptOpts(),
+        ...scriptOpts(online.site),
         book: { title: book.title, name: book.title, author: book.author || '', bookUrl: online.url },
         chapter: ch,
         nextChapterUrl,
@@ -606,7 +685,7 @@ function createApp(opts = {}) {
       bookUrl: plan.online.url,
       maxChapters: plan.maxChapters,
     }, {
-      ...scriptOpts(),
+      ...scriptOpts(plan.online.site),
       isCancelled,
       onProgress,
       onTocFetched: (res) => {
@@ -679,7 +758,7 @@ function createApp(opts = {}) {
       }
     }
     const res = await sources.fetchLegadoToc(online.site, online.url, {
-      ...scriptOpts(),
+      ...scriptOpts(online.site),
       book: { title: book.title, name: book.title, author: book.author || '', bookUrl: online.url },
     });
     if (!res.chapters || !res.chapters.length) throw httpError(404, '未能从书源解析出章节目录，请检查书源规则');
@@ -916,6 +995,7 @@ function createApp(opts = {}) {
       const online = resolveBookOnlineSource(b, getLib().listSites());
       if (!online) throw httpError(404, '这本书还没有本地正文，也未绑定可在线阅读的书源');
       const tocData = await loadOnlineToc(b, online, q.get('refresh') === '1');
+      const { readable, toc } = buildOnlineTocView(tocData.chapters);
       return {
         key: b.key,
         title: b.title,
@@ -923,9 +1003,9 @@ function createApp(opts = {}) {
         sourceId: online.site.id,
         sourceName: online.site.name,
         bookUrl: online.url,
-        units: tocData.chapters.map((c) => ({ title: c.title })),
-        toc: tocData.chapters.map((c, i) => ({ title: c.title, index: i, level: 0 })),
-        cachedIndices: listOnlineCachedIndices(b.id || b.key, tocData.chapters, online),
+        units: readable.map((c) => ({ title: c.title })),
+        toc,
+        cachedIndices: listOnlineCachedIndices(b.id || b.key, readable, online),
         progress,
       };
     },
@@ -935,10 +1015,11 @@ function createApp(opts = {}) {
       const online = resolveBookOnlineSource(b, getLib().listSites());
       if (!online) throw httpError(404, '未找到该书对应的在线书源');
       const tocData = await loadOnlineToc(b, online, false);
+      const readable = (tocData.chapters || []).filter((c) => c && !c.isVolume && !c.isVip && !c.isPay && c.url);
       const idx = Number(q.get('i')) || 0;
-      const ch = tocData.chapters[idx];
+      const ch = readable[idx];
       if (!ch) throw httpError(404, '章节不存在');
-      const nextChUrl = tocData.chapters[idx + 1] ? tocData.chapters[idx + 1].url : '';
+      const nextChUrl = readable[idx + 1] ? readable[idx + 1].url : '';
       const { paragraphs, cached } = await fetchOnlineChapterShared(b, online, ch, q.get('refresh') === '1', nextChUrl);
       return { index: idx, title: ch.title, paragraphs, cached };
     },
@@ -1214,9 +1295,47 @@ function createApp(opts = {}) {
       return { added: res.added, upgraded: res.upgraded, library: await scanPayload() };
     },
 
+    'POST /api/sites/import-preview': async ({ body }) => {
+      let rawJson = body && body.json;
+      let url = str(body && body.url);
+      if (!url && typeof rawJson === 'string' && /^https?:\/\/\S+$/i.test(rawJson.trim())) {
+        url = rawJson.trim();
+        rawJson = '';
+      }
+      if (url) {
+        try {
+          rawJson = await sources.fetchJsonText(url);
+        } catch (e) {
+          throw httpError(502, e.message);
+        }
+      }
+      if (rawJson === undefined || rawJson === null || (typeof rawJson === 'string' && !rawJson.trim())) {
+        throw httpError(400, '请填写远程链接，或粘贴/选择书源 JSON 内容');
+      }
+      let preview;
+      try {
+        preview = getLib().previewSitesJson(rawJson, {
+          allowSearchOnly: body?.allowSearchOnly === true,
+          allowScripts: !!store.settings.enableSourceScripts,
+        });
+      } catch (e) {
+        throw httpError(400, '书源 JSON 格式错误：' + e.message);
+      }
+      const rawText = typeof rawJson === 'string' ? rawJson : JSON.stringify(rawJson);
+      const previewToken = putImportPreview(rawText);
+      return { previewToken, ...preview };
+    },
+
     'POST /api/sites/import-json': async ({ body }) => {
       let rawJson = body && body.json;
       let url = str(body && body.url);
+      const previewToken = str(body && body.previewToken);
+      if (previewToken) {
+        const cachedRaw = getImportPreview(previewToken);
+        if (cachedRaw === null) throw httpError(410, '预览缓存已过期，请重新预览或直接导入');
+        rawJson = cachedRaw;
+        url = '';
+      }
       // 如果用户直接把 http(s) 链接贴进了 JSON 框，也自动识别为远程 JSON URL
       if (!url && typeof rawJson === 'string' && /^https?:\/\/\S+$/i.test(rawJson.trim())) {
         url = rawJson.trim();
@@ -1234,6 +1353,9 @@ function createApp(opts = {}) {
         res = getLib().importSitesJson(rawJson, {
           allowSearchOnly: body?.allowSearchOnly === true,
           allowScripts: !!store.settings.enableSourceScripts,
+          selectedIndices: Array.isArray(body?.selectedIndices) ? body.selectedIndices : null,
+          groups: Array.isArray(body?.groups) ? body.groups : null,
+          skipErrorComment: body?.skipErrorComment === true,
         });
       } catch (e) {
         throw httpError(400, '书源 JSON 格式错误：' + e.message);
@@ -1248,6 +1370,68 @@ function createApp(opts = {}) {
         total: res.total,
         library: await scanPayload(),
       };
+    },
+
+    'GET /api/sites/state': ({ q }) => {
+      const siteId = str(q.get('siteId'));
+      const site = getLib().listSites().find((s) => s.id === siteId);
+      if (!site || site.driver !== 'legado') throw httpError(404, '未找到对应的 Legado 书源');
+      const sk = sourceStateKey(site);
+      const st = sk ? store.getSourceState(sk) : { variable: '', loginInfo: {}, loginHeader: '', cookies: {} };
+      const loginUi = sources.parseLegadoLoginUi(site, scriptOpts(site));
+      const pwdNames = new Set(loginUi.filter((c) => c.type === 'password').map((c) => c.name));
+      const maskedLoginInfo = {};
+      const savedPasswords = [];
+      for (const [k, v] of Object.entries(st.loginInfo || {})) {
+        if (pwdNames.has(k)) {
+          if (v !== undefined && v !== null && String(v) !== '') savedPasswords.push(k);
+        } else {
+          maskedLoginInfo[k] = v;
+        }
+      }
+      return {
+        siteId: site.id,
+        siteName: site.name,
+        loginUi,
+        variableComment: str(site.rule && site.rule.variableComment),
+        loginUrl: str(site.rule && site.rule.loginUrl),
+        variable: st.variable,
+        loginInfo: maskedLoginInfo,
+        savedPasswords,
+        hasLoginHeader: !!st.loginHeader,
+        hasScript: !!site.hasScript,
+      };
+    },
+
+    'POST /api/sites/state': ({ body }) => {
+      const siteId = str(body && body.siteId);
+      const site = getLib().listSites().find((s) => s.id === siteId);
+      if (!site || site.driver !== 'legado') throw httpError(404, '未找到对应的 Legado 书源');
+      const sk = sourceStateKey(site);
+      if (!sk) throw httpError(400, '该书源缺少可用标识');
+      if (body && body.clear === true) {
+        store.clearSourceState(sk);
+        return { ok: true };
+      }
+      const patch = {};
+      if (body && 'variable' in body) patch.variable = String(body.variable ?? '');
+      if (body && body.clearHeader === true) patch.loginHeader = '';
+      else if (body && 'loginHeader' in body && str(body.loginHeader)) patch.loginHeader = str(body.loginHeader);
+      if (body && body.loginInfo && typeof body.loginInfo === 'object' && !Array.isArray(body.loginInfo)) {
+        const cur = store.getSourceState(sk);
+        const loginUi = sources.parseLegadoLoginUi(site, scriptOpts(site));
+        const pwdNames = new Set(loginUi.filter((c) => c.type === 'password').map((c) => c.name));
+        const nextInfo = { ...(cur.loginInfo || {}) };
+        for (const [k, v] of Object.entries(body.loginInfo)) {
+          if (pwdNames.has(k) && (v === '' || v === null || v === undefined)) continue;
+          if (v === '' || v === null || v === undefined) delete nextInfo[k];
+          else nextInfo[k] = String(v);
+        }
+        patch.loginInfo = nextInfo;
+        patch.mergeLoginInfo = false;
+      }
+      store.saveSourceState(sk, patch);
+      return { ok: true };
     },
 
     'POST /api/sites/clear': async ({ body }) => {
@@ -1284,9 +1468,20 @@ function createApp(opts = {}) {
       const bookUrl = str(q.get('bookUrl'));
       const site = l.listSites().find((s) => s.id === siteId);
       if (!site || site.driver !== 'legado') throw httpError(404, '未找到对应的 Legado 书源');
-      if (!/^https?:\/\//i.test(bookUrl)) throw httpError(400, '无效的书籍链接');
-      const info = await sources.fetchLegadoBookInfo(site, bookUrl, scriptOpts());
+      if (!isLegadoUrlArg(bookUrl)) throw httpError(400, '无效的书籍链接');
+      const info = await sources.fetchLegadoBookInfo(site, bookUrl, scriptOpts(site));
       return { info };
+    },
+
+    'GET /api/discover/reviews': async ({ q }) => {
+      const l = getLib();
+      const siteId = str(q.get('siteId'));
+      const bookUrl = str(q.get('bookUrl'));
+      const site = l.listSites().find((s) => s.id === siteId);
+      if (!site || site.driver !== 'legado') throw httpError(404, '未找到对应的 Legado 书源');
+      if (!isLegadoUrlArg(bookUrl)) throw httpError(400, '无效的书籍链接');
+      const reviews = await sources.fetchLegadoReviews(site, bookUrl, scriptOpts(site));
+      return { reviews };
     },
 
     'GET /api/discover/explore-cats': ({ q }) => {
@@ -1294,7 +1489,7 @@ function createApp(opts = {}) {
       const siteId = str(q.get('siteId'));
       const site = l.listSites().find((s) => s.id === siteId);
       if (!site || site.driver !== 'legado') throw httpError(404, '未找到对应的 Legado 书源');
-      const categories = sources.parseLegadoExploreCategories(site, scriptOpts());
+      const categories = sources.parseLegadoExploreCategories(site, scriptOpts(site));
       return { siteId: site.id, siteName: site.name, categories };
     },
 
@@ -1307,7 +1502,7 @@ function createApp(opts = {}) {
       const site = scan.sites.find((s) => s.id === siteId);
       if (!site || site.driver !== 'legado') throw httpError(404, '未找到对应的 Legado 书源');
       if (!url) throw httpError(400, '缺少发现分类地址');
-      const data = await sources.fetchLegadoExplore(site, url, pageNum, scriptOpts());
+      const data = await sources.fetchLegadoExplore(site, url, pageNum, scriptOpts(site));
       return {
         siteId: site.id,
         siteName: site.name,
@@ -1323,8 +1518,8 @@ function createApp(opts = {}) {
       const bookUrl = str(q.get('bookUrl'));
       const site = l.listSites().find((s) => s.id === siteId);
       if (!site || site.driver !== 'legado') throw httpError(404, '未找到对应的 Legado 书源');
-      if (!/^https?:\/\//i.test(bookUrl)) throw httpError(400, '无效的书籍链接');
-      return sources.fetchLegadoToc(site, bookUrl, scriptOpts());
+      if (!isLegadoUrlArg(bookUrl)) throw httpError(400, '无效的书籍链接');
+      return sources.fetchLegadoToc(site, bookUrl, scriptOpts(site));
     },
 
     'GET /api/discover/chapter': async ({ q }) => {
@@ -1333,8 +1528,8 @@ function createApp(opts = {}) {
       const chapterUrl = str(q.get('chapterUrl'));
       const site = l.listSites().find((s) => s.id === siteId);
       if (!site || site.driver !== 'legado') throw httpError(404, '未找到对应的 Legado 书源');
-      if (!/^https?:\/\//i.test(chapterUrl)) throw httpError(400, '无效的章节链接');
-      const text = await sources.fetchLegadoChapter(site, chapterUrl, scriptOpts());
+      if (!isLegadoUrlArg(chapterUrl)) throw httpError(400, '无效的章节链接');
+      const text = await sources.fetchLegadoChapter(site, chapterUrl, scriptOpts(site));
       return { text };
     },
 
@@ -1368,13 +1563,6 @@ function createApp(opts = {}) {
       }
 
       const incomingDownloads = Array.isArray(body && body.downloads) ? body.downloads : [];
-      const incomingSource = url ? [{
-        platform: sourceName,
-        url,
-        ...(sourceKind ? { kind: sourceKind } : {}),
-        ...(sourceId ? { sourceId } : {}),
-        ...(incomingDownloads.length ? { downloads: incomingDownloads } : {}),
-      }] : [];
       const site = sourceId ? scan.sites.find((s) => s.id === sourceId) : null;
       const incomingMeta = {
         author: existing ? (existing.author || author) : author,
@@ -1384,8 +1572,23 @@ function createApp(opts = {}) {
         coverUrl: (existing && existing.coverUrl) || str(body.coverUrl),
         wordCount: (existing && existing.wordCount) || str(body.wordCount),
         lastChapter: (existing && existing.lastChapter) || str(body.lastChapter),
+        downloads: incomingDownloads,
       };
       const detailMeta = await enrichBookMetaFromLegado(site, url, incomingMeta);
+      const mergedDownloads = [];
+      const seenDlUrls = new Set();
+      for (const d of [...incomingDownloads, ...((detailMeta && Array.isArray(detailMeta.downloads)) ? detailMeta.downloads : [])]) {
+        if (!d || !d.url || seenDlUrls.has(d.url)) continue;
+        seenDlUrls.add(d.url);
+        mergedDownloads.push(d);
+      }
+      const incomingSource = url ? [{
+        platform: sourceName,
+        url,
+        ...(sourceKind ? { kind: sourceKind } : {}),
+        ...(sourceId ? { sourceId } : {}),
+        ...(mergedDownloads.length ? { downloads: mergedDownloads } : {}),
+      }] : [];
       const mergedTags = [...new Set([...incomingMeta.tags, ...(detailMeta ? toList(detailMeta.tags) : [])])];
       const finalAuthor = incomingMeta.author || (detailMeta && str(detailMeta.author)) || '';
       const finalStatus = incomingMeta.status || (detailMeta && str(detailMeta.status)) || undefined;
@@ -1437,7 +1640,7 @@ function createApp(opts = {}) {
           author: book.author,
           bookUrl: url,
           maxChapters: Number(body.maxChapters) > 0 ? Number(body.maxChapters) : 0,
-        }, scriptOpts());
+        }, scriptOpts(site));
         book = applyMetaPatch(l, book, pulled.meta);
         book = await ensureBookLocalCover(l, book, url);
         book = l.importFile(book.id, `${book.title}.txt`, pulled.buf, !!book.file);

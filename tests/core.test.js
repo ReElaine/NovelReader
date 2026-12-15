@@ -1877,3 +1877,514 @@ test('安装版内部更新：GitHub Releases 版本检查、SHA-256 防篡改�
     mockSrv.close();
   }
 });
+
+test('Legado 进阶：jsLib 沙盒、source-state 隔离持久化、loginUi 脱敏、bodyJs 与语法兼容', async () => {
+  const http = require('http');
+  const sandbox = require('../app/lib/script-sandbox');
+  const legado = require('../app/lib/legado');
+
+  // 1. jsLib 沙盒执行 + 缓存 + 禁止 eval/Function + 忽略远程 URL JSON 映射 + Rhino 解构箭头兼容
+  const libCode = 'function addOne(n) { return Number(n) + 1; }';
+  assert.strictEqual(sandbox.runScript('String(addOne(41))', { jsLib: libCode }), '42');
+  assert.strictEqual(sandbox.runScript('String(addOne(9))', { jsLib: libCode }), '10');
+  assert.throws(() => sandbox.runScript('eval("1+1")', { jsLib: libCode }), /Code generation|eval/i);
+  assert.throws(() => sandbox.runScript('new Function("return 2")()', { jsLib: libCode }), /Code generation/i);
+  assert.strictEqual(
+    sandbox.runScript('String(123)', { jsLib: JSON.stringify({ remote: 'https://cdn.example.com/lib.js' }) }),
+    '123'
+  );
+  assert.strictEqual(
+    sandbox.runScript('[[1,2],[3,4]].map([a,b]=>a+b).join(",")', {}),
+    '3,7'
+  );
+  assert.throws(() => sandbox.runScript('java.startBrowser("https://example.com", "x")', {}), /不支持|拒绝|浏览器/);
+
+  // 2. 端到端验证 source-state 隔离持久化、loginUi (chars + @js:)、密码脱敏、{{page-1}} 与 bodyJs
+  let lastReq = null;
+  const mockSrv = http.createServer((mreq, mres) => {
+    const u = new URL(mreq.url, 'http://127.0.0.1');
+    lastReq = { path: u.pathname, query: Object.fromEntries(u.searchParams.entries()), headers: mreq.headers };
+    mres.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+    // 返回 base64 编码的 JSON，由 bodyJs 调用 jsLib 中的 decodeResp(result) 解包
+    const payload = JSON.stringify({
+      data: [{ name: '星海漫游', author: '作者乙', url: '/b/9', kind: '科幻,9.4分,完结', words: '1200000' }],
+    });
+    mres.end('WRAP:' + Buffer.from(payload, 'utf8').toString('base64'));
+  });
+  await new Promise((r) => mockSrv.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${mockSrv.address().port}`;
+  try {
+    const libDir = copySample('state-lib');
+    const dataDir = freshDir('state-data');
+    const app = await startApp(dataDir, libDir);
+    await req(app.port, 'POST', '/api/settings', { enableSourceScripts: true });
+
+    const src = {
+      bookSourceName: '自编jsLib筛选源',
+      bookSourceUrl: baseUrl,
+      bookSourceGroup: '正版小说 书源',
+      jsLib: `
+        function myFilter(raw) {
+          var obj = typeof raw === 'string' ? JSON.parse(raw || '{}') : (raw || {});
+          return '&sort=' + encodeURIComponent(obj['排序'] || '默认');
+        }
+        function decodeResp(s) {
+          return String(s).startsWith('WRAP:') ? java.base64Decode(String(s).slice(5)) : s;
+        }
+        function buildUi() {
+          return JSON.stringify([
+            { name: '动态频道', type: 'select', chars: ['男频', '女频'], default: '男频' }
+          ]);
+        }
+      `,
+      loginUi: JSON.stringify([
+        { name: '排序', type: 'select', chars: ['默认', '高分', '最新'], default: '默认' },
+        { name: '备注', type: 'text' },
+        { name: '刷新路线', type: 'button', action: 'switchRoute()' },
+      ]),
+      loginUrl: 'https://home.example.com/',
+      variableComment: '填写渠道标记',
+      searchUrl: '/s?q={{key}}',
+      exploreUrl: '热榜::/rank?p={{page-1}}{{myFilter(source.getLoginInfo())}}&v={{source.getVariable()}},{"bodyJs":"decodeResp(result)"}',
+      ruleSearch: { bookList: '$.data[*]', name: '$.name', author: '$.author', bookUrl: '$.url', kind: '$.kind', wordCount: '$.words' },
+      ruleExplore: { bookList: '$.data[*]', name: '$.name', author: '$.author', bookUrl: '$.url', kind: '$.kind', wordCount: '$.words' },
+    };
+    const imp = await req(app.port, 'POST', '/api/sites/import-json', { json: JSON.stringify([src]) });
+    assert.strictEqual(imp.added, 1);
+    const site = imp.library.sites.find((s) => s.name === '自编jsLib筛选源');
+    assert.strictEqual(site.group, '正版小说 书源');
+    assert.strictEqual(site.kind, '正版原站');
+
+    // 保存状态：验证落盘在 dataDir 而非 libDir，且 sites.json 不含敏感头
+    await req(app.port, 'POST', '/api/sites/state', {
+      siteId: site.id,
+      variable: 'vipchan',
+      loginInfo: { '排序': '高分', '备注': '自用' },
+      loginHeader: '{"X-Custom-Auth":"tok123"}',
+    });
+    const stateFile = path.join(dataDir, 'source-state.json');
+    assert.ok(fs.existsSync(stateFile));
+    assert.ok(!fs.existsSync(path.join(libDir, 'source-state.json')));
+    const sitesRaw = fs.readFileSync(path.join(libDir, 'sites.json'), 'utf8');
+    assert.ok(!sitesRaw.includes('tok123'));
+
+    // GET /api/sites/state 返回 chars 解析结果并隐藏请求头原文
+    const st1 = await req(app.port, 'GET', `/api/sites/state?siteId=${encodeURIComponent(site.id)}`);
+    assert.strictEqual(st1.loginUi.length, 3);
+    assert.deepStrictEqual(st1.loginUi[0].options, ['默认', '高分', '最新']);
+    assert.strictEqual(st1.loginInfo['排序'], '高分');
+    assert.strictEqual(st1.hasLoginHeader, true);
+    assert.strictEqual(st1.variableComment, '填写渠道标记');
+
+    // 更新排序并保持已保存请求头不变
+    await req(app.port, 'POST', '/api/sites/state', {
+      siteId: site.id,
+      variable: 'vipchan',
+      loginInfo: { '排序': '最新' },
+    });
+    const savedRaw = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    assert.strictEqual(savedRaw[baseUrl].loginInfo['排序'], '最新');
+
+    // 发现请求 page=2 -> {{page-1}}=1、loginInfo、variable、loginHeader 与 bodyJs 均生效
+    const cats = await req(app.port, 'GET', `/api/discover/explore-cats?siteId=${encodeURIComponent(site.id)}`);
+    assert.strictEqual(cats.categories.length, 1);
+    const ex = await req(app.port, 'GET', `/api/discover/explore?siteId=${encodeURIComponent(site.id)}&url=${encodeURIComponent(cats.categories[0].url)}&page=2`);
+    assert.strictEqual(lastReq.query.p, '1');
+    assert.strictEqual(lastReq.query.sort, '最新');
+    assert.strictEqual(lastReq.query.v, 'vipchan');
+    assert.strictEqual(lastReq.headers['x-custom-auth'], 'tok123');
+    assert.strictEqual(ex.hasMore, true);
+    assert.strictEqual(ex.results.length, 1);
+    assert.strictEqual(ex.results[0].title, '星海漫游');
+    assert.strictEqual(ex.results[0].wordCountNum, 1200000);
+    assert.strictEqual(ex.results[0].rating, 9.4);
+
+    // @js: 动态 loginUi 解析
+    const dynSite = { ...site, rule: { ...site.rule, loginUi: '@js:buildUi()' } };
+    const dynUi = legado.parseLegadoLoginUi(dynSite, encodeURIComponent, { allowScripts: true });
+    assert.strictEqual(dynUi.length, 1);
+    assert.deepStrictEqual(dynUi[0].options, ['男频', '女频']);
+
+    // 清空状态
+    await req(app.port, 'POST', '/api/sites/state', { siteId: site.id, clear: true });
+    const afterClear = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    assert.strictEqual(afterClear[baseUrl], undefined);
+  } finally {
+    mockSrv.close();
+  }
+});
+
+test('Legado 进阶：宽松 JSON、超 120 频道、仅发现源、挑书信号、文件源、分卷/VIP 目录、书评与预览去重', async () => {
+  const http = require('http');
+  const legado = require('../app/lib/legado');
+
+  // 1. 宽松 JSON 与 >120 频道保留（150 个频道）
+  const looseItems = Array.from({ length: 150 }, (_, i) => `{title:'频道${i + 1}',url:'/c/${i + 1}'}`).join(',\n');
+  const looseExplore = `[\n  // 注释行\n  ${looseItems},\n]`;
+  const parsedCats = legado.parseLegadoExploreCategories(
+    { driver: 'legado', homeUrl: 'https://example.com', rule: { bookSourceUrl: 'https://example.com', exploreUrl: looseExplore } },
+    encodeURIComponent,
+    { allowScripts: false }
+  );
+  assert.strictEqual(parsedCats.length, 150);
+
+  // 2. Mock 服务器覆盖挑书信号、书评、分卷/VIP/付费目录与 type=3 文件直链源
+  const mockSrv = http.createServer((mreq, mres) => {
+    const u = new URL(mreq.url, 'http://127.0.0.1');
+    mres.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    if (u.pathname === '/rank') {
+      mres.end(`<div class="item">
+        <a class="t" href="/book/1">深空回响</a>
+        <span class="a">测试作者</span>
+        <span class="k">科幻,连载,9.2分,23.5万人在读,2026-12-01,硬核,群像</span>
+        <span class="w">180.5万字</span>
+        <span class="lc">第100章 回响</span>
+        <p class="intro">一部充满星光的科幻长篇。</p>
+      </div>`);
+    } else if (u.pathname === '/reviews') {
+      mres.end(`<ul class="rv">
+        <li><span class="u">读者A</span><span class="d">2026-12-01</span><p class="c">设定扎实，节奏明快。</p></li>
+        <li><span class="u">读者B</span><span class="d">2026-12-02</span><p class="c">后半段非常精彩！</p></li>
+      </ul>`);
+    } else if (u.pathname === '/book/1') {
+      mres.end(`<ul class="toc">
+        <li data-vol="1"><span>第一卷 启程</span></li>
+        <li><a href="/ch/1">第一章 登船</a><em class="t">2026-11-01</em></li>
+        <li data-vip="true" data-pay="1"><a href="/ch/2">第二章 跃迁</a><em class="t">2026-11-02</em></li>
+      </ul>`);
+    } else if (u.pathname === '/ch/1') {
+      mres.end('<div class="txt"><p>第一章正文内容。</p></div>');
+    } else if (u.pathname === '/ch/2') {
+      mres.end('<div class="txt"><p>第二章正文内容。</p></div>');
+    } else if (u.pathname === '/ebook/1') {
+      mres.end('<div class="eb"><h1>电子书精校版</h1><a class="dl" href="/files/book1.epub">下载 EPUB</a></div>');
+    } else {
+      mres.end('ok');
+    }
+  });
+  await new Promise((r) => mockSrv.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${mockSrv.address().port}`;
+  try {
+    const libDir = copySample('rich-lib');
+    const dataDir = freshDir('rich-data');
+    const app = await startApp(dataDir, libDir);
+
+    const bundle = [
+      {
+        bookSourceName: '仅发现推书源',
+        bookSourceUrl: `${baseUrl}/#explore`,
+        bookSourceGroup: '特殊 书源,推书',
+        exploreUrl: '总榜::/rank',
+        ruleExplore: {
+          bookList: 'div.item', name: 'a.t@text', bookUrl: 'a.t@href',
+          author: 'span.a@text', kind: 'span.k@text', wordCount: 'span.w@text',
+          lastChapter: 'span.lc@text', intro: 'p.intro@text',
+        },
+        ruleToc: {
+          chapterList: 'ul.toc li',
+          chapterName: 'a@text||span@text',
+          chapterUrl: 'a@href',
+          isVolume: '@data-vol',
+          updateTime: 'em.t@text',
+        },
+        ruleContent: { content: 'div.txt@html' },
+        ruleReview: {
+          reviewUrl: '/reviews',
+          reviewList: 'ul.rv li',
+          reviewAuthor: 'span.u@text',
+          reviewTime: 'span.d@text',
+          reviewContent: 'p.c@text',
+        },
+      },
+      {
+        bookSourceName: '文件直链书源',
+        bookSourceUrl: `${baseUrl}/#ebook`,
+        bookSourceType: 3,
+        bookSourceGroup: '电子书',
+        searchUrl: '/s?q={{key}}',
+        ruleSearch: { bookList: 'div.item', name: 'a.t@text', bookUrl: 'a.t@href' },
+        ruleBookInfo: { name: 'h1@text', downloadUrls: 'a.dl@href' },
+      },
+      {
+        bookSourceName: '同名镜像源',
+        bookSourceUrl: 'https://mirror-a.example.com',
+        bookSourceGroup: '小说',
+        searchUrl: '/s?q={{key}}',
+        ruleSearch: { bookList: 'div', name: 'a@text' },
+      },
+      {
+        bookSourceName: '同名镜像源',
+        bookSourceUrl: 'https://mirror-b.example.com',
+        bookSourceGroup: '小说',
+        searchUrl: '/s?q={{key}}',
+        ruleSearch: { bookList: 'div', name: 'a@text' },
+      },
+      {
+        bookSourceName: '失效备注源',
+        bookSourceUrl: 'https://broken.example.com',
+        bookSourceComment: '// Error: connection timeout',
+        searchUrl: '/s?q={{key}}',
+        ruleSearch: { bookList: 'div', name: 'a@text' },
+      },
+    ];
+
+    // 3. 预览接口与标记检查
+    const prev = await req(app.port, 'POST', '/api/sites/import-preview', { json: JSON.stringify(bundle) });
+    assert.ok(prev.previewToken);
+    assert.strictEqual(prev.total, 5);
+    assert.strictEqual(prev.items[0].ok, true);
+    assert.strictEqual(prev.items[0].isExploreOnly, true);
+    assert.strictEqual(prev.items[1].ok, true);
+    assert.strictEqual(prev.items[1].sourceType, 3);
+    assert.strictEqual(prev.items[1].hasDownload, true);
+    assert.strictEqual(prev.items[4].hasErrorComment, true);
+    assert.ok(prev.groups.some((g) => g.name === '推书' && g.count === 1));
+
+    // 4. 按 previewToken 选择性导入（跳过 index 4），验证同名不同 URL 去重共存
+    const imp = await req(app.port, 'POST', '/api/sites/import-json', {
+      previewToken: prev.previewToken,
+      selectedIndices: [0, 1, 2, 3],
+    });
+    assert.strictEqual(imp.added, 4);
+    const mirrors = imp.library.sites.filter((s) => s.name.startsWith('同名镜像源'));
+    assert.strictEqual(mirrors.length, 2);
+    assert.notStrictEqual(mirrors[0].name, mirrors[1].name);
+
+    // 同 URL 再次导入应原地更新（含已消歧的第二个镜像源）而非重复添加；skipErrorComment 跳过第 5 条
+    const impAgain = await req(app.port, 'POST', '/api/sites/import-json', {
+      json: JSON.stringify([bundle[2], bundle[3], bundle[4]]),
+      skipErrorComment: true,
+    });
+    assert.strictEqual(impAgain.updated, 2);
+    assert.strictEqual(impAgain.added, 0);
+    assert.strictEqual(impAgain.skippedCount, 1);
+    const mirrorsAfter = impAgain.library.sites.filter((s) => s.name.startsWith('同名镜像源'));
+    assert.strictEqual(mirrorsAfter.length, 2);
+    assert.notStrictEqual(mirrorsAfter[0].name, mirrorsAfter[1].name);
+
+    const exploreSite = impAgain.library.sites.find((s) => s.name === '仅发现推书源');
+    const ebookSite = impAgain.library.sites.find((s) => s.name === '文件直链书源');
+
+    // 5. 仅发现源：关键词搜索返回友好提示；发现模式返回完整挑书信号
+    const sr = await req(app.port, 'GET', `/api/discover/search?siteId=${encodeURIComponent(exploreSite.id)}&q=%E6%B7%B1%E7%A9%BA`);
+    assert.strictEqual(sr.results.length, 0);
+    assert.ok(sr.statuses[0].note && sr.statuses[0].note.includes('不支持关键词搜索'));
+
+    const ex = await req(app.port, 'GET', `/api/discover/explore?siteId=${encodeURIComponent(exploreSite.id)}&url=${encodeURIComponent('/rank')}&page=1`);
+    assert.strictEqual(ex.results.length, 1);
+    const card = ex.results[0];
+    assert.strictEqual(card.rating, 9.2);
+    assert.strictEqual(card.ratingText, '9.2分');
+    assert.strictEqual(card.popularity, '23.5万人在读');
+    assert.strictEqual(card.updatedAt, '2026-12-01');
+    assert.strictEqual(card.wordCountNum, 1805000);
+    assert.strictEqual(card.status, '连载');
+    assert.strictEqual(card.hasReviews, true);
+    assert.ok(card.tags.length >= 5);
+
+    // 6. 书评接口
+    const revs = await req(app.port, 'GET', `/api/discover/reviews?siteId=${encodeURIComponent(exploreSite.id)}&bookUrl=${encodeURIComponent(`${baseUrl}/book/1`)}`);
+    assert.strictEqual(revs.reviews.length, 2);
+    assert.strictEqual(revs.reviews[0].author, '读者A');
+
+    // 7. 入库并验证分卷/VIP/付费目录与在线章节索引对齐
+    const picked = await req(app.port, 'POST', '/api/discover/pick', {
+      sourceId: exploreSite.id,
+      sourceName: exploreSite.name,
+      title: card.title,
+      author: card.author,
+      url: `${baseUrl}/book/1`,
+    });
+    const info = await req(app.port, 'GET', `/api/book/info?key=${encodeURIComponent(picked.book.id)}`);
+    assert.strictEqual(info.units.length, 2);
+    assert.strictEqual(info.toc.length, 3);
+    assert.strictEqual(info.toc[0].isVolume, true);
+    assert.strictEqual(info.toc[0].index, -1);
+    assert.strictEqual(info.toc[1].index, 0);
+    assert.strictEqual(info.toc[2].index, 1);
+    assert.strictEqual(info.toc[2].updateTime, '2026-11-02');
+
+    const ch0 = await req(app.port, 'GET', `/api/book/online-chapter?key=${encodeURIComponent(picked.book.id)}&i=0`);
+    assert.strictEqual(ch0.title, '第一章 登船');
+    assert.deepStrictEqual(ch0.paragraphs, ['第一章正文内容。']);
+
+    // 8. 全本下载跳过分卷行但保留卷名标题
+    const pulled = await req(app.port, 'POST', '/api/book/pull-txt', { id: picked.book.id, sourceId: exploreSite.id });
+    const txtOut = fs.readFileSync(path.join(libDir, pulled.book.file), 'utf8');
+    assert.ok(txtOut.includes('第一卷 启程'));
+    assert.ok(txtOut.includes('第一章正文内容。'));
+    assert.ok(txtOut.includes('第二章正文内容。'));
+    assert.strictEqual(pulled.chapterStats.failed, 0);
+
+    // 9. 文件直链源 (bookSourceType === 3) 入库自动合并 downloadUrls
+    const ebPicked = await req(app.port, 'POST', '/api/discover/pick', {
+      sourceId: ebookSite.id,
+      sourceName: ebookSite.name,
+      title: '电子书精校版',
+      url: `${baseUrl}/ebook/1`,
+    });
+    assert.ok(Array.isArray(ebPicked.book.directDownloads) && ebPicked.book.directDownloads.length === 1);
+    assert.strictEqual(ebPicked.book.directDownloads[0].url, `${baseUrl}/files/book1.epub`);
+    assert.strictEqual(ebPicked.book.directDownloads[0].format, 'epub');
+  } finally {
+    mockSrv.close();
+  }
+});
+
+test('Legado 受限书源过滤：webView、验证码、登录墙与付费墙在导入预览与运行时直接过滤', async () => {
+  const http = require('http');
+  const legado = require('../app/lib/legado');
+  const base = (name, url, extra = {}) => ({
+    bookSourceName: name,
+    bookSourceUrl: url,
+    searchUrl: '/s?q={{key}}',
+    ruleSearch: { bookList: 'div.item', name: 'a@text', bookUrl: 'a@href' },
+    ...extra,
+  });
+
+  let reqCount = 0;
+  const mockSrv = http.createServer((mreq, mres) => {
+    reqCount++;
+    const u = new URL(mreq.url, 'http://127.0.0.1');
+    if (u.pathname === '/s-clean') {
+      mres.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      mres.end('<div class="item"><a href="/b/1">免费可读传</a></div>');
+    } else if (u.pathname === '/s-401') {
+      mres.writeHead(401, { 'Content-Type': 'text/plain; charset=utf-8' });
+      mres.end('unauthorized');
+    } else if (u.pathname === '/s-402') {
+      mres.writeHead(402, { 'Content-Type': 'text/plain; charset=utf-8' });
+      mres.end('payment required');
+    } else if (u.pathname === '/s-challenge') {
+      mres.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      mres.end('<html><head><title>Just a moment...</title></head><body>Checking your browser</body></html>');
+    } else {
+      mres.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      mres.end('ok');
+    }
+  });
+  await new Promise((r) => mockSrv.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${mockSrv.address().port}`;
+
+  try {
+    const libDir = copySample('gate-lib');
+    const dataDir = freshDir('gate-data');
+    const app = await startApp(dataDir, libDir);
+    await req(app.port, 'POST', '/api/settings', { enableSourceScripts: true });
+
+    const blocked = [
+      base('WV-search', 'https://wv1.example.com', { searchUrl: '/s?q={{key}}@js:java.webView(null,baseUrl,"")' }),
+      base('WV-jsLib', 'https://wv2.example.com', { jsLib: 'function f(){ java.startBrowserAwait("https://x.example.com","登录"); }' }),
+      base('WV-loginCheck', 'https://wv3.example.com', { loginCheckJs: 'java.startBrowserAwait(baseUrl,"验证")' }),
+      base('CAP-code', 'https://cap1.example.com', { jsLib: 'function f(){ return java.getVerificationCode("x"); }' }),
+      base('CAP-turnstile', 'https://cap2.example.com', { jsLib: 'if(window.turnstile){}' }),
+      base('CAP-comment', 'https://cap3.example.com', { bookSourceComment: '遇反爬需手动验证后使用' }),
+      base('LOGIN-url', 'https://lg1.example.com', { loginUrl: 'https://lg1.example.com/login.php' }),
+      base('LOGIN-pwd', 'https://lg2.example.com', { loginUi: JSON.stringify([{ name: '口令', type: 'password' }]) }),
+      base('LOGIN-btn', 'https://lg3.example.com', { loginUi: JSON.stringify([{ name: '网页登录', type: 'button' }]) }),
+      base('LOGIN-comment', 'https://lg4.example.com', { bookSourceComment: '需登录后才可搜索' }),
+      base('PAY-vip', 'https://pay1.example.com', { ruleToc: { chapterList: 'li', chapterName: 'a@text', isVip: '$.vip' } }),
+      base('PAY-pay', 'https://pay2.example.com', { ruleToc: { chapterList: 'li', chapterName: 'a@text', isPay: '$.paid' } }),
+      base('PAY-action', 'https://pay3.example.com', { ruleContent: { content: 'p@text', payAction: '/buy' } }),
+      base('PAY-comment', 'https://pay4.example.com', { bookSourceComment: 'VIP章节要登录购买' }),
+    ];
+    const allowed = [
+      base('CLEAN-negated', `${baseUrl}/#clean`, {
+        searchUrl: '/s-clean?q={{key}}',
+        bookSourceComment: '免费小说站，无需登录，无验证码，无需付费，全本免费阅读。',
+        loginUrl: 'https://home.example.com/',
+        loginUi: JSON.stringify([{ name: '排序', type: 'select', chars: ['热门', '最新'] }]),
+      }),
+      base('CLEAN-401', `${baseUrl}/#rt401`, { searchUrl: '/s-401?q={{key}}' }),
+      base('CLEAN-402', `${baseUrl}/#rt402`, { searchUrl: '/s-402?q={{key}}' }),
+      base('CLEAN-cap', `${baseUrl}/#rtcap`, { searchUrl: '/s-challenge?q={{key}}' }),
+    ];
+
+    // 1. 预览全部受限源均 ok=false 且带有对应 gates；干净源（含否定句备注）均 ok=true
+    const prev = await req(app.port, 'POST', '/api/sites/import-preview', {
+      json: JSON.stringify([...blocked, ...allowed]),
+      allowSearchOnly: true,
+    });
+    for (let i = 0; i < blocked.length; i++) {
+      assert.strictEqual(prev.items[i].ok, false, `expected blocked: ${blocked[i].bookSourceName}`);
+      assert.ok(prev.items[i].gates.length >= 1, `expected gates on: ${blocked[i].bookSourceName}`);
+    }
+    assert.ok(prev.items[0].gates.includes('webView'));
+    assert.ok(prev.items[3].gates.includes('captcha'));
+    assert.ok(prev.items[6].gates.includes('login'));
+    assert.ok(prev.items[10].gates.includes('paywall'));
+    for (let i = blocked.length; i < blocked.length + allowed.length; i++) {
+      assert.strictEqual(prev.items[i].ok, true, `expected allowed: ${prev.items[i].name} -> ${prev.items[i].reasons}`);
+    }
+
+    // 2. 即使 allowSearchOnly=true + allowScripts=true，受限源也不会被导入
+    const imp = await req(app.port, 'POST', '/api/sites/import-json', {
+      json: JSON.stringify([...blocked, ...allowed]),
+      allowSearchOnly: true,
+    });
+    assert.strictEqual(imp.added, allowed.length);
+    assert.strictEqual(imp.skippedCount, blocked.length);
+
+    // 3. 预标准化 JSON 导入也会拦截受限 Legado 源
+    const impNorm = await req(app.port, 'POST', '/api/sites/import-json', {
+      json: JSON.stringify([{
+        name: '预标准化付费源',
+        driver: 'legado',
+        homeUrl: 'https://prepay.example.com',
+        searchUrl: '/s?q={{key}}',
+        rule: { bookSourceUrl: 'https://prepay.example.com', ruleToc: { chapterList: 'li', chapterName: 'a@text', isVip: '$.vip' } },
+      }]),
+    });
+    assert.strictEqual(impNorm.added, 0);
+    assert.strictEqual(impNorm.skippedCount, 1);
+
+    // 4. 历史已存在的受限源（直接写入 sites.json）：scanPayload 标出 gates，全搜自动跳过不发请求，单搜返回过滤原因
+    const sitesFile = path.join(libDir, 'sites.json');
+    const curSites = JSON.parse(fs.readFileSync(sitesFile, 'utf8'));
+    curSites.push({
+      id: 'site-legacy-pay',
+      name: '历史付费源',
+      kind: '正版原站',
+      driver: 'legado',
+      homeUrl: `${baseUrl}/#legacy`,
+      searchUrl: '/legacy?q={{key}}',
+      rule: {
+        bookSourceUrl: `${baseUrl}/#legacy`,
+        ruleSearch: { bookList: 'div', name: 'a@text' },
+        ruleToc: { chapterList: 'li', chapterName: 'a@text', chapterUrl: 'a@href', isVip: '$.vip' },
+        ruleContent: { content: 'p@text' },
+      },
+    });
+    fs.writeFileSync(sitesFile, JSON.stringify(curSites, null, 2), 'utf8');
+
+    const st = await req(app.port, 'GET', '/api/state');
+    const legacy = st.library.sites.find((s) => s.id === 'site-legacy-pay');
+    assert.deepStrictEqual(legacy.gates, ['paywall']);
+
+    reqCount = 0;
+    const singleLegacy = await req(app.port, 'GET', '/api/discover/search?siteId=site-legacy-pay&q=test');
+    assert.strictEqual(reqCount, 0);
+    assert.strictEqual(singleLegacy.statuses[0].ok, false);
+    assert.ok(singleLegacy.statuses[0].error.includes('付费墙'));
+
+    const allSearch = await req(app.port, 'GET', '/api/discover/search?q=test');
+    assert.ok(!allSearch.statuses.some((x) => x.id === 'site-legacy-pay'));
+    assert.ok(allSearch.results.some((x) => x.title === '免费可读传'));
+
+    // 5. 运行时 HTTP 401/402 与验证码页被识别拦截
+    const s401 = allSearch.statuses.find((x) => x.name === 'CLEAN-401');
+    const s402 = allSearch.statuses.find((x) => x.name === 'CLEAN-402');
+    const sCap = allSearch.statuses.find((x) => x.name === 'CLEAN-cap');
+    assert.strictEqual(s401.ok, false);
+    assert.ok(s401.error.includes('401') || s401.error.includes('登录墙'));
+    assert.strictEqual(s402.ok, false);
+    assert.ok(s402.error.includes('402') || s402.error.includes('付费墙'));
+    assert.strictEqual(sCap.ok, false);
+    assert.ok(sCap.error.includes('验证码'));
+
+    // 6. detectSourceGates 对非 Legado 源返回空数组
+    assert.deepStrictEqual(legado.detectSourceGates({ driver: 'opds', homeUrl: 'https://opds.example.com/login' }), []);
+  } finally {
+    mockSrv.close();
+  }
+});

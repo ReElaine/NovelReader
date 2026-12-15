@@ -86,7 +86,8 @@ const S = {
   lib: null, books: [], findings: [], sites: [], progress: {}, git: null,
   view: 'library', selBook: null, selFind: null, tag: null, filter: 'all', siteKind: 'all',
   siteMode: 'discover', discoverSiteId: '', discoverLoading: false, discoverResults: [], discoverStatuses: [], discoverTouched: false,
-  exploreCats: {}, exploreActive: null, exploreExpanded: false,
+  discoverFilter: 'all', discoverQueryFilter: '', discoverSort: 'default', siteManageQuery: '',
+  exploreCats: {}, exploreActive: null, exploreExpanded: false, exploreFilter: '',
   newKeys: new Set(), knownKeys: null,
   reader: null, prompt: {},
   jobs: [], jobHandled: new Set(), jobPollTimer: null,
@@ -102,8 +103,13 @@ const DRIVER_LABELS = {
   html: '自定义 HTML',
   link: '外链导航',
 };
+const GATE_LABELS = { webView: 'webView', captcha: '验证码', login: '登录墙', paywall: '付费墙' };
+const isGatedSite = (s) => !!(s && Array.isArray(s.gates) && s.gates.length);
 const isDirectSite = (s) => !!(s && s.driver && s.driver !== 'link');
 const hasExplore = (s) => !!(s && s.driver === 'legado' && s.rule && s.rule.exploreUrl);
+const isExploreOnlySite = (s) => !!(s && s.driver === 'legado' && hasExplore(s) && !s.searchUrl);
+const hasSourceVarsUi = (s) => !!(s && s.driver === 'legado' && s.rule && (s.rule.loginUi || s.rule.variableComment || s.rule.loginUrl));
+const hasSourceDownloads = (s) => !!(s && s.driver === 'legado' && s.rule && (s.rule.sourceType === 3 || (s.rule.ruleBookInfo && s.rule.ruleBookInfo.downloadUrls)));
 const isBrowsableSite = (s) => !!(s && (s.driver === 'opds' || hasExplore(s) || ((s.driver === 'json' || s.driver === 'html') && s.feedUrl)));
 const hasLocalFile = (b) => !!(b && b.file && b.fileExists);
 const isReadableBook = (b) => hasLocalFile(b) || !!(b && b.canReadOnline);
@@ -550,15 +556,23 @@ function showUpdateModal() {
   }, '立即更新并重启', 'accent');
 }
 
+function resetDiscoverFilters() {
+  S.discoverFilter = 'all';
+  S.discoverQueryFilter = '';
+  S.discoverSort = 'default';
+}
+
 function resetDiscover() {
   S.discoverSiteId = '';
   S.discoverResults = [];
   S.discoverStatuses = [];
   S.discoverTouched = false;
   S.discoverLoading = false;
+  resetDiscoverFilters();
   S.exploreCats = {};
   S.exploreActive = null;
   S.exploreExpanded = false;
+  S.exploreFilter = '';
 }
 
 function renderOnboarding() {
@@ -877,6 +891,40 @@ function setSiteMode(mode) {
   $('#manageSitesPane').classList.toggle('hidden', mode !== 'manage');
 }
 
+function renderExploreChipsHtml(site, cats) {
+  const q = String(S.exploreFilter || '').trim().toLowerCase();
+  const LIMIT = 28;
+  const filtered = q
+    ? cats.filter((c) => !c.isGroup && String(c.title || '').toLowerCase().includes(q))
+    : cats;
+  const isExpanded = !!S.exploreExpanded || !!q;
+  const shown = isExpanded ? filtered : filtered.slice(0, LIMIT);
+  const activeUrl = S.exploreActive && S.exploreActive.siteId === site.id ? S.exploreActive.url : '';
+  if (!shown.length) {
+    return '<span class="muted" style="font-size:12px">没有匹配的频道</span>';
+  }
+  return shown.map((c) => c.isGroup
+    ? `<span class="explore-group">${esc(c.title)}</span>`
+    : `<button type="button" class="explore-chip ${activeUrl === c.url ? 'active' : ''}" data-ex-url="${esc(c.url)}" data-ex-title="${esc(c.title)}">${esc(c.title)}</button>`
+  ).join('');
+}
+
+function updateExploreChipsOnly() {
+  const bar = $('#discoverExploreBar');
+  const site = S.discoverSiteId ? S.sites.find((s) => s.id === S.discoverSiteId) : null;
+  const entry = site && S.exploreCats[site.id];
+  const wrap = bar && $('[data-ex-chips]', bar);
+  if (!site || !entry || !wrap) return;
+  const cats = entry.categories || [];
+  const q = String(S.exploreFilter || '').trim();
+  const hasGroups = !q && cats.some((c) => c.isGroup);
+  wrap.classList.toggle('expanded', !!S.exploreExpanded || !!q);
+  wrap.classList.toggle('has-groups', hasGroups);
+  wrap.innerHTML = renderExploreChipsHtml(site, cats);
+  const toggleBtn = $('[data-ex-toggle]', bar);
+  if (toggleBtn) toggleBtn.classList.toggle('hidden', !!q);
+}
+
 function renderExploreBar() {
   const bar = $('#discoverExploreBar');
   const site = S.discoverSiteId ? S.sites.find((s) => s.id === S.discoverSiteId) : null;
@@ -886,34 +934,43 @@ function renderExploreBar() {
     return;
   }
   bar.classList.remove('hidden');
+  const varsBtn = hasSourceVarsUi(site)
+    ? '<button type="button" class="btn ghost sm" data-ex-vars="1" title="配置该书源的筛选选项、变量或请求头（仅存本机）">源筛选 / 变量</button>'
+    : '';
   const entry = S.exploreCats[site.id];
   if (!entry || entry.loading) {
-    bar.innerHTML = `<div class="explore-bar-head"><strong>${esc(site.name)} · 推荐 / 分类 / 排行</strong><span class="muted">正在解析频道…</span></div>`;
+    bar.innerHTML = `<div class="explore-bar-head"><div><strong>${esc(site.name)} · 推荐 / 分类 / 排行</strong> <span class="muted">正在解析频道…</span></div><div class="explore-bar-actions">${varsBtn}</div></div>`;
     return;
   }
   if (entry.error) {
-    bar.innerHTML = `<div class="explore-bar-head"><strong>${esc(site.name)} · 推荐 / 分类 / 排行</strong><span class="badge warn">${esc(entry.error)}</span></div>`;
+    bar.innerHTML = `<div class="explore-bar-head"><div><strong>${esc(site.name)} · 推荐 / 分类 / 排行</strong> <span class="badge warn">${esc(entry.error)}</span></div><div class="explore-bar-actions">${varsBtn}</div></div>`;
     return;
   }
   const cats = entry.categories || [];
   if (!cats.length) {
-    bar.classList.add('hidden');
-    bar.innerHTML = '';
+    if (varsBtn) {
+      bar.innerHTML = `<div class="explore-bar-head"><div><strong>${esc(site.name)}</strong> <span class="muted">未解析出分类频道</span></div><div class="explore-bar-actions">${varsBtn}</div></div>`;
+    } else {
+      bar.classList.add('hidden');
+      bar.innerHTML = '';
+    }
     return;
   }
-  const LIMIT = 20;
-  const shown = S.exploreExpanded ? cats : cats.slice(0, LIMIT);
-  const activeUrl = S.exploreActive && S.exploreActive.siteId === site.id ? S.exploreActive.url : '';
+  const LIMIT = 28;
+  const channelCount = cats.filter((c) => !c.isGroup).length;
+  const q = String(S.exploreFilter || '').trim();
+  const hasGroups = !q && cats.some((c) => c.isGroup);
   bar.innerHTML = `
     <div class="explore-bar-head">
-      <div><strong>${esc(site.name)}</strong> <span class="muted">推荐 · 分类 · 排行（${cats.filter((c) => !c.isGroup).length} 个频道）</span></div>
-      ${cats.length > LIMIT ? `<button type="button" class="btn ghost sm" data-ex-toggle="1">${S.exploreExpanded ? '收起' : `展开全部 (${cats.length})`}</button>` : ''}
+      <div><strong>${esc(site.name)}</strong> <span class="muted">推荐 · 分类 · 排行（${channelCount} 个频道）</span></div>
+      <div class="explore-bar-actions">
+        ${cats.length > 24 ? `<input type="search" class="explore-filter-input" data-ex-filter="1" value="${esc(S.exploreFilter)}" placeholder="筛选频道…">` : ''}
+        ${varsBtn}
+        ${cats.length > LIMIT ? `<button type="button" class="btn ghost sm${q ? ' hidden' : ''}" data-ex-toggle="1">${S.exploreExpanded ? '收起' : `展开全部 (${channelCount})`}</button>` : ''}
+      </div>
     </div>
-    <div class="explore-chips">
-      ${shown.map((c) => c.isGroup
-        ? `<span class="explore-group">${esc(c.title)}</span>`
-        : `<button type="button" class="explore-chip ${activeUrl === c.url ? 'active' : ''}" data-ex-url="${esc(c.url)}" data-ex-title="${esc(c.title)}">${esc(c.title)}</button>`
-      ).join('')}
+    <div class="explore-chips${S.exploreExpanded || q ? ' expanded' : ''}${hasGroups ? ' has-groups' : ''}" data-ex-chips="1">
+      ${renderExploreChipsHtml(site, cats)}
     </div>`;
 }
 
@@ -940,6 +997,7 @@ async function runExplore(siteId, url, title, pageNum = 1) {
   S.exploreActive = { siteId, url, title, page: pageNum, hasMore: false };
   S.discoverLoading = true;
   S.discoverTouched = true;
+  resetDiscoverFilters();
   renderDiscover();
   try {
     const params = new URLSearchParams({ siteId, url, page: String(pageNum) });
@@ -956,83 +1014,106 @@ async function runExplore(siteId, url, title, pageNum = 1) {
   }
 }
 
-function renderDiscover() {
-  $('#siteCountBadge').textContent = S.lib ? `(${S.sites.length})` : '';
-  const chipBar = $('#discoverSourceBar');
-  const statusEl = $('#discoverStatuses');
+function dedupPickTags(it, limit = 5) {
+  const skip = new Set(
+    [it.status, it.ratingText, it.popularity, it.wordCount]
+      .map((x) => String(x || '').trim().toLowerCase())
+      .filter(Boolean)
+  );
+  const out = [];
+  const seen = new Set();
+  for (const raw of it.tags || []) {
+    const t = String(raw || '').trim();
+    const k = t.toLowerCase();
+    if (!t || skip.has(k) || seen.has(k)) continue;
+    seen.add(k);
+    out.push(t);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+function getFilteredDiscoverEntries() {
+  const f = S.discoverFilter || 'all';
+  const q = String(S.discoverQueryFilter || '').trim().toLowerCase();
+  const entries = [];
+  for (let i = 0; i < S.discoverResults.length; i++) {
+    const it = S.discoverResults[i];
+    const st = String(it.status || '');
+    const tags = Array.isArray(it.tags) ? it.tags : [];
+    const dls = Array.isArray(it.downloads) ? it.downloads : [];
+    if (f === 'done' && !/完结|完本/.test(st) && !tags.some((t) => /完结|完本/.test(t))) continue;
+    if (f === 'serial' && !/连载/.test(st) && !tags.some((t) => /连载/.test(t))) continue;
+    if (f === 'rated' && !(Number.isFinite(Number(it.rating)) && it.rating !== null && it.rating !== '')) continue;
+    if (f === 'read' && !it.canPullChapters) continue;
+    if (f === 'dl' && !dls.length) continue;
+    if (q) {
+      const hay = `${it.title || ''} ${it.author || ''} ${it.sourceName || ''} ${tags.join(' ')}`.toLowerCase();
+      if (!hay.includes(q)) continue;
+    }
+    entries.push({ it, origIdx: i });
+  }
+  if (S.discoverSort === 'rating') {
+    entries.sort((a, b) => {
+      const ra = a.it.rating !== null && a.it.rating !== undefined && a.it.rating !== '' ? Number(a.it.rating) : -1;
+      const rb = b.it.rating !== null && b.it.rating !== undefined && b.it.rating !== '' ? Number(b.it.rating) : -1;
+      return (rb - ra) || (a.origIdx - b.origIdx);
+    });
+  } else if (S.discoverSort === 'words') {
+    entries.sort((a, b) => ((Number(b.it.wordCountNum) || 0) - (Number(a.it.wordCountNum) || 0)) || (a.origIdx - b.origIdx));
+  }
+  return entries;
+}
+
+function renderDiscoverFilterBar() {
+  const bar = $('#discoverFilterBar');
+  if (!S.lib || S.discoverLoading || !S.discoverResults.length) {
+    bar.classList.add('hidden');
+    bar.innerHTML = '';
+    return;
+  }
+  bar.classList.remove('hidden');
+  const pills = [
+    ['all', '全部'],
+    ['done', '完结'],
+    ['serial', '连载'],
+    ['rated', '有评分'],
+    ['read', '可直读'],
+    ['dl', '有直链'],
+  ];
+  bar.innerHTML = `
+    <div class="pill-group sm">
+      ${pills.map(([k, label]) => `<button type="button" class="pill ${S.discoverFilter === k ? 'active' : ''}" data-dfilter="${k}">${label}</button>`).join('')}
+    </div>
+    <input type="search" class="discover-q-filter" data-dqfilter="1" value="${esc(S.discoverQueryFilter)}" placeholder="二次筛选书名 / 作者 / 标签…">
+    <select class="discover-sort-select" data-dsort="1" aria-label="排序方式">
+      <option value="default" ${S.discoverSort === 'default' ? 'selected' : ''}>默认排序</option>
+      <option value="rating" ${S.discoverSort === 'rating' ? 'selected' : ''}>评分从高到低</option>
+      <option value="words" ${S.discoverSort === 'words' ? 'selected' : ''}>字数从多到少</option>
+    </select>
+    <span class="muted" style="font-size:12px" data-dfilter-count="1"></span>`;
+}
+
+function renderDiscoverList() {
   const listEl = $('#discoverList');
-  const pagerEl = $('#discoverPager');
-
-  if (!S.lib) {
-    chipBar.innerHTML = '';
-    $('#discoverExploreBar').classList.add('hidden');
-    statusEl.innerHTML = '';
-    pagerEl.classList.add('hidden');
-    listEl.innerHTML = `<li class="empty-state">
-      <div class="empty-icon">${IC.globe}</div>
-      <h3>请先连接书库</h3>
-      <p>连接你的远端书库后，就能在软件内直接搜书挑书、一键入库并同步到 GitHub。</p>
-      <button class="btn primary" data-go="library">前往连接书库</button>
-    </li>`;
-    return;
+  const entries = getFilteredDiscoverEntries();
+  const cntEl = $('[data-dfilter-count]', $('#discoverFilterBar'));
+  if (cntEl) {
+    cntEl.textContent = entries.length === S.discoverResults.length
+      ? `${entries.length} 本`
+      : `显示 ${entries.length} / ${S.discoverResults.length} 本`;
   }
-
-  const directSites = S.sites.filter(isDirectSite);
-  if (S.discoverSiteId && !directSites.some((s) => s.id === S.discoverSiteId)) S.discoverSiteId = '';
-
-  chipBar.innerHTML = directSites.length ? [
-    `<button type="button" class="source-chip ${!S.discoverSiteId ? 'active' : ''}" data-dsite="">全部直连源 <span class="chip-sub">${directSites.length}</span></button>`,
-    ...directSites.map((s) => {
-      let sub = '';
-      if (s.hasScript && !S.settings.enableSourceScripts) sub = '脚本关';
-      else if (hasExplore(s)) sub = '推荐/分类';
-      else if (isBrowsableSite(s)) sub = '可逛/直下';
-      return `<button type="button" class="source-chip ${S.discoverSiteId === s.id ? 'active' : ''}" data-dsite="${esc(s.id)}">${esc(s.name)}${sub ? ` <span class="chip-sub">${sub}</span>` : ''}</button>`;
-    }),
-  ].join('') : '';
-
-  renderExploreBar();
-
-  statusEl.innerHTML = S.discoverStatuses.map((st) =>
-    st.ok
-      ? `<span class="badge ${st.count ? 'ok' : ''}">${esc(st.name)} · ${st.count} 本</span>`
-      : `<span class="badge warn" title="${esc(st.error || '')}">${esc(st.name)} · ${esc((st.error || '不可用').slice(0, 26))}</span>`
-  ).join('');
-
-  if (S.discoverLoading) {
-    pagerEl.classList.add('hidden');
-    listEl.innerHTML = `<li class="loading-state"><div class="spinner"></div><div>${S.exploreActive ? `正在加载「${esc(S.exploreActive.title)}」…` : '正在从书源检索书籍…'}</div></li>`;
-    return;
-  }
-
-  if (!directSites.length) {
-    pagerEl.classList.add('hidden');
-    listEl.innerHTML = `<li class="empty-state">
-      <div class="empty-icon">${IC.sparkles}</div>
-      <h3>还没有配置站内书源</h3>
-      <p>可导入标准 Legado 3.0 书源（支持远程链接 / 本地文件 / JSON 粘贴；含脚本书源需先在设置中开启），或添加你自己的 OPDS / 自定义书源。</p>
-      <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
-        <button class="btn primary" data-dact="import-json">${IC.upload}<span>导入书源 (链接 / JSON)</span></button>
-        <button class="btn" data-dact="add-opds">${IC.plus}<span>添加 OPDS / 自定义书源</span></button>
-      </div>
-    </li>`;
-    return;
-  }
-
-  if (!S.discoverResults.length) {
-    pagerEl.classList.add('hidden');
-    const hasBrowse = directSites.some(isBrowsableSite);
+  if (!entries.length) {
     listEl.innerHTML = `<li class="empty-state">
       <div class="empty-icon">${IC.search}</div>
-      <h3>${S.discoverTouched ? '没有检索到匹配的书' : '在软件内直接挑书'}</h3>
-      <p>${S.discoverTouched ? '换个关键词试试，或切换到其他书源 / 分类频道。' : '在上方输入书名或作者即可并发搜书；点击带「推荐/分类」的书源或点「推荐 / 逛书单」可直接浏览各站排行榜与分类。'}</p>
-      ${hasBrowse ? `<button class="btn primary" data-dact="browse-now">${IC.bookOpen}<span>逛推荐 / 分类 / 排行</span></button>` : ''}
+      <h3>当前筛选条件下暂无结果</h3>
+      <p>试试切回「全部」或清空二次筛选关键词。</p>
     </li>`;
     return;
   }
-
-  listEl.innerHTML = S.discoverResults.map((it, idx) => {
-    const fmt = it.downloads[0] ? it.downloads[0].format.toUpperCase() : (it.canPullChapters ? '在线' : '原站');
+  listEl.innerHTML = entries.map(({ it, origIdx: idx }) => {
+    const dls = Array.isArray(it.downloads) ? it.downloads : [];
+    const fmt = dls[0] ? dls[0].format.toUpperCase() : (it.canPullChapters ? '在线' : '原站');
     let mainBtn = '';
     let secBtn = '';
     if (it.existingBookId) {
@@ -1049,23 +1130,28 @@ function renderDiscover() {
     const summaryHtml = it.summary
       ? `<div class="pick-summary">${esc(it.summary)}</div>`
       : (it.hasBookInfo ? '<div class="pick-summary empty" data-dact="preview" data-idx="' + idx + '" style="cursor:pointer">点击卡片加载封面与完整简介…</div>' : '');
+    const authorLine = [it.author || '佚名', it.status, it.wordCount].filter(Boolean).join(' · ');
+    const lastChLine = [it.lastChapter ? `最新：${it.lastChapter}` : '', it.updatedAt].filter(Boolean).join(' · ');
+    const shownTags = dedupPickTags(it, 5);
 
     return `<li class="pick-card" data-idx="${idx}">
       <div class="pick-top" data-dact="preview" data-idx="${idx}">
         ${coverHtml(it, '', fmt)}
         <div class="pick-meta">
           <div class="pick-title">${esc(it.title)}</div>
-          <div class="pick-author">${esc(it.author || '佚名')}${it.status ? ' · ' + esc(it.status) : ''}</div>
+          <div class="pick-author">${esc(authorLine)}</div>
           <div class="pick-tags">
+            ${it.ratingText ? `<span class="badge rating">★ ${esc(it.ratingText)}</span>` : ''}
+            ${it.popularity ? `<span class="badge hot">${esc(it.popularity)}</span>` : ''}
             <span class="badge accent">${esc(it.sourceName)}</span>
             ${it.canPullChapters ? '<span class="badge ok">可在线读</span>' : ''}
-            ${it.downloads.map((d) => `<span class="badge ok">${esc(d.label)}</span>`).join('')}
-            ${it.tags.slice(0, 2).map((t) => `<span class="badge">${esc(t)}</span>`).join('')}
+            ${dls.map((d) => `<span class="badge ok">${esc(d.label || d.format.toUpperCase())}</span>`).join('')}
+            ${shownTags.map((t) => `<span class="badge">${esc(t)}</span>`).join('')}
           </div>
         </div>
       </div>
       ${summaryHtml}
-      ${it.lastChapter ? `<div class="pick-lastch" title="${esc(it.lastChapter)}">最新：${esc(it.lastChapter)}</div>` : ''}
+      ${lastChLine ? `<div class="pick-lastch" title="${esc(lastChLine)}">${esc(lastChLine)}</div>` : ''}
       <div class="pick-actions">
         ${mainBtn}
         ${secBtn}
@@ -1074,6 +1160,96 @@ function renderDiscover() {
       </div>
     </li>`;
   }).join('');
+}
+
+function renderDiscover() {
+  $('#siteCountBadge').textContent = S.lib ? `(${S.sites.length})` : '';
+  const chipBar = $('#discoverSourceBar');
+  const statusEl = $('#discoverStatuses');
+  const filterBar = $('#discoverFilterBar');
+  const listEl = $('#discoverList');
+  const pagerEl = $('#discoverPager');
+
+  if (!S.lib) {
+    chipBar.innerHTML = '';
+    $('#discoverExploreBar').classList.add('hidden');
+    statusEl.innerHTML = '';
+    filterBar.classList.add('hidden');
+    pagerEl.classList.add('hidden');
+    listEl.innerHTML = `<li class="empty-state">
+      <div class="empty-icon">${IC.globe}</div>
+      <h3>请先连接书库</h3>
+      <p>连接你的远端书库后，就能在软件内直接搜书挑书、一键入库并同步到 GitHub。</p>
+      <button class="btn primary" data-go="library">前往连接书库</button>
+    </li>`;
+    return;
+  }
+
+  const directSites = S.sites.filter((s) => isDirectSite(s) && !isGatedSite(s));
+  if (S.discoverSiteId && !directSites.some((s) => s.id === S.discoverSiteId)) S.discoverSiteId = '';
+  const selSite = S.discoverSiteId ? directSites.find((s) => s.id === S.discoverSiteId) : null;
+
+  chipBar.innerHTML = directSites.length ? [
+    `<button type="button" class="source-chip ${!S.discoverSiteId ? 'active' : ''}" data-dsite="">全部直连源 <span class="chip-sub">${directSites.length}</span></button>`,
+    ...directSites.map((s) => {
+      let sub = '';
+      if (s.hasScript && !S.settings.enableSourceScripts) sub = '脚本关';
+      else if (isExploreOnlySite(s)) sub = '仅发现';
+      else if (hasSourceDownloads(s)) sub = '直下';
+      else if (hasExplore(s)) sub = '推荐/分类';
+      else if (isBrowsableSite(s)) sub = '可逛/直下';
+      return `<button type="button" class="source-chip ${S.discoverSiteId === s.id ? 'active' : ''}" data-dsite="${esc(s.id)}">${esc(s.name)}${sub ? ` <span class="chip-sub">${sub}</span>` : ''}</button>`;
+    }),
+    ...(selSite && hasSourceVarsUi(selSite) && !hasExplore(selSite)
+      ? [`<button type="button" class="btn ghost sm" data-dvars="${esc(selSite.id)}" title="配置该书源的筛选选项、变量或请求头（仅存本机）">源筛选 / 变量</button>`]
+      : []),
+  ].join('') : '';
+
+  renderExploreBar();
+
+  statusEl.innerHTML = S.discoverStatuses.map((st) =>
+    st.ok
+      ? `<span class="badge ${st.count ? 'ok' : ''}">${esc(st.name)}${st.note && !st.count ? ` · ${esc(st.note)}` : ` · ${st.count} 本`}</span>`
+      : `<span class="badge warn" title="${esc(st.error || '')}">${esc(st.name)} · ${esc((st.error || '不可用').slice(0, 26))}</span>`
+  ).join('');
+
+  if (S.discoverLoading) {
+    filterBar.classList.add('hidden');
+    pagerEl.classList.add('hidden');
+    listEl.innerHTML = `<li class="loading-state"><div class="spinner"></div><div>${S.exploreActive ? `正在加载「${esc(S.exploreActive.title)}」…` : '正在从书源检索书籍…'}</div></li>`;
+    return;
+  }
+
+  if (!directSites.length) {
+    filterBar.classList.add('hidden');
+    pagerEl.classList.add('hidden');
+    listEl.innerHTML = `<li class="empty-state">
+      <div class="empty-icon">${IC.sparkles}</div>
+      <h3>还没有配置站内书源</h3>
+      <p>可导入标准 Legado 3.0 书源（支持远程链接 / 本地文件 / JSON 粘贴；含脚本书源需先在设置中开启），或添加你自己的 OPDS / 自定义书源。</p>
+      <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
+        <button class="btn primary" data-dact="import-json">${IC.upload}<span>导入书源 (链接 / JSON)</span></button>
+        <button class="btn" data-dact="add-opds">${IC.plus}<span>添加 OPDS / 自定义书源</span></button>
+      </div>
+    </li>`;
+    return;
+  }
+
+  if (!S.discoverResults.length) {
+    filterBar.classList.add('hidden');
+    pagerEl.classList.add('hidden');
+    const hasBrowse = directSites.some(isBrowsableSite);
+    listEl.innerHTML = `<li class="empty-state">
+      <div class="empty-icon">${IC.search}</div>
+      <h3>${S.discoverTouched ? '没有检索到匹配的书' : '在软件内直接挑书'}</h3>
+      <p>${S.discoverTouched ? '换个关键词试试，或切换到其他书源 / 分类频道。' : '在上方输入书名或作者即可并发搜书；点击带「推荐/分类」的书源或点「推荐 / 逛书单」可直接浏览各站排行榜与分类。'}</p>
+      ${hasBrowse ? `<button class="btn primary" data-dact="browse-now">${IC.bookOpen}<span>逛推荐 / 分类 / 排行</span></button>` : ''}
+    </li>`;
+    return;
+  }
+
+  renderDiscoverFilterBar();
+  renderDiscoverList();
 
   if (S.exploreActive && (S.exploreActive.page > 1 || S.exploreActive.hasMore)) {
     pagerEl.classList.remove('hidden');
@@ -1095,6 +1271,7 @@ async function runDiscover(query, siteId) {
   S.exploreActive = null;
   S.discoverLoading = true;
   S.discoverTouched = true;
+  resetDiscoverFilters();
   renderDiscover();
   $('#discoverSearchBtn').disabled = true;
   try {
@@ -1156,20 +1333,37 @@ async function pickResult(idx, btnEl) {
 function previewResult(idx) {
   const it = S.discoverResults[idx];
   if (!it) return;
-  const dl0 = it.downloads[0];
-  const fmt = dl0 ? dl0.label : (it.canPullChapters ? '在线' : '原站');
+  const fmtOf = () => {
+    const d0 = it.downloads && it.downloads[0];
+    return d0 ? (d0.label || d0.format.toUpperCase()) : (it.canPullChapters ? '在线' : '原站');
+  };
+  const metaTextOf = () => [it.author || '佚名', it.status, it.wordCount, `来源：${it.sourceName}`].filter(Boolean).join(' · ');
+  const tagsHtmlOf = () => [
+    it.ratingText ? `<span class="badge rating">★ ${esc(it.ratingText)}</span>` : '',
+    it.popularity ? `<span class="badge hot">${esc(it.popularity)}</span>` : '',
+    ...dedupPickTags(it, 20).map((t) => `<span class="badge">${esc(t)}</span>`),
+  ].join('');
+  const extraHtmlOf = () => {
+    const lines = [];
+    const lastCh = [it.lastChapter, it.updatedAt].filter(Boolean).join(' · ');
+    if (lastCh) lines.push(`<div class="muted" style="font-size:12.5px;margin-bottom:6px">最新章节：${esc(lastCh)}</div>`);
+    if (it.downloads && it.downloads.length) {
+      lines.push(`<div class="muted" style="font-size:12.5px;margin-bottom:6px">可用直链：${it.downloads.map((d) => esc(d.label || d.format.toUpperCase())).join(' / ')}</div>`);
+    }
+    return lines.join('');
+  };
   const html = `
     <div style="display:flex;gap:14px;align-items:flex-start;margin-bottom:14px">
-      <div id="previewCoverSlot">${coverHtml(it, 'lg', fmt)}</div>
+      <div id="previewCoverSlot">${coverHtml(it, 'lg', fmtOf())}</div>
       <div style="min-width:0;flex:1">
         <div style="font-size:18px;font-weight:650;margin-bottom:4px">${esc(it.title)}</div>
-        <div id="previewMetaSlot" class="muted" style="font-size:13px;margin-bottom:8px">${esc(it.author || '佚名')}${it.status ? ' · ' + esc(it.status) : ''} · 来源：${esc(it.sourceName)}</div>
-        <div id="previewTagsSlot" class="pick-tags">${it.tags.map((t) => `<span class="badge">${esc(t)}</span>`).join('')}</div>
+        <div id="previewMetaSlot" class="muted" style="font-size:13px;margin-bottom:8px">${esc(metaTextOf())}</div>
+        <div id="previewTagsSlot" class="pick-tags">${tagsHtmlOf()}</div>
       </div>
     </div>
     <div id="previewSummarySlot">${it.summary ? `<div class="pre" style="font-size:13.5px;color:var(--text-2);margin-bottom:12px">${esc(it.summary)}</div>` : `<div class="muted" style="margin-bottom:12px">${it.hasBookInfo && !it._infoLoaded ? '正在从详情页补全封面与简介…' : '暂无简介'}</div>`}</div>
-    ${it.lastChapter ? `<div class="muted" style="font-size:12.5px;margin-bottom:8px">最新章节：${esc(it.lastChapter)}</div>` : ''}
-    ${it.downloads.length ? `<div class="muted" style="font-size:12.5px">可用直链：${it.downloads.map((d) => esc(d.label)).join(' / ')}</div>` : ''}`;
+    <div data-preview-extra="1">${extraHtmlOf()}</div>
+    ${it.hasReviews ? '<div data-preview-reviews="1" style="margin-top:12px"><button type="button" class="btn sm" data-load-reviews="1">加载站内书评</button></div>' : ''}`;
   const canReadNow = !!(it.existingBookId && (it.existingHasFile || it.existingCanReadOnline));
   const okText = canReadNow ? '立即阅读' : (it.existingBookId ? '去书架查看' : '加入书架');
   openForm('书目预览', html, async () => {
@@ -1178,7 +1372,33 @@ function previewResult(idx) {
     else await pickResult(idx);
   }, okText, 'primary');
 
-  if (it.hasBookInfo && !it._infoLoaded && (!it.coverUrl || !it.summary || !it.author)) {
+  const bodyEl = $('#modalBody');
+  const revBtn = $('[data-load-reviews]', bodyEl);
+  if (revBtn) {
+    revBtn.onclick = async () => {
+      const slot = $('[data-preview-reviews]', bodyEl);
+      revBtn.disabled = true;
+      revBtn.textContent = '正在加载书评…';
+      try {
+        const r = await api(`/api/discover/reviews?siteId=${encodeURIComponent(it.sourceId)}&bookUrl=${encodeURIComponent(it.url)}`);
+        const list = (r && r.reviews) || [];
+        if (!slot) return;
+        if (!list.length) {
+          slot.innerHTML = '<div class="muted" style="font-size:12.5px">暂无可解析的站内书评</div>';
+          return;
+        }
+        slot.innerHTML = `<div class="field-caption" style="margin-bottom:6px">站内书评（${list.length}）</div><div class="preview-review-list">${list.map((rv) => `
+          <div class="preview-review-item">
+            <div class="preview-review-head"><strong>${esc(rv.author || '书友')}</strong>${rv.time ? `<span class="muted">${esc(rv.time)}</span>` : ''}</div>
+            <div class="preview-review-body">${esc(rv.content)}</div>
+          </div>`).join('')}</div>`;
+      } catch (e) {
+        if (slot) slot.innerHTML = `<div class="muted" style="font-size:12.5px;color:var(--warn)">书评加载失败：${esc(e.message)}</div>`;
+      }
+    };
+  }
+
+  if (it.hasBookInfo && !it._infoLoaded && (!it.coverUrl || !it.summary || !it.author || (!it.wordCount && !(it.downloads && it.downloads.length)))) {
     it._infoLoaded = true;
     api(`/api/discover/info?siteId=${encodeURIComponent(it.sourceId)}&bookUrl=${encodeURIComponent(it.url)}`).then((r) => {
       const info = r && r.info;
@@ -1187,17 +1407,34 @@ function previewResult(idx) {
       if (info.summary && (!it.summary || info.summary.length > it.summary.length)) it.summary = info.summary;
       if (info.author && !it.author) it.author = info.author;
       if (info.status && !it.status) it.status = info.status;
+      if (info.wordCount && !it.wordCount) it.wordCount = info.wordCount;
+      if (info.wordCountNum && !it.wordCountNum) it.wordCountNum = info.wordCountNum;
+      if (info.rating !== null && info.rating !== undefined && (it.rating === null || it.rating === undefined)) it.rating = info.rating;
+      if (info.ratingText && !it.ratingText) it.ratingText = info.ratingText;
+      if (info.popularity && !it.popularity) it.popularity = info.popularity;
+      if (info.updatedAt && !it.updatedAt) it.updatedAt = info.updatedAt;
       if (info.lastChapter && !it.lastChapter) it.lastChapter = info.lastChapter;
-      if (info.tags && info.tags.length && !it.tags.length) it.tags = info.tags;
+      if (Array.isArray(info.tags) && info.tags.length) {
+        it.tags = [...new Set([...(it.tags || []), ...info.tags])];
+      }
+      if (Array.isArray(info.downloads) && info.downloads.length) {
+        const seen = new Set((it.downloads || []).map((d) => d.url));
+        it.downloads = [...(it.downloads || [])];
+        for (const d of info.downloads) {
+          if (d && d.url && !seen.has(d.url)) { seen.add(d.url); it.downloads.push(d); }
+        }
+      }
       const cSlot = $('#previewCoverSlot');
       const mSlot = $('#previewMetaSlot');
       const tSlot = $('#previewTagsSlot');
       const sSlot = $('#previewSummarySlot');
-      if (cSlot) cSlot.innerHTML = coverHtml(it, 'lg', fmt);
-      if (mSlot) mSlot.textContent = `${it.author || '佚名'}${it.status ? ' · ' + it.status : ''} · 来源：${it.sourceName}`;
-      if (tSlot) tSlot.innerHTML = it.tags.map((t) => `<span class="badge">${esc(t)}</span>`).join('');
+      const eSlot = $('[data-preview-extra]', $('#modalBody'));
+      if (cSlot) cSlot.innerHTML = coverHtml(it, 'lg', fmtOf());
+      if (mSlot) mSlot.textContent = metaTextOf();
+      if (tSlot) tSlot.innerHTML = tagsHtmlOf();
       if (sSlot) sSlot.innerHTML = it.summary ? `<div class="pre" style="font-size:13.5px;color:var(--text-2);margin-bottom:12px">${esc(it.summary)}</div>` : '<div class="muted" style="margin-bottom:12px">暂无简介</div>';
-      renderDiscover();
+      if (eSlot) eSlot.innerHTML = extraHtmlOf();
+      renderDiscoverList();
     }).catch(() => {
       const sSlot = $('#previewSummarySlot');
       if (sSlot && !it.summary) sSlot.innerHTML = '<div class="muted" style="margin-bottom:12px">暂无简介</div>';
@@ -1205,8 +1442,87 @@ function previewResult(idx) {
   }
 }
 
+async function openSourceVarsModal(site) {
+  if (!site) return;
+  const st = await api('/api/sites/state?siteId=' + encodeURIComponent(site.id));
+  const savedPwd = new Set(st.savedPasswords || []);
+  const uiControls = Array.isArray(st.loginUi) ? st.loginUi : [];
+  const controlsHtml = uiControls.length ? uiControls.map((c) => {
+    const curVal = st.loginInfo && Object.prototype.hasOwnProperty.call(st.loginInfo, c.name) ? st.loginInfo[c.name] : c.defaultValue;
+    if (c.type === 'select') {
+      const opts = c.options.length ? c.options : (curVal ? [curVal] : []);
+      const hasCur = opts.includes(curVal);
+      return `<label>${esc(c.name)}</label><select data-li-name="${esc(c.name)}">${!hasCur && curVal ? `<option value="${esc(curVal)}" selected>${esc(curVal)}</option>` : ''}${opts.map((o) => `<option value="${esc(o)}" ${o === curVal ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select>`;
+    }
+    if (c.type === 'password') {
+      return `<label>${esc(c.name)}</label><input type="password" autocomplete="off" data-li-name="${esc(c.name)}" value="" placeholder="${savedPwd.has(c.name) ? '已保存，留空保持不变' : '留空不填'}">`;
+    }
+    if (c.type === 'button') {
+      return `<div style="margin:8px 0"><button type="button" class="btn sm" disabled title="不内置登录浏览器，如需登录请在原站登录后将 Cookie 填入下方请求头">${esc(c.name)} · 原站动作（不内置浏览器）</button></div>`;
+    }
+    return `<label>${esc(c.name)}</label><input type="text" data-li-name="${esc(c.name)}" value="${esc(curVal || '')}" placeholder="留空使用默认">`;
+  }).join('') : '';
+
+  const html = `
+    <p class="form-hint" style="margin:0 0 10px">这些筛选选项、变量与请求头仅保存在本机数据目录（<code>source-state.json</code>），<strong>绝不会</strong>提交到 Git 书库仓库。${st.loginUrl ? ` <a href="#" data-sv-open-url="${esc(st.loginUrl)}">打开原站</a>` : ''}</p>
+    ${controlsHtml}
+    <label>源变量（<code>source.variable</code>）${st.variableComment ? ` <span class="muted">— ${esc(st.variableComment.slice(0, 120))}</span>` : ''}</label>
+    <textarea data-sv-var="1" rows="3" placeholder="留空表示不设置">${esc(st.variable || '')}</textarea>
+    <label>Cookie / 请求头 JSON（可选，覆盖请求头）</label>
+    <input type="text" autocomplete="off" data-sv-header="1" value="" placeholder="${st.hasLoginHeader ? '已保存，留空保持不变' : '如：Cookie: sid=... 或 {&quot;Cookie&quot;:&quot;...&quot;}'}">
+    ${st.hasLoginHeader ? '<label><input type="checkbox" data-sv-clear-hdr="1"> 清除已保存的 Cookie / 请求头</label>' : ''}
+    <div style="margin-top:12px"><button type="button" class="btn ghost sm" data-sv-clear-all="1">清空本源全部状态</button></div>`;
+
+  openForm(`${site.name} · 筛选 / 变量`, html, async () => {
+    const bodyEl = $('#modalBody');
+    const loginInfo = {};
+    for (const el of $$('[data-li-name]', bodyEl)) {
+      loginInfo[el.dataset.liName] = el.value;
+    }
+    const varEl = $('[data-sv-var]', bodyEl);
+    const hdrEl = $('[data-sv-header]', bodyEl);
+    const clrHdrEl = $('[data-sv-clear-hdr]', bodyEl);
+    await api('/api/sites/state', {
+      body: {
+        siteId: site.id,
+        variable: varEl ? varEl.value : '',
+        loginInfo,
+        loginHeader: hdrEl ? hdrEl.value.trim() : '',
+        clearHeader: !!(clrHdrEl && clrHdrEl.checked),
+      },
+    });
+    delete S.exploreCats[site.id];
+    if (S.discoverSiteId === site.id && hasExplore(site)) {
+      loadExploreCats(site.id);
+    }
+    toast(`已保存「${site.name}」的本地筛选与变量`);
+  }, '保存配置', 'primary');
+
+  const bodyEl = $('#modalBody');
+  const openLink = $('[data-sv-open-url]', bodyEl);
+  if (openLink) {
+    openLink.onclick = (e) => { e.preventDefault(); openUrl(openLink.dataset.svOpenUrl); };
+  }
+  const clearAllBtn = $('[data-sv-clear-all]', bodyEl);
+  if (clearAllBtn) {
+    clearAllBtn.onclick = guard(async () => {
+      await api('/api/sites/state', { body: { siteId: site.id, clear: true } });
+      delete S.exploreCats[site.id];
+      $('#modal').close('cancel');
+      if (S.discoverSiteId === site.id && hasExplore(site)) loadExploreCats(site.id);
+      toast(`已清空「${site.name}」的本地状态`);
+    });
+  }
+}
+
 function visibleSites() {
-  return S.sites.filter((s) => S.siteKind === 'all' || s.kind === S.siteKind);
+  const q = String(S.siteManageQuery || '').trim().toLowerCase();
+  return S.sites.filter((s) => {
+    if (S.siteKind !== 'all' && s.kind !== S.siteKind) return false;
+    if (!q) return true;
+    const hay = `${s.name || ''} ${s.group || ''} ${s.note || ''} ${s.homeUrl || ''}`.toLowerCase();
+    return hay.includes(q);
+  });
 }
 
 function renderSites() {
@@ -1224,7 +1540,7 @@ function renderSites() {
   if (!list.length) {
     el.innerHTML = `<li class="empty-state">
       <div class="empty-icon">${IC.globe}</div>
-      <h3>${S.sites.length ? '该分类下暂无书源' : '书源列表为空'}</h3>
+      <h3>${S.sites.length ? '该筛选条件下暂无书源' : '书源列表为空'}</h3>
       <p>点上方「导入书源 (链接 / JSON)」导入 Legado 声明式书源，或点「添加书源」配置你的 OPDS / 自定义书源。</p>
     </li>`;
     return;
@@ -1232,18 +1548,23 @@ function renderSites() {
   el.innerHTML = list.map((s) => {
     const tone = hashTone(s.id + s.name);
     const badgeCls = SITE_KIND_BADGE[s.kind] || '';
-    const direct = isDirectSite(s);
+    const direct = isDirectSite(s) && !isGatedSite(s);
+    const hasJsLib = !!(s.driver === 'legado' && s.rule && s.rule.jsLib);
+    const gateBadge = isGatedSite(s)
+      ? `<span class="badge warn" style="margin-right:4px" title="该书源依赖受限能力，已自动过滤不再请求">已过滤：${esc(s.gates.map((g) => GATE_LABELS[g] || g).join(' / '))}</span>`
+      : '';
     return `<li class="site-card" data-sid="${esc(s.id)}">
       <div class="site-card-top">
         <div class="site-avatar tone-${tone}">${esc(firstGlyph(s.name))}</div>
         <div style="min-width:0;flex:1">
-          <div class="site-card-title">${esc(s.name)} <span class="badge ${badgeCls}">${esc(s.kind)}</span></div>
-          <div class="site-card-host"><span class="badge ${direct ? 'ok' : ''}" style="margin-right:4px">${esc(DRIVER_LABELS[s.driver] || s.driver || '外链导航')}</span>${hasExplore(s) ? '<span class="badge ok" style="margin-right:4px">分类/排行</span>' : ''}${s.hasScript ? `<span class="badge warn" style="margin-right:4px">含脚本</span>${!S.settings.enableSourceScripts ? '<span class="badge" style="margin-right:4px" title="前往「设置 → 书源与安全」开启后即可运行">已禁用</span>' : ''}` : ''}${esc(hostOf(s.feedUrl || s.homeUrl || s.searchUrl))}</div>
+          <div class="site-card-title">${esc(s.name)} <span class="badge ${badgeCls}">${esc(s.kind)}</span>${s.group ? ` <span class="badge">${esc(s.group)}</span>` : ''}</div>
+          <div class="site-card-host"><span class="badge ${direct ? 'ok' : ''}" style="margin-right:4px">${esc(DRIVER_LABELS[s.driver] || s.driver || '外链导航')}</span>${gateBadge}${isExploreOnlySite(s) ? '<span class="badge accent" style="margin-right:4px">仅发现</span>' : (hasExplore(s) ? '<span class="badge ok" style="margin-right:4px">分类/排行</span>' : '')}${hasSourceDownloads(s) ? '<span class="badge ok" style="margin-right:4px">直下</span>' : ''}${hasSourceVarsUi(s) ? '<span class="badge" style="margin-right:4px">筛选</span>' : ''}${hasJsLib ? '<span class="badge" style="margin-right:4px">jsLib</span>' : ''}${s.hasScript ? `<span class="badge warn" style="margin-right:4px">含脚本</span>${!S.settings.enableSourceScripts ? '<span class="badge" style="margin-right:4px" title="前往「设置 → 书源与安全」开启后即可运行">已禁用</span>' : ''}` : ''}${esc(hostOf(s.feedUrl || s.homeUrl || s.searchUrl))}</div>
         </div>
       </div>
       <div class="site-card-note">${esc(s.note || (direct ? '支持在软件内直接搜书挑书' : '外部浏览器快捷入口'))}</div>
       <div class="site-card-actions">
         ${direct ? `<button class="btn primary sm" data-sact="discover">${IC.search}<span>站内挑书</span></button>` : (s.searchUrl ? `<button class="btn sm" data-sact="search">${IC.ext}<span>外部搜索</span></button>` : '')}
+        ${hasSourceVarsUi(s) ? '<button class="btn ghost sm" data-sact="vars">筛选/变量</button>' : ''}
         ${s.homeUrl ? `<button class="btn ghost sm" data-sact="home">${IC.ext}<span>首页</span></button>` : ''}
         <span class="spacer"></span>
         <button class="icon-btn sm" data-sact="edit" title="编辑书源">${IC.edit}</button>
@@ -1305,30 +1626,56 @@ function editSite(site) {
 function importSitesJsonModal() {
   const scriptsOn = !!S.settings.enableSourceScripts;
   const scriptBanner = scriptsOn
-    ? `<div class="callout info" style="margin:0 0 12px">${IC.alert}<div>书源脚本开关：<strong>已开启</strong>（允许导入含 <code>&lt;js&gt;</code>/<code>@js:</code> 的书源，将在隔离沙盒内运行；始终跳过 <code>webView</code>）。</div></div>`
-    : `<div class="callout warn" style="margin:0 0 12px">${IC.alert}<div>书源脚本开关：<strong>已关闭（默认）</strong>，将跳过含 <code>&lt;js&gt;</code>/<code>@js:</code> 脚本的条目。如需导入含脚本书源，可前往 <a href="#" id="goScriptSettingLink"><strong>设置 → 书源与安全</strong></a> 开启。</div></div>`;
+    ? `<div class="callout info" style="margin:0 0 12px">${IC.alert}<div>书源脚本开关：<strong>已开启</strong>（允许导入含 <code>&lt;js&gt;</code>/<code>@js:</code>/<code>jsLib</code> 的书源，将在隔离沙盒内运行；自动过滤 <code>webView</code>、验证码、登录墙与付费墙书源）。</div></div>`
+    : `<div class="callout warn" style="margin:0 0 12px">${IC.alert}<div>书源脚本开关：<strong>已关闭（默认）</strong>，将跳过含脚本以及依赖 <code>webView</code>、验证码、登录墙或付费墙的条目。如需导入含脚本书源，可前往 <a href="#" id="goScriptSettingLink"><strong>设置 → 书源与安全</strong></a> 开启。</div></div>`;
+  let previewState = null;
+
   openForm('导入书源（链接 / 文件 / JSON）', `
-    <p class="form-hint" style="margin:0 0 10px">支持标准 <strong>Legado 2.0 / 3.0 书源 JSON</strong>（单条或数组）以及 OPDS / 自定义书源 JSON，远程链接自动走本机代理。</p>
+    <p class="form-hint" style="margin:0 0 10px">支持标准 <strong>Legado 2.0 / 3.0 书源 JSON</strong>（单条或数组）以及 OPDS / 自定义书源 JSON，远程链接自动走本机代理。大合集建议先点「预览并筛选」按分组勾选导入。</p>
     ${scriptBanner}
     <label>方式一：粘贴远程 JSON 链接（https://…）</label>
     <input type="text" name="url" id="siteJsonUrl" placeholder="https://example.com/my-sources.json（填写此项即可直接导入，下方可留空）">
     <label>方式二：从本地 .json 文件读取，或直接粘贴 JSON 内容</label>
-    <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
+    <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap">
       <button type="button" id="pickSiteJsonFileBtn" class="btn sm">${IC.upload}<span>选择本地 .json 文件…</span></button>
       <span id="siteJsonFileHint" class="muted" style="font-size:12px">也支持直接把远程链接贴进下方文本框</span>
       <input type="file" id="siteJsonFileInput" accept=".json,.txt" hidden>
     </div>
-    <textarea name="json" id="siteJsonTextarea" rows="8" placeholder='粘贴书源 JSON 原文或远程链接…'></textarea>
-    <label><input type="checkbox" name="allowSearchOnly"> 也导入可独立搜书的条目（正文在原站阅读）</label>`,
+    <textarea name="json" id="siteJsonTextarea" rows="6" placeholder='粘贴书源 JSON 原文或远程链接…'></textarea>
+    <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:6px 0">
+      <label style="margin:0"><input type="checkbox" name="allowSearchOnly"> 也导入可独立搜书的条目（正文在原站阅读）</label>
+      <span class="spacer"></span>
+      <button type="button" class="btn sm" data-imp-preview="1">${IC.search}<span>预览并筛选（推荐大合集）</span></button>
+    </div>
+    <div class="import-preview-box hidden" data-imp-box="1"></div>`,
   async (fd) => {
+    const okBtn = $('#modalOk');
     const url = String(fd.get('url') || '').trim();
     const json = String(fd.get('json') || '').trim();
+    const allowSearchOnly = fd.has('allowSearchOnly');
+    if (previewState) {
+      if (!previewState.selected.size) throw new Error('请至少勾选 1 个要导入的书源');
+      okBtn.disabled = true;
+      okBtn.textContent = '正在导入已选…';
+      try {
+        const r = await api('/api/sites/import-json', {
+          body: { previewToken: previewState.token, selectedIndices: [...previewState.selected], allowSearchOnly },
+        });
+        setLibrary(r.library);
+        renderAll();
+        const msg = `已选 ${previewState.selected.size} 条：新增 ${r.added} 条${r.updated ? `，更新 ${r.updated} 条` : ''}${r.scriptSourceCount ? `，含脚本 ${r.scriptSourceCount} 条` : ''}${r.skippedCount ? `，跳过 ${r.skippedCount} 条` : ''}`;
+        toast(msg, r.added === 0 && r.updated === 0 && r.skippedCount > 0);
+      } finally {
+        okBtn.disabled = false;
+        okBtn.textContent = previewState ? `导入已选 (${previewState.selected.size})` : '导入书源';
+      }
+      return;
+    }
     if (!url && !json) throw new Error('请填写远程链接，或粘贴/选择书源 JSON 内容');
-    const okBtn = $('#modalOk');
     okBtn.disabled = true;
     okBtn.textContent = url || /^https?:\/\//i.test(json) ? '正在拉取并解析…' : '正在解析…';
     try {
-      const r = await api('/api/sites/import-json', { body: { url, json, allowSearchOnly: fd.has('allowSearchOnly') } });
+      const r = await api('/api/sites/import-json', { body: { url, json, allowSearchOnly } });
       setLibrary(r.library);
       renderAll();
       const msg = `共检测 ${r.total} 条：新增 ${r.added} 条${r.updated ? `，更新 ${r.updated} 条` : ''}${r.scriptSourceCount ? `，含脚本 ${r.scriptSourceCount} 条` : ''}${r.searchOnlyCount ? `，仅搜书 ${r.searchOnlyCount} 条` : ''}${r.skippedCount ? `，跳过 ${r.skippedCount} 条` : ''}`;
@@ -1350,6 +1697,181 @@ function importSitesJsonModal() {
     }
   }, '导入书源', 'primary', true);
 
+  const bodyEl = $('#modalBody');
+  const boxEl = $('[data-imp-box]', bodyEl);
+  const previewBtn = $('[data-imp-preview]', bodyEl);
+  const allowSoEl = $('[name="allowSearchOnly"]', bodyEl);
+
+  const syncOkBtn = () => {
+    const okBtn = $('#modalOk');
+    if (!okBtn) return;
+    okBtn.textContent = previewState ? `导入已选 (${previewState.selected.size})` : '导入书源';
+  };
+  const clearPreview = () => {
+    if (!previewState) return;
+    previewState = null;
+    if (boxEl) { boxEl.classList.add('hidden'); boxEl.innerHTML = ''; }
+    syncOkBtn();
+  };
+  const matchPreviewItem = (it) => {
+    if (!previewState) return false;
+    if (previewState.onlyOk && !it.ok) return false;
+    if (previewState.skipErr && it.hasErrorComment) return false;
+    if (previewState.onlyExplore && !it.hasExplore) return false;
+    if (previewState.group) {
+      const tokens = String(it.group || '').split(/[,，;；]/).map((x) => x.trim()).filter(Boolean);
+      const hit = tokens.length ? tokens.includes(previewState.group) : previewState.group === '未分组';
+      if (!hit) return false;
+    }
+    if (previewState.query) {
+      const q = previewState.query.toLowerCase();
+      const hay = `${it.name} ${it.group} ${it.url}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  };
+  const renderPreviewRows = () => {
+    if (!previewState || !boxEl) return;
+    const filtered = previewState.items.filter(matchPreviewItem);
+    const okTotal = previewState.items.filter((x) => x.ok).length;
+    const sumEl = $('[data-imp-summary]', boxEl);
+    if (sumEl) {
+      sumEl.textContent = `总计 ${previewState.total} · 可导入 ${okTotal} · 跳过 ${previewState.total - okTotal} · 当前显示 ${filtered.length} · 已勾选 ${previewState.selected.size}`;
+    }
+    const listEl = $('[data-imp-list]', boxEl);
+    if (listEl) {
+      listEl.innerHTML = filtered.length ? filtered.map((it) => {
+        const checked = previewState.selected.has(it.index) ? ' checked' : '';
+        const dis = !it.ok ? ' disabled' : '';
+        return `<label class="import-preview-row${it.ok ? '' : ' disabled'}">
+          <input type="checkbox" data-imp-idx="${it.index}"${checked}${dis}>
+          <span class="import-preview-main">
+            <span class="import-preview-name">${esc(it.name)}${it.group ? ` <span class="muted">· ${esc(it.group)}</span>` : ''}</span>
+            <span class="import-preview-badges">
+              ${it.isUpdate ? '<span class="badge accent">更新</span>' : ''}
+              ${it.isExploreOnly ? '<span class="badge accent">仅发现</span>' : (it.hasExplore ? '<span class="badge ok">发现</span>' : '')}
+              ${it.hasDownload ? '<span class="badge ok">直下</span>' : ''}
+              ${it.hasLoginUi ? '<span class="badge">筛选</span>' : ''}
+              ${it.hasJsLib ? '<span class="badge">jsLib</span>' : ''}
+              ${it.hasScript ? '<span class="badge warn">脚本</span>' : ''}
+              ${it.hasErrorComment ? '<span class="badge warn">含Error</span>' : ''}
+              ${it.searchOnly ? '<span class="badge">仅搜书</span>' : ''}
+              ${Array.isArray(it.gates) && it.gates.length ? it.gates.map((g) => `<span class="badge warn" title="已自动过滤">${esc(GATE_LABELS[g] || g)}</span>`).join('') : ''}
+              ${!it.ok && !(Array.isArray(it.gates) && it.gates.length) && it.reasons && it.reasons.length ? `<span class="badge warn" title="${esc(it.reasons.join('；'))}">${esc(it.reasons[0].slice(0, 28))}</span>` : ''}
+            </span>
+          </span>
+        </label>`;
+      }).join('') : '<div class="muted" style="padding:18px;text-align:center;font-size:12.5px">当前筛选条件下没有书源</div>';
+    }
+    syncOkBtn();
+  };
+  const renderPreviewShell = () => {
+    if (!previewState || !boxEl) return;
+    boxEl.classList.remove('hidden');
+    const topGroups = previewState.groups.slice(0, 32);
+    boxEl.innerHTML = `
+      <div class="import-preview-head">
+        <span class="muted" style="font-size:12px" data-imp-summary="1"></span>
+        <div style="display:flex;gap:6px">
+          <button type="button" class="btn ghost sm" data-imp-selall="1">全选当前</button>
+          <button type="button" class="btn ghost sm" data-imp-selnone="1">取消全选</button>
+        </div>
+      </div>
+      <div class="import-preview-groups">
+        <button type="button" class="explore-chip ${!previewState.group ? 'active' : ''}" data-imp-grp="">全部分组</button>
+        ${topGroups.map((g) => `<button type="button" class="explore-chip ${previewState.group === g.name ? 'active' : ''}" data-imp-grp="${esc(g.name)}">${esc(g.name)} (${g.count})</button>`).join('')}
+      </div>
+      <div class="import-preview-tools">
+        <input type="search" data-imp-q="1" value="${esc(previewState.query)}" placeholder="搜索书源名称 / 分组 / 域名…">
+        <label><input type="checkbox" data-imp-onlyok="1"${previewState.onlyOk ? ' checked' : ''}> 仅看可导入</label>
+        <label><input type="checkbox" data-imp-skiperr="1"${previewState.skipErr ? ' checked' : ''}> 排除含 Error 备注</label>
+        <label><input type="checkbox" data-imp-onlyex="1"${previewState.onlyExplore ? ' checked' : ''}> 仅看有发现/榜单</label>
+      </div>
+      <div class="import-preview-list" data-imp-list="1"></div>`;
+    renderPreviewRows();
+  };
+
+  boxEl.onclick = (e) => {
+    if (!previewState) return;
+    const grp = e.target.closest('[data-imp-grp]');
+    if (grp) {
+      previewState.group = grp.dataset.impGrp;
+      $$('[data-imp-grp]', boxEl).forEach((b) => b.classList.toggle('active', b.dataset.impGrp === previewState.group));
+      renderPreviewRows();
+      return;
+    }
+    if (e.target.closest('[data-imp-selall]')) {
+      for (const it of previewState.items) if (it.ok && matchPreviewItem(it)) previewState.selected.add(it.index);
+      renderPreviewRows();
+      return;
+    }
+    if (e.target.closest('[data-imp-selnone]')) {
+      for (const it of previewState.items) if (matchPreviewItem(it)) previewState.selected.delete(it.index);
+      renderPreviewRows();
+    }
+  };
+  boxEl.onchange = (e) => {
+    if (!previewState) return;
+    const cb = e.target.closest('[data-imp-idx]');
+    if (cb) {
+      const idx = Number(cb.dataset.impIdx);
+      if (cb.checked) previewState.selected.add(idx);
+      else previewState.selected.delete(idx);
+      const okTotal = previewState.items.filter((x) => x.ok).length;
+      const filteredCount = previewState.items.filter(matchPreviewItem).length;
+      const sumEl = $('[data-imp-summary]', boxEl);
+      if (sumEl) sumEl.textContent = `总计 ${previewState.total} · 可导入 ${okTotal} · 跳过 ${previewState.total - okTotal} · 当前显示 ${filteredCount} · 已勾选 ${previewState.selected.size}`;
+      syncOkBtn();
+      return;
+    }
+    if (e.target.matches('[data-imp-onlyok]')) { previewState.onlyOk = e.target.checked; renderPreviewRows(); }
+    else if (e.target.matches('[data-imp-skiperr]')) { previewState.skipErr = e.target.checked; renderPreviewRows(); }
+    else if (e.target.matches('[data-imp-onlyex]')) { previewState.onlyExplore = e.target.checked; renderPreviewRows(); }
+  };
+  boxEl.oninput = (e) => {
+    if (!previewState) return;
+    if (e.target.matches('[data-imp-q]')) { previewState.query = e.target.value; renderPreviewRows(); }
+  };
+
+  previewBtn.onclick = guard(async () => {
+    const url = $('#siteJsonUrl').value.trim();
+    const json = $('#siteJsonTextarea').value.trim();
+    if (!url && !json) throw new Error('请先填写远程链接，或粘贴/选择书源 JSON 内容');
+    previewBtn.disabled = true;
+    const origHtml = previewBtn.innerHTML;
+    previewBtn.textContent = '正在拉取并解析…';
+    try {
+      const r = await api('/api/sites/import-preview', {
+        body: { url, json, allowSearchOnly: !!(allowSoEl && allowSoEl.checked) },
+      });
+      const okClean = (r.items || []).filter((x) => x.ok && !x.hasErrorComment);
+      const selected = new Set(okClean.length <= 30 ? okClean.map((x) => x.index) : []);
+      previewState = {
+        token: r.previewToken,
+        total: r.total || 0,
+        groups: r.groups || [],
+        items: r.items || [],
+        selected,
+        group: '',
+        query: '',
+        onlyOk: true,
+        skipErr: true,
+        onlyExplore: false,
+      };
+      renderPreviewShell();
+      if (okClean.length > 30) {
+        toast(`共解析 ${r.total} 条（可导入 ${okClean.length} 条），大合集默认未全选，请按分组勾选后再导入`);
+      }
+    } finally {
+      previewBtn.disabled = false;
+      previewBtn.innerHTML = origHtml;
+    }
+  });
+
+  $('#siteJsonUrl').oninput = clearPreview;
+  $('#siteJsonTextarea').oninput = clearPreview;
+  if (allowSoEl) allowSoEl.onchange = clearPreview;
+
   const goLink = $('#goScriptSettingLink');
   if (goLink) {
     goLink.onclick = (e) => {
@@ -1365,6 +1887,7 @@ function importSitesJsonModal() {
     if (!f) return;
     $('#siteJsonTextarea').value = await f.text();
     $('#siteJsonFileHint').textContent = `已加载 ${f.name}（${formatBytes(f.size)}）`;
+    clearPreview();
   };
 }
 
@@ -1969,8 +2492,16 @@ function renderToc() {
   if (!r || !r.info) { $('#rToc ul').innerHTML = ''; return; }
   const isOnline = r.info.format === 'online';
   $('#rToc ul').innerHTML = r.info.toc.map((t, i) => {
+    if (t.isVolume || t.index < 0) {
+      return `<li class="toc-vol">${esc(t.title)}</li>`;
+    }
     const cached = isOnline && r.cachedSet.has(t.index) ? ' cached' : '';
-    return `<li class="lv${Math.min(t.level, 3)}${t.index === r.unit ? ' current' : ''}${cached}" data-i="${i}" data-unit-idx="${t.index}">${esc(t.title)}</li>`;
+    const tags = [
+      t.isVip ? '<span class="toc-tag vip">VIP</span>' : '',
+      t.isPay ? '<span class="toc-tag vip">付费</span>' : '',
+    ].join('');
+    const titleAttr = t.updateTime ? ` title="更新：${esc(t.updateTime)}"` : '';
+    return `<li class="lv${Math.min(t.level, 3)}${t.index === r.unit ? ' current' : ''}${cached}" data-i="${i}" data-unit-idx="${t.index}"${titleAttr}>${esc(t.title)}${tags}</li>`;
   }).join('');
 }
 
@@ -2707,7 +3238,7 @@ function bind() {
       const first = cats.find((c) => !c.isGroup && c.url);
       if (first) { await runExplore(selSite.id, first.url, first.title, 1); return; }
     }
-    const browsable = S.sites.filter(isBrowsableSite);
+    const browsable = S.sites.filter((s) => isBrowsableSite(s) && !isGatedSite(s));
     if (!browsable.length) { toast('当前没有带推荐/分类/排行或 OPDS 书单的书源（旧书源请重新导入一次以补全分类规则）', true); return; }
     const feedOnly = browsable.filter((s) => !hasExplore(s));
     if (feedOnly.length && !selSite) {
@@ -2718,6 +3249,7 @@ function bind() {
     if (hasExplore(target)) {
       S.discoverSiteId = target.id;
       S.exploreExpanded = false;
+      S.exploreFilter = '';
       const cats = await loadExploreCats(target.id);
       const first = cats.find((c) => !c.isGroup && c.url);
       if (first) await runExplore(target.id, first.url, first.title, 1);
@@ -2728,27 +3260,40 @@ function bind() {
   };
   $('#discoverBrowseBtn').onclick = guard(browseNow);
   $('#discoverSourceBar').onclick = guard(async (e) => {
+    const vBtn = e.target.closest('[data-dvars]');
+    if (vBtn) {
+      const vs = S.sites.find((s) => s.id === vBtn.dataset.dvars);
+      if (vs) await openSourceVarsModal(vs);
+      return;
+    }
     const c = e.target.closest('[data-dsite]');
     if (!c) return;
     S.discoverSiteId = c.dataset.dsite;
     S.exploreExpanded = false;
+    S.exploreFilter = '';
     S.exploreActive = null;
     renderDiscover();
     const q = $('#siteQuery').value.trim();
     const site = S.sites.find((s) => s.id === S.discoverSiteId);
     if (site && hasExplore(site)) {
       const cats = await loadExploreCats(site.id);
-      if (q) {
+      if (q && !isExploreOnlySite(site)) {
         await runDiscover(q, site.id);
       } else {
         const first = cats.find((x) => !x.isGroup && x.url);
         if (first) await runExplore(site.id, first.url, first.title, 1);
+        else if (q) await runDiscover(q, site.id);
       }
       return;
     }
     if (q || !S.discoverSiteId || isBrowsableSite(site)) await runDiscover(q, S.discoverSiteId);
   });
   $('#discoverExploreBar').onclick = guard(async (e) => {
+    if (e.target.closest('[data-ex-vars]')) {
+      const site = S.sites.find((s) => s.id === S.discoverSiteId);
+      if (site) await openSourceVarsModal(site);
+      return;
+    }
     if (e.target.closest('[data-ex-toggle]')) {
       S.exploreExpanded = !S.exploreExpanded;
       renderExploreBar();
@@ -2759,6 +3304,31 @@ function bind() {
     $('#siteQuery').value = '';
     await runExplore(S.discoverSiteId, chip.dataset.exUrl, chip.dataset.exTitle, 1);
   });
+  $('#discoverExploreBar').oninput = (e) => {
+    if (e.target.matches('[data-ex-filter]')) {
+      S.exploreFilter = e.target.value;
+      updateExploreChipsOnly();
+    }
+  };
+  $('#discoverFilterBar').onclick = (e) => {
+    const b = e.target.closest('[data-dfilter]');
+    if (!b) return;
+    S.discoverFilter = b.dataset.dfilter;
+    $$('[data-dfilter]', $('#discoverFilterBar')).forEach((p) => p.classList.toggle('active', p.dataset.dfilter === S.discoverFilter));
+    renderDiscoverList();
+  };
+  $('#discoverFilterBar').oninput = (e) => {
+    if (e.target.matches('[data-dqfilter]')) {
+      S.discoverQueryFilter = e.target.value;
+      renderDiscoverList();
+    }
+  };
+  $('#discoverFilterBar').onchange = (e) => {
+    if (e.target.matches('[data-dsort]')) {
+      S.discoverSort = e.target.value;
+      renderDiscoverList();
+    }
+  };
   $('#discoverPager').onclick = guard(async (e) => {
     const btn = e.target.closest('[data-ex-page]');
     if (!btn || btn.disabled || !S.exploreActive) return;
@@ -2802,6 +3372,10 @@ function bind() {
     $$('#siteKindGroup .pill').forEach((p) => p.classList.toggle('active', p.dataset.kind === S.siteKind));
     renderSites();
   };
+  $('#siteManageSearch').oninput = (e) => {
+    S.siteManageQuery = e.target.value;
+    renderSites();
+  };
   $('#siteList').onclick = guard(async (e) => {
     const go = e.target.closest('[data-go]');
     if (go) { switchView(go.dataset.go); return; }
@@ -2812,16 +3386,18 @@ function bind() {
     if (!site) return;
     const act = btn.dataset.sact;
     if (act === 'home') await openUrl(site.homeUrl);
+    else if (act === 'vars') await openSourceVarsModal(site);
     else if (act === 'discover') {
       setSiteMode('discover');
       S.discoverSiteId = site.id;
       S.exploreExpanded = false;
+      S.exploreFilter = '';
       S.exploreActive = null;
       renderDiscover();
       if (hasExplore(site)) {
         const cats = await loadExploreCats(site.id);
         const first = cats.find((x) => !x.isGroup && x.url);
-        if ($('#siteQuery').value.trim()) await runDiscover($('#siteQuery').value.trim(), site.id);
+        if ($('#siteQuery').value.trim() && !isExploreOnlySite(site)) await runDiscover($('#siteQuery').value.trim(), site.id);
         else if (first) await runExplore(site.id, first.url, first.title, 1);
       } else if (isBrowsableSite(site) || $('#siteQuery').value.trim()) {
         await runDiscover($('#siteQuery').value.trim(), site.id);
@@ -2982,6 +3558,7 @@ function bind() {
     const li = e.target.closest('li[data-i]');
     if (!li || !S.reader || !S.reader.info) return;
     const t = S.reader.info.toc[Number(li.dataset.i)];
+    if (!t || t.isVolume || t.index < 0) return;
     setTocOpen(false);
     await gotoUnit(t.index, { anchor: t.anchor });
   });

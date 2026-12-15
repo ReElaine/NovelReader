@@ -179,6 +179,7 @@
             <div id="discoverSourceBar" class="source-chip-bar"></div>
             <div id="discoverExploreBar" class="explore-bar hidden"></div>
             <div id="discoverStatuses" class="discover-statuses"></div>
+            <div id="discoverFilterBar" class="discover-filter-bar hidden"></div>
             <ul id="discoverList" class="discover-grid"></ul>
             <div id="discoverPager" class="discover-pager hidden"></div>
           </div>
@@ -193,6 +194,7 @@
                 <button class="pill" data-kind="资源站">资源站</button>
                 <button class="pill" data-kind="书评社区">书评社区</button>
               </div>
+              <input id="siteManageSearch" type="search" class="site-manage-search" placeholder="筛选书源名称 / 分组…">
               <div class="spacer"></div>
               <button id="importSitesJsonBtn" class="btn sm">导入书源 (链接 / JSON)</button>
               <button id="clearSitesBtn" class="btn ghost sm" title="清空已配置书源">清空</button>
@@ -361,7 +363,7 @@
             <span>启用 Legado 书源脚本（支持 <code>&lt;js&gt;</code> / <code>@js:</code> / <code>{{表达式}}</code>）</span>
           </label>
           <p class="muted" style="margin:10px 0 0;font-size:12.5px;line-height:1.65">
-            默认关闭，且仅保存在本机，不会随书库同步到 Git。开启后允许导入并执行含脚本的 Legado 书源：脚本运行在隔离沙盒中（无本地文件与系统命令权限、禁止 <code>eval</code>/<code>Function</code> 逃逸、2.5 秒超时、<code>java.ajax</code> 禁止访问本机与局域网、始终拒绝 <code>webView</code> 与验证码绕过）。请仅导入可信来源的书源。
+            默认关闭，且仅保存在本机，不会随书库同步到 Git。开启后允许导入并执行含脚本的 Legado 书源：脚本运行在隔离沙盒中（无本地文件与系统命令权限、禁止 <code>eval</code>/<code>Function</code> 逃逸、2.5 秒超时、<code>java.ajax</code> 禁止访问本机与局域网），并自动过滤 <code>webView</code>、验证码、登录墙与付费墙书源。请仅导入可信来源的书源。
           </p>
         </div>
 

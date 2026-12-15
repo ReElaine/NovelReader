@@ -199,8 +199,99 @@ function parseHtml(html) {
 const JS_RE = /<js>|<\/js>|@js:|java\./i;
 const JS_TAG_RE = /<js>([\s\S]*?)<\/js>/gi;
 const AT_JS_RE = /@js:/i;
-const WEBVIEW_RE = /["']?webView["']?\s*:\s*true/i;
+const WEBVIEW_RE = /["']?webView["']?\s*[:=]\s*true|\bjava\.webView(?:GetSource|GetOverrideUrl)?\s*\(|\bstartBrowser(?:Await)?\s*\(|\bwebViewJs\b|\bwebJs\b\s*[:=]/i;
+const CAPTCHA_CODE_RE = /\bgetVerificationCode\s*\(|\bverifyCode\b|\bcaptcha\b|\bturnstile\b|\bcf-challenge\b|\brecaptcha\b|\bhcaptcha\b|\bgeetest\b|Checking your browser|Performing security verification|Verifying you are human|<title>\s*Just a moment|['"]Just a moment|\/[^/\n]*Just a moment/i;
+const CAPTCHA_PAGE_RE = /<title>[^<]*(?:验证码|安全验证|人机验证|Just a moment|Attention Required|Access denied)|cf-challenge|turnstile|g-recaptcha|h-captcha|geetest|Checking your browser|Performing security verification|Verifying you are human|滑块验证|点选验证|五秒盾/i;
+const NEGATED_CMT_RE = /(?:无需|不用|不必|不需要|免于|免|没有|无|不需)\s*(?:任何)?(?:验证码|人机验证|安全验证|滑块验证|点选验证|图形验证|验证|登录|登入|注册|账号|付费|收费|购买|订阅|VIP|会员|试读)|全本免费|永久免费|免费阅读|免费小说/gi;
+const CAPTCHA_CMT_RE = /验证码|滑块验证|点选验证|人机验证|图形验证|安全验证|手动验证|过验证|五秒盾|过盾|CF盾|cloudflare\s*(?:盾|验证)/i;
+const LOGIN_URL_PATH_RE = /(?:^|[/?.&])(?:login|signin|sign-in|register|regist|passport|oauth|userlogin|mlogin|member\.php|auth\/me)(?:[./?&=#]|$)|(?:action|mod)=log(?:in|ging)|\/my\/profile|\/user\/login/i;
+const LOGIN_JS_API_RE = /\b(?:getLoginInfoMap|getLoginHeaderMap|putLoginHeader|putLoginInfo)\s*\(/i;
+const LOGIN_JS_CRED_RE = /\b(?:user(?:name)?|pass(?:word)?|pwd|passwd|token|cookie|auth|signin|login\.php)\b|账号|帐号|用户名|密码|手机号|登录|登入/i;
+const LOGIN_BROWSER_RE = /\bstartBrowser(?:Await)?\s*\([^)]*(?:登录|登入|验证|login|captcha|cookie|auth|register)/i;
+const LOGIN_CHECK_RE = /\b(?:getLoginHeader|getLoginInfo|putLoginHeader)\b|请先登录|需要登录|未登录|登录失效|\/login\b/i;
+const LOGIN_UI_PWD_RE = /["']?type["']?\s*:\s*["']password["']/i;
+const LOGIN_UI_AUTH_RE = /["']?name["']?\s*:\s*["'][^"']*(?:登录|登入|账号|帐号|用户名|密码|手机号|注册|cookie|token|鉴权)[^"']*["']/i;
+const LOGIN_CMT_RE = /(?:需要|必须|需|要|请先|须|仅限|先)\s*(?:在[^\s，。、；]{1,10})?(?:登录|登入|注册)|(?:登录|登入)(?:后才|后可|后使用|后查看|后更新|后阅读|后搜索|阅读|可见|才能|方可|购买)/i;
+const PAY_CMT_RE = /(?:VIP|vip|付费|收费)\s*(?:章节|章|内容|阅读|才)|(?:需要|必须|需|要)\s*(?:付费|购买|订阅|充值|开会员)|付费墙|购买章节|仅免费章|付费试读|仅限试读/i;
+const GATE_REASONS = {
+  webView: '依赖 webView 无头浏览器（已自动过滤）',
+  captcha: '包含验证码 / 人机验证（已自动过滤）',
+  login: '需要登录（登录墙，已自动过滤）',
+  paywall: '包含 VIP / 付费墙规则（已自动过滤）',
+};
 const SCRIPT_DISABLED_ERR = '该书源包含动态脚本，当前脚本开关已关闭。如需使用，请先前往「设置 → 书源与安全」开启「启用 Legado 书源脚本」。';
+
+function isActiveRuleValue(v) {
+  const s = str(v).toLowerCase();
+  return !!s && s !== 'false' && s !== '0' && s !== 'null';
+}
+
+function detectSourceGates(input) {
+  if (!input || typeof input !== 'object') return [];
+  if (input.driver && input.driver !== 'legado') return [];
+  const raw = (input.driver === 'legado' && input.rule && typeof input.rule === 'object')
+    ? {
+      ...input.rule,
+      searchUrl: input.searchUrl || input.rule.searchUrl,
+      bookSourceComment: input.rule.bookSourceComment || input.note || '',
+    }
+    : input;
+  const gates = [];
+  const mainBlob = flattenStrings({
+    searchUrl: raw.searchUrl,
+    exploreUrl: raw.exploreUrl,
+    header: raw.header,
+    headerScript: raw.headerScript,
+    jsLib: raw.jsLib,
+    loginCheckJs: raw.loginCheckJs,
+    loginUi: raw.loginUi,
+    ruleSearch: raw.ruleSearch,
+    ruleExplore: raw.ruleExplore,
+    ruleBookInfo: raw.ruleBookInfo,
+    ruleToc: raw.ruleToc,
+    ruleContent: raw.ruleContent,
+    ruleReview: raw.ruleReview,
+  }).join('\n');
+  const loginUrl = str(raw.loginUrl);
+  const loginCheckJs = str(raw.loginCheckJs);
+  const loginUi = typeof raw.loginUi === 'string' ? raw.loginUi : (Array.isArray(raw.loginUi) ? JSON.stringify(raw.loginUi) : '');
+  const cleanUi = loginUi.replace(NEGATED_CMT_RE, '');
+  const cleanCmt = str(raw.bookSourceComment).replace(NEGATED_CMT_RE, '');
+
+  if (WEBVIEW_RE.test(mainBlob) || /["']?webView["']?\s*[:=]\s*true/i.test(loginUrl) || LOGIN_BROWSER_RE.test(loginUrl)) {
+    gates.push('webView');
+  }
+  if (CAPTCHA_CODE_RE.test(mainBlob) || CAPTCHA_CODE_RE.test(loginUrl) || CAPTCHA_CMT_RE.test(cleanCmt)) {
+    gates.push('captcha');
+  }
+  const hasLoginUrlGate = loginUrl && (
+    LOGIN_URL_PATH_RE.test(loginUrl)
+    || (LOGIN_JS_API_RE.test(loginUrl) && LOGIN_JS_CRED_RE.test(loginUrl))
+  );
+  const hasLoginUiGate = cleanUi && (LOGIN_UI_PWD_RE.test(cleanUi) || LOGIN_UI_AUTH_RE.test(cleanUi));
+  const hasLoginCheckGate = loginCheckJs && LOGIN_CHECK_RE.test(loginCheckJs);
+  if (hasLoginUrlGate || hasLoginUiGate || hasLoginCheckGate || LOGIN_CMT_RE.test(cleanCmt)) {
+    gates.push('login');
+  }
+  const hasPayRule = isActiveRuleValue(raw.ruleToc && raw.ruleToc.isVip)
+    || isActiveRuleValue(raw.ruleToc && raw.ruleToc.isPay)
+    || isActiveRuleValue(raw.ruleContent && raw.ruleContent.payAction);
+  if (hasPayRule || PAY_CMT_RE.test(cleanCmt)) {
+    gates.push('paywall');
+  }
+  return gates;
+}
+
+function assertSourceNotGated(site) {
+  const gates = detectSourceGates(site);
+  if (gates.length) {
+    throw Object.assign(new Error(gates.map((g) => GATE_REASONS[g]).join('；')), {
+      status: 403,
+      code: 'SOURCE_GATED',
+      gates,
+    });
+  }
+}
 
 function scriptDisabledError() {
   return Object.assign(new Error(SCRIPT_DISABLED_ERR), { status: 403 });
@@ -219,7 +310,7 @@ function isTemplateJsExpr(inner) {
   if (!s) return false;
   if (/^(?:key|page)$/i.test(s)) return false;
   if (/^(?:@@|@css:|@json:|@xpath:|\$\.|\$\[)/i.test(s)) return false;
-  return /^(?:@js:|java\.|source\.|cache\.|cookie\.|baseUrl\b|result\b|key\b|page\b|book\b|chapter\b)|java\.|encodeURI|encodeURIComponent|JSON\.|String\(|Number\(/i.test(s);
+  return /^(?:@js:|java\.|source\.|cache\.|cookie\.|baseUrl\b|result\b|key\b|page\b|book\b|chapter\b)|\b(?:java|source|cache|cookie|book|chapter)\.|^[a-zA-Z_$][\w$]*\(|encodeURI|encodeURIComponent|JSON\.|String\(|Number\(/i.test(s);
 }
 
 function sourceHasScript(site) {
@@ -228,15 +319,18 @@ function sourceHasScript(site) {
   if (hasScriptInUrl(site.searchUrl)) return true;
   const r = site.rule;
   if (!r || typeof r !== 'object') return false;
-  if (r.headerScript) return true;
+  if (r.headerScript || str(r.jsLib)) return true;
   const blob = flattenStrings({
     headers: r.headers,
     exploreUrl: r.exploreUrl,
+    exploreScreen: r.exploreScreen,
+    loginUi: r.loginUi,
     ruleExplore: r.ruleExplore,
     ruleSearch: r.ruleSearch,
     ruleBookInfo: r.ruleBookInfo,
     ruleToc: r.ruleToc,
     ruleContent: r.ruleContent,
+    ruleReview: r.ruleReview,
   }).join('\n');
   if (JS_RE.test(blob)) return true;
   if (hasScriptInUrl(r.exploreUrl)) return true;
@@ -329,14 +423,40 @@ function cleanRuleFields(obj, { stripJs = true, requiredKeys = [] } = {}) {
   return Object.keys(out).length ? out : undefined;
 }
 
+function hasRealReviewRule(rr) {
+  if (!rr || typeof rr !== 'object') return false;
+  return ['reviewUrl', 'reviewList', 'reviewContent', 'reviewAuthor', 'contentRule', 'listRule'].some((k) => !!str(rr[k]));
+}
+
+function inferLegadoKind(raw, sourceType) {
+  const group = str(raw && raw.bookSourceGroup);
+  const name = str(raw && raw.bookSourceName);
+  const label = `${group} ${name}`;
+  if (/正版/.test(group)) return '正版原站';
+  if (sourceType === 3 || /电子书|精校|藏书|书盘|（导/.test(label)) return '电子书库';
+  if (/书评|推书|推書|书单|书荒|豆瓣|优书|青花鱼评/.test(label) || hasRealReviewRule(raw && raw.ruleReview)) return '书评社区';
+  return '资源站';
+}
+
 function inspectLegadoSource(input, { allowScripts = false } = {}) {
   const raw = normalizeLegadoRaw(input);
   const reasons = [];
   if (!isLegadoSource(raw)) return { ok: false, reasons: ['不是标准 Legado 书源对象（缺少 bookSourceName 或 bookSourceUrl）'], hasScript: false };
   if (raw.enabled === false) reasons.push('书源本身标记为已禁用');
-  if (raw.bookSourceType && Number(raw.bookSourceType) !== 0) reasons.push('非文本小说类书源（仅支持小说类型 0）');
-  if (!str(raw.searchUrl)) reasons.push('缺少 searchUrl');
-  if (!raw.ruleSearch || !str(raw.ruleSearch.bookList) || !str(raw.ruleSearch.name)) reasons.push('缺少 ruleSearch 书单规则');
+  const sourceType = Number(raw.bookSourceType || 0);
+  const hasDownloadRule = !!(raw.ruleBookInfo && str(raw.ruleBookInfo.downloadUrls));
+  if (sourceType !== 0 && !(sourceType === 3 && hasDownloadRule)) {
+    reasons.push(sourceType === 3 ? '文件类书源缺少 downloadUrls 直链规则' : '非文本小说类书源（仅支持小说类型 0 及带直链的文件源 3）');
+  }
+
+  const hasSearchUrl = !!str(raw.searchUrl);
+  const hasExploreUrl = !!str(raw.exploreUrl);
+  const hasSearchRule = !!(raw.ruleSearch && str(raw.ruleSearch.bookList) && str(raw.ruleSearch.name));
+  const hasExploreRule = !!(raw.ruleExplore && str(raw.ruleExplore.bookList) && str(raw.ruleExplore.name));
+  const isExploreOnly = !hasSearchUrl && hasExploreUrl && (hasExploreRule || hasSearchRule);
+
+  if (!hasSearchUrl && !isExploreOnly) reasons.push('缺少 searchUrl');
+  if (!hasSearchRule && !(isExploreOnly && hasExploreRule)) reasons.push('缺少 ruleSearch 书单规则');
 
   const coreBlob = flattenStrings({
     searchUrl: raw.searchUrl,
@@ -344,7 +464,13 @@ function inspectLegadoSource(input, { allowScripts = false } = {}) {
     rsList: raw.ruleSearch && raw.ruleSearch.bookList,
     rsName: raw.ruleSearch && raw.ruleSearch.name,
     rsUrl: raw.ruleSearch && raw.ruleSearch.bookUrl,
+    ...(isExploreOnly ? {
+      exploreUrl: raw.exploreUrl,
+      reList: raw.ruleExplore && raw.ruleExplore.bookList,
+      reName: raw.ruleExplore && raw.ruleExplore.name,
+    } : {}),
     tocUrl: raw.ruleBookInfo && raw.ruleBookInfo.tocUrl,
+    ...(sourceType === 3 ? { downloadUrls: raw.ruleBookInfo && raw.ruleBookInfo.downloadUrls } : {}),
     tocList: raw.ruleToc && raw.ruleToc.chapterList,
     tocName: raw.ruleToc && raw.ruleToc.chapterName,
     tocChUrl: raw.ruleToc && raw.ruleToc.chapterUrl,
@@ -358,33 +484,32 @@ function inspectLegadoSource(input, { allowScripts = false } = {}) {
     ruleBookInfo: raw.ruleBookInfo,
     ruleToc: raw.ruleToc,
     ruleContent: raw.ruleContent,
+    ...(isExploreOnly ? { exploreUrl: raw.exploreUrl, ruleExplore: raw.ruleExplore } : {}),
   }).join('\n');
 
-  const urlHasJs = hasScriptInUrl(raw.searchUrl);
-  const coreHasJs = JS_RE.test(coreBlob) || urlHasJs;
-  const anyHasJs = JS_RE.test(fullBlob) || urlHasJs;
+  const hasJsLib = !!str(raw.jsLib);
+  const urlHasJs = hasScriptInUrl(raw.searchUrl) || (isExploreOnly && hasScriptInUrl(raw.exploreUrl));
+  const coreHasJs = JS_RE.test(coreBlob) || urlHasJs || hasJsLib;
+  const anyHasJs = JS_RE.test(fullBlob) || urlHasJs || hasJsLib;
 
   if (!allowScripts && coreHasJs) {
-    reasons.push('核心规则含 <js>/@js: 动态脚本（可在「设置 → 书源与安全」开启脚本开关后导入）');
+    reasons.push('核心规则含 <js>/@js:/jsLib 动态脚本（可在「设置 → 书源与安全」开启脚本开关后导入）');
   }
-  if (WEBVIEW_RE.test(fullBlob)) reasons.push('依赖 webView 无头浏览器（不绕过站点反爬验证）');
-  return { ok: reasons.length === 0, reasons, normalized: raw, hasScript: anyHasJs };
+  const gates = detectSourceGates(raw);
+  for (const g of gates) reasons.push(GATE_REASONS[g]);
+  return { ok: reasons.length === 0, reasons, gates, normalized: raw, hasScript: anyHasJs, sourceType, isExploreOnly };
 }
 
 function convertLegadoSource(input, { allowScripts = false } = {}) {
   const check = inspectLegadoSource(input, { allowScripts });
-  if (!check.ok) return { ok: false, name: str(input && input.bookSourceName) || '未命名书源', reasons: check.reasons };
+  if (!check.ok) return { ok: false, name: str(input && input.bookSourceName) || '未命名书源', reasons: check.reasons, gates: check.gates || [] };
   const raw = check.normalized;
   let headers = {};
   let headerScript = '';
   if (raw.header) {
     if (typeof raw.header === 'string') {
-      let parsedHdr = null;
-      try {
-        const j = JSON.parse(raw.header);
-        if (j && typeof j === 'object' && !Array.isArray(j)) parsedHdr = j;
-      } catch { /* not JSON */ }
-      if (parsedHdr) headers = parsedHdr;
+      const parsedHdr = parseLooseJsonObject(raw.header);
+      if (Object.keys(parsedHdr).length) headers = parsedHdr;
       else if (allowScripts && JS_RE.test(raw.header)) headerScript = str(raw.header);
     } else if (typeof raw.header === 'object') {
       headers = raw.header;
@@ -392,7 +517,7 @@ function convertLegadoSource(input, { allowScripts = false } = {}) {
   }
   const stripJs = !allowScripts;
   const ruleSearch = cleanRuleFields(raw.ruleSearch, { stripJs, requiredKeys: ['bookList', 'name', 'bookUrl'] });
-  const ruleBookInfo = cleanRuleFields(raw.ruleBookInfo, { stripJs, requiredKeys: ['tocUrl'] });
+  const ruleBookInfo = cleanRuleFields(raw.ruleBookInfo, { stripJs, requiredKeys: check.sourceType === 3 ? ['downloadUrls', 'tocUrl'] : ['tocUrl'] });
   const ruleToc = cleanRuleFields(raw.ruleToc, { stripJs, requiredKeys: ['chapterList', 'chapterName', 'chapterUrl'] });
   const ruleContent = cleanRuleFields(raw.ruleContent, { stripJs, requiredKeys: ['content'] });
   // 发现/推荐/分类/排行（exploreUrl & ruleExplore）：开关关闭时若无脚本也一并保留，含脚本则安全剔除
@@ -408,24 +533,65 @@ function convertLegadoSource(input, { allowScripts = false } = {}) {
       ruleExplore = cleanRuleFields(raw.ruleExplore, { stripJs });
     }
   }
+  const rawExploreScreen = str(raw.exploreScreen);
+  const exploreScreen = rawExploreScreen && !WEBVIEW_RE.test(rawExploreScreen) && (allowScripts || !JS_RE.test(rawExploreScreen))
+    ? rawExploreScreen : '';
+
+  const rawJsLib = str(raw.jsLib);
+  const jsLib = allowScripts && rawJsLib && rawJsLib.length <= 512 * 1024 ? rawJsLib : '';
+
+  const rawLoginUi = typeof raw.loginUi === 'string'
+    ? raw.loginUi.trim()
+    : (Array.isArray(raw.loginUi) ? JSON.stringify(raw.loginUi) : '');
+  let loginUi = '';
+  if (rawLoginUi && rawLoginUi.length <= 24 * 1024 && !WEBVIEW_RE.test(rawLoginUi)) {
+    if (JS_RE.test(rawLoginUi)) {
+      if (allowScripts) loginUi = rawLoginUi;
+    } else {
+      const parsedUi = parseLooseJson(rawLoginUi, null);
+      if (Array.isArray(parsedUi) && parsedUi.length) loginUi = JSON.stringify(parsedUi);
+    }
+  }
+  const rawLoginUrl = str(raw.loginUrl);
+  const loginUrl = /^https?:\/\//i.test(rawLoginUrl) ? rawLoginUrl.slice(0, 1024) : '';
+  const variableComment = str(raw.variableComment).slice(0, 600);
+
+  let ruleReview;
+  if (hasRealReviewRule(raw.ruleReview)) {
+    const cleanedReview = cleanRuleFields(raw.ruleReview, { stripJs });
+    if (cleanedReview && hasRealReviewRule(cleanedReview)) ruleReview = cleanedReview;
+  }
+
   const rule = {
     bookSourceUrl: str(raw.bookSourceUrl),
+    ...(check.sourceType === 3 ? { sourceType: 3 } : {}),
     ...(Object.keys(headers).length ? { headers } : {}),
     ...(headerScript ? { headerScript } : {}),
+    ...(jsLib ? { jsLib } : {}),
     ...(exploreUrl ? { exploreUrl } : {}),
+    ...(exploreScreen ? { exploreScreen } : {}),
     ...(ruleExplore ? { ruleExplore } : {}),
-    ruleSearch,
+    ...(loginUi ? { loginUi } : {}),
+    ...(loginUrl ? { loginUrl } : {}),
+    ...(variableComment ? { variableComment } : {}),
+    ...(ruleSearch ? { ruleSearch } : {}),
     ...(ruleBookInfo ? { ruleBookInfo } : {}),
     ...(ruleToc ? { ruleToc } : {}),
     ...(ruleContent ? { ruleContent } : {}),
+    ...(ruleReview ? { ruleReview } : {}),
   };
-  const hasScript = allowScripts && (check.hasScript || !!headerScript || hasScriptInUrl(exploreUrl) || JS_RE.test(flattenStrings(ruleExplore).join('\n')));
+  const hasScript = allowScripts && (
+    check.hasScript || !!headerScript || !!jsLib || hasScriptInUrl(exploreUrl)
+    || JS_RE.test(flattenStrings({ ruleExplore, exploreScreen, loginUi, ruleReview }).join('\n'))
+  );
   const group = str(raw.bookSourceGroup);
+  const kind = inferLegadoKind(raw, check.sourceType);
   return {
     ok: true,
     site: {
       name: str(raw.bookSourceName),
-      kind: '资源站',
+      kind,
+      ...(group ? { group } : {}),
       driver: 'legado',
       ...(hasScript ? { hasScript: true } : {}),
       homeUrl: str(raw.bookSourceUrl),
@@ -440,6 +606,7 @@ function convertLegadoSource(input, { allowScripts = false } = {}) {
 function convertLegadoSearchOnly(input) {
   const raw = normalizeLegadoRaw(input);
   if (!isLegadoSource(raw) || raw.enabled === false || Number(raw.bookSourceType || 0) !== 0) return null;
+  if (detectSourceGates(raw).length) return null;
   const isStatic = (value) => !JS_RE.test(value) && !WEBVIEW_RE.test(value);
   const searchUrl = str(raw.searchUrl);
   const header = flattenStrings(raw.header).join('\n');
@@ -1008,6 +1175,8 @@ function createRuntime(site, encodeGbk, opts = {}) {
     vars: opts.vars || new Map(),
     cacheMap: opts.cacheMap || new Map(),
     cookieMap: opts.cookieMap || new Map(),
+    sourceState: opts.sourceState || null,
+    onSourceStateChange: opts.onSourceStateChange || null,
     ajaxBudget: opts.ajaxBudget || { count: 0 },
     syncHttp: opts.syncHttp,
     key: opts.key || '',
@@ -1027,7 +1196,7 @@ function textFromCtx(ctx) {
 
 function execLegadoJs(code, ctx, rt, currentResult) {
   if (!rt || !rt.allowScripts) throw scriptDisabledError();
-  if ((rt.jsDepth || 0) >= 3) throw new Error('书源脚本嵌套调用深度超过上限');
+  if ((rt.jsDepth || 0) >= 4) throw new Error('书源脚本嵌套调用深度超过上限');
   const nextRt = { ...rt, jsDepth: (rt.jsDepth || 0) + 1 };
   const srcText = textFromCtx(ctx);
   const baseUrl = (ctx && ctx.baseUrl) || (rt.site && (rt.site.rule?.bookSourceUrl || rt.site.homeUrl)) || '';
@@ -1037,7 +1206,10 @@ function execLegadoJs(code, ctx, rt, currentResult) {
     key: rt.key || '',
     page: rt.page || 1,
     src: srcText,
+    jsLib: (rt.site && rt.site.rule && rt.site.rule.jsLib) || '',
     sourceObj: { ...(rt.site || {}), ...(rt.site?.rule || {}) },
+    sourceState: rt.sourceState || null,
+    onSourceStateChange: rt.onSourceStateChange || null,
     bookObj: rt.book || {},
     chapterObj: rt.chapter || {},
     vars: rt.vars,
@@ -1260,15 +1432,26 @@ function resolveSiteHeaders(rule, baseUrl, rt) {
       } catch { /* ignore invalid header JSON */ }
     }
   }
+  const loginHdr = rt && ((rt.vars && rt.vars.get('__source_login_hdr__')) || (rt.sourceState && rt.sourceState.loginHeader));
+  if (loginHdr && typeof loginHdr === 'string') {
+    const trimmed = loginHdr.trim();
+    if (trimmed.startsWith('{')) {
+      const parsed = parseLooseJsonObject(trimmed);
+      for (const [k, v] of Object.entries(parsed)) {
+        if (v !== undefined && v !== null && String(v) !== '') out[k] = String(v);
+      }
+    } else if (trimmed.includes('=')) {
+      out.Cookie = out.Cookie ? `${out.Cookie}; ${trimmed}` : trimmed;
+    }
+  }
   return out;
 }
 
-function parseLooseJsonObject(raw) {
+function parseLooseJson(raw, fallback = null) {
   const s = String(raw || '').trim();
-  if (!s) return {};
+  if (!s) return fallback;
   try {
-    const parsed = JSON.parse(s);
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    return JSON.parse(s);
   } catch { /* fallback to lenient parser */ }
 
   let out = '';
@@ -1276,6 +1459,11 @@ function parseLooseJsonObject(raw) {
   const len = s.length;
   while (i < len) {
     const ch = s[i];
+    if (ch === '/' && s[i + 1] === '/') {
+      i += 2;
+      while (i < len && s[i] !== '\n') i++;
+      continue;
+    }
     if (ch === "'" || ch === '"') {
       const q = ch;
       out += '"';
@@ -1286,7 +1474,8 @@ function parseLooseJsonObject(raw) {
           const next = s[i + 1];
           if (q === "'" && next === "'") out += "'";
           else if (q === "'" && next === '"') out += '\\"';
-          else out += '\\' + next;
+          else if ('"\\/bfnrtu'.includes(next)) out += '\\' + next;
+          else out += next;
           i += 2;
           continue;
         }
@@ -1294,10 +1483,12 @@ function parseLooseJsonObject(raw) {
           i++;
           break;
         }
+        const code = c.charCodeAt(0);
         if (c === '"' && q === "'") out += '\\"';
         else if (c === '\n') out += '\\n';
         else if (c === '\r') out += '\\r';
         else if (c === '\t') out += '\\t';
+        else if (code < 0x20) out += `\\u${code.toString(16).padStart(4, '0')}`;
         else out += c;
         i++;
       }
@@ -1334,11 +1525,15 @@ function parseLooseJsonObject(raw) {
     i++;
   }
   try {
-    const parsed = JSON.parse(out);
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    return JSON.parse(out);
   } catch {
-    return {};
+    return fallback;
   }
+}
+
+function parseLooseJsonObject(raw) {
+  const parsed = parseLooseJson(raw, null);
+  return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
 }
 
 function splitUrlAndOptions(rawSpec) {
@@ -1416,7 +1611,8 @@ function parseLegadoUrlSpec(rawSpec, baseUrl, vars, encodeGbk, rt) {
       ? 'application/json; charset=utf-8'
       : 'application/x-www-form-urlencoded; charset=' + (isGbk ? 'gbk' : 'utf-8');
   }
-  return { url, method, body, headers, charset: isGbk ? 'gb18030' : 'utf-8' };
+  const bodyJs = opts.bodyJs ? String(opts.bodyJs).trim() : '';
+  return { url, method, body, headers, charset: isGbk ? 'gb18030' : 'utf-8', ...(bodyJs ? { bodyJs } : {}) };
 }
 
 function decodeBuf(buf, contentType, hintCharset) {
@@ -1489,8 +1685,14 @@ function makeDocCtx(page) {
 }
 
 function checkBlocked(page) {
+  if (page.status === 401) {
+    throw new Error('站点需要登录（登录墙，HTTP 401），已自动过滤');
+  }
+  if (page.status === 402) {
+    throw new Error('站点需要付费或订阅（付费墙，HTTP 402），已自动过滤');
+  }
   if (page.status === 202 || page.status === 403 || page.status === 429) {
-    throw new Error(`站点返回 HTTP ${page.status}（可能触发防爬或访问限制）`);
+    throw new Error(`站点返回 HTTP ${page.status}（可能触发防爬、登录或访问限制）`);
   }
   if (page.status === 404) {
     throw new Error('页面不存在（HTTP 404，书源地址可能已失效）');
@@ -1498,9 +1700,9 @@ function checkBlocked(page) {
   if (page.status >= 500) {
     throw new Error(`站点服务器异常（HTTP ${page.status}）`);
   }
-  const head = page.text.slice(0, 2200);
-  if (/<title>[^<]*(验证码|安全验证|人机验证|Just a moment|Attention Required)/i.test(head) || /cf-challenge|turnstile/i.test(head)) {
-    throw new Error('站点触发了验证码或人机验证，已停止请求');
+  const head = page.text.slice(0, 2600);
+  if (CAPTCHA_PAGE_RE.test(head)) {
+    throw new Error('站点触发了验证码或人机验证，已自动过滤');
   }
 }
 
@@ -1522,6 +1724,102 @@ function safeEvalStr(ctx, rule, rt) {
   }
 }
 
+async function fetchPageWithRuntime(reqSpec, rt) {
+  const page = await fetchPage({ ...reqSpec, cookieMap: rt.cookieMap });
+  checkBlocked(page);
+  if (reqSpec.bodyJs && rt && rt.allowScripts) {
+    try {
+      const transformed = execLegadoJs(reqSpec.bodyJs, makeDocCtx(page), rt, page.text);
+      if (typeof transformed === 'string' && transformed.length) {
+        return { ...page, text: transformed };
+      }
+      if (transformed && typeof transformed === 'object') {
+        return { ...page, text: JSON.stringify(transformed) };
+      }
+    } catch { /* bodyJs failed; keep original text */ }
+  }
+  return page;
+}
+
+function parseWordCountNum(raw) {
+  const s = String(raw || '').replace(/[,，\s]/g, '').trim();
+  if (!s) return 0;
+  const m = /(\d+(?:\.\d+)?)\s*(亿|万|w|k|千)?/i.exec(s);
+  if (!m) return 0;
+  const n = Number(m[1]);
+  if (!Number.isFinite(n)) return 0;
+  const unit = (m[2] || '').toLowerCase();
+  if (unit === '亿') return Math.round(n * 1e8);
+  if (unit === '万' || unit === 'w') return Math.round(n * 1e4);
+  if (unit === 'k' || unit === '千') return Math.round(n * 1e3);
+  return Math.round(n);
+}
+
+function formatWordCount(raw) {
+  const s = String(raw || '').replace(/\s+/g, ' ').trim();
+  if (!s) return '';
+  if (/^\d{4,}$/.test(s)) {
+    const n = Number(s);
+    if (n >= 10000) return `${(n / 10000).toFixed(n >= 1000000 ? 0 : 1)}万字`;
+    return `${n}字`;
+  }
+  return s.slice(0, 40);
+}
+
+function extractBookSignals({ kind = '', intro = '', wordCount = '' } = {}) {
+  const kindStr = String(kind || '');
+  const blob = `${kindStr}\n${String(intro || '').slice(0, 260)}`;
+  let rating = null;
+  let ratingText = '';
+  const rm = /(?:评分|打分|得分)[：:\s]*(\d+(?:\.\d+)?)\s*分?|\b(\d(?:\.\d{1,2})?|10(?:\.0)?)\s*分(?![钟秒卷])/i.exec(blob);
+  if (rm) {
+    const val = Number(rm[1] ?? rm[2]);
+    if (Number.isFinite(val) && val > 0 && val <= 10) {
+      rating = val;
+      ratingText = `${val % 1 === 0 ? val.toFixed(0) : val.toFixed(1)}分`;
+    }
+  }
+  let popularity = '';
+  const pm = /(\d+(?:\.\d+)?\s*[万亿wW]?\+?\s*(?:人在读|在读|万人气|人气|人收藏|收藏|点赞|追读|订阅|推荐|点击|热度))|(?:热度|人气|在读)[：:\s]*(\d+(?:\.\d+)?\s*[万亿wW]?\+?)/i.exec(kindStr)
+    || /(\d+(?:\.\d+)?\s*[万亿wW]\+?\s*(?:人在读|在读|人气|收藏|热度))/i.exec(String(intro || '').slice(0, 200));
+  if (pm) {
+    popularity = (pm[1] || `${pm[0]}`).replace(/\s+/g, '').slice(0, 24);
+  }
+  let updatedAt = '';
+  const dm = /\b(20\d{2}[-/.]\d{1,2}[-/.]\d{1,2})\b/.exec(kindStr);
+  if (dm) updatedAt = dm[1];
+
+  const status = /完结|完本|全本/.test(kindStr) ? '完结' : (/连载/.test(kindStr) ? '连载' : '');
+  const formattedWc = formatWordCount(wordCount);
+  const wordCountNum = parseWordCountNum(wordCount || '');
+  return { rating, ratingText, popularity, updatedAt, status, wordCount: formattedWc, wordCountNum };
+}
+
+function extractDownloadLinks(ctx, rawRule, pageUrl, rt) {
+  if (!rawRule) return [];
+  const rawList = evalUrlCandidates(ctx, rawRule, rt);
+  const out = [];
+  const seen = new Set();
+  for (const item of rawList) {
+    for (const part of String(item || '').split(/[\r\n,，]+/)) {
+      const clean = part.trim();
+      if (!clean) continue;
+      const href = absUrl(splitUrlAndOptions(clean).urlPart, pageUrl);
+      if (!href || !/^https?:\/\//i.test(href) || seen.has(href)) continue;
+      seen.add(href);
+      const isEpub = /\.epub(\?|$)/i.test(href);
+      const isZip = /\.zip(\?|$)/i.test(href);
+      out.push({
+        format: isEpub ? 'epub' : 'txt',
+        url: href,
+        label: isEpub ? 'EPUB' : (isZip ? 'ZIP/TXT' : 'TXT'),
+      });
+      if (out.length >= 6) return out;
+    }
+  }
+  return out;
+}
+
 function extractBookCards(ctx, pageUrl, site, rowRule, fallbackRule, rt, limit = 24) {
   const rule = site.rule || {};
   const pickRule = (k) => (rowRule && rowRule[k]) || (fallbackRule && fallbackRule[k]) || '';
@@ -1536,7 +1834,7 @@ function extractBookCards(ctx, pageUrl, site, rowRule, fallbackRule, rt, limit =
   }
   const rows = evalElements(workCtx, listRule, rt);
   const hasToc = !!(rule.ruleToc && rule.ruleToc.chapterList && rule.ruleContent && rule.ruleContent.content);
-  const hasBookInfo = !!(rule.ruleBookInfo && (rule.ruleBookInfo.intro || rule.ruleBookInfo.coverUrl || rule.ruleBookInfo.author));
+  const hasBookInfo = !!(rule.ruleBookInfo && (rule.ruleBookInfo.intro || rule.ruleBookInfo.coverUrl || rule.ruleBookInfo.author || rule.ruleBookInfo.wordCount || rule.ruleBookInfo.downloadUrls));
   const origin = String(rule.bookSourceUrl || site.homeUrl || '').replace(/\/+$/, '');
   const out = [];
   for (const row of rows.slice(0, limit)) {
@@ -1554,23 +1852,30 @@ function extractBookCards(ctx, pageUrl, site, rowRule, fallbackRule, rt, limit =
     const intro = cleanIntroText(safeEvalStr(row, pickRule('intro'), rt));
     const kind = safeEvalStr(row, pickRule('kind'), rt);
     const lastCh = safeEvalStr(row, pickRule('lastChapter'), rt).replace(/\s+/g, ' ').trim();
-    const wordCount = safeEvalStr(row, pickRule('wordCount'), rt).replace(/\s+/g, ' ').trim().slice(0, 40);
+    const rawWc = safeEvalStr(row, pickRule('wordCount'), rt).replace(/\s+/g, ' ').trim();
+    const sig = extractBookSignals({ kind, intro, wordCount: rawWc });
     out.push({
       sourceId: site.id,
       sourceName: site.name,
       sourceKind: site.kind || '资源站',
       title,
       author,
-      status: /完结|完本/.test(kind) ? '完结' : (/连载/.test(kind) ? '连载' : ''),
-      tags: toList(kind).slice(0, 5),
+      status: sig.status,
+      tags: toList(kind).slice(0, 6),
       summary: intro.slice(0, 420),
       lastChapter: lastCh.slice(0, 120),
-      wordCount,
+      wordCount: sig.wordCount,
+      wordCountNum: sig.wordCountNum,
+      rating: sig.rating,
+      ratingText: sig.ratingText,
+      popularity: sig.popularity,
+      updatedAt: sig.updatedAt,
       url,
       coverUrl,
       downloads: [],
       canPullChapters: hasToc && !!url,
       hasBookInfo: hasBookInfo && !!url,
+      hasReviews: hasRealReviewRule(rule.ruleReview) && !!url,
     });
   }
   return out;
@@ -1579,20 +1884,23 @@ function extractBookCards(ctx, pageUrl, site, rowRule, fallbackRule, rt, limit =
 async function searchLegado(site, query, encodeGbk, opts = {}) {
   const q = str(query);
   if (!q) return [];
+  assertSourceNotGated(site);
   const rt = createRuntime(site, encodeGbk, { ...opts, key: q, page: 1 });
   if (!rt.allowScripts && sourceHasScript(site)) throw scriptDisabledError();
   const rule = site.rule || {};
   const rs = rule.ruleSearch || {};
+  if (!site.searchUrl) return [];
   if (!rs.bookList || !rs.name) throw new Error('书源缺少 ruleSearch.bookList 或 name 规则');
   const baseUrl = rule.bookSourceUrl || site.homeUrl || site.searchUrl;
   const siteHeaders = resolveSiteHeaders(rule, baseUrl, rt);
   const reqSpec = parseLegadoUrlSpec(site.searchUrl, baseUrl, { key: q, page: 1 }, rt.encodeGbk, rt);
   reqSpec.headers = { ...siteHeaders, ...reqSpec.headers };
-  const page = await fetchPage({ ...reqSpec, cookieMap: rt.cookieMap });
-  checkBlocked(page);
+  const page = await fetchPageWithRuntime(reqSpec, rt);
   const ctx = makeDocCtx(page);
-  return extractBookCards(ctx, page.url, site, rs, null, rt, 20);
+  return extractBookCards(ctx, page.url, site, rs, null, rt, 24);
 }
+
+const MAX_EXPLORE_CATS = 1000;
 
 function parseLegadoExploreCategories(site, encodeGbk, opts = {}) {
   const rule = site && site.rule ? site.rule : {};
@@ -1608,20 +1916,19 @@ function parseLegadoExploreCategories(site, encodeGbk, opts = {}) {
   if (!trimmed) return [];
   const cats = [];
   if (trimmed.startsWith('[')) {
-    try {
-      const arr = JSON.parse(trimmed);
-      if (Array.isArray(arr)) {
-        for (const item of arr) {
-          if (!item || typeof item !== 'object') continue;
-          const title = str(item.title);
-          const url = str(item.url);
-          if (!title) continue;
-          cats.push({ title, url, isGroup: !url });
-          if (cats.length >= 120) break;
-        }
-        return cats;
+    const arr = parseLooseJson(trimmed, null);
+    if (Array.isArray(arr)) {
+      for (const item of arr) {
+        if (!item || typeof item !== 'object') continue;
+        const title = str(item.title);
+        const url = str(item.url);
+        if (!title) continue;
+        const basis = item.style && Number(item.style.layout_flexBasisPercent);
+        cats.push({ title, url, isGroup: !url || (basis >= 0.95 && !url) });
+        if (cats.length >= MAX_EXPLORE_CATS) break;
       }
-    } catch { /* fall through to text lines */ }
+      return cats;
+    }
   }
   for (const line of trimmed.split(/\r?\n|&&/)) {
     const s = line.trim();
@@ -1634,12 +1941,45 @@ function parseLegadoExploreCategories(site, encodeGbk, opts = {}) {
       const url = s.slice(sep + 2).trim();
       if (title) cats.push({ title, url, isGroup: !url });
     }
-    if (cats.length >= 120) break;
+    if (cats.length >= MAX_EXPLORE_CATS) break;
   }
   return cats;
 }
 
+function parseLegadoLoginUi(site, encodeGbk, opts = {}) {
+  const rule = site && site.rule ? site.rule : {};
+  let raw = str(rule.loginUi);
+  if (!raw) return [];
+  if (JS_RE.test(raw)) {
+    if (!opts.allowScripts) return [];
+    try {
+      const rt = createRuntime(site, encodeGbk, opts);
+      const baseUrl = rule.bookSourceUrl || site.homeUrl || '';
+      raw = evalString({ isJson: false, node: parseHtml(''), rawText: '', baseUrl }, raw, rt);
+    } catch {
+      return [];
+    }
+  }
+  const arr = parseLooseJson(raw, null);
+  if (!Array.isArray(arr)) return [];
+  const controls = [];
+  for (const item of arr) {
+    if (!item || typeof item !== 'object') continue;
+    const name = str(item.name);
+    const type = str(item.type).toLowerCase() || 'text';
+    if (!name || !['text', 'password', 'select', 'button'].includes(type)) continue;
+    const optsRaw = item.chars || item.options;
+    const options = Array.isArray(optsRaw) ? optsRaw.map((x) => str(x)).filter(Boolean).slice(0, 60) : [];
+    const defaultValue = item.default !== undefined && item.default !== null ? String(item.default) : '';
+    const action = str(item.action);
+    controls.push({ type, name, options, defaultValue, ...(action ? { action } : {}) });
+    if (controls.length >= 40) break;
+  }
+  return controls;
+}
+
 async function fetchLegadoExplore(site, exploreUrl, pageNum = 1, encodeGbk, opts = {}) {
+  assertSourceNotGated(site);
   const rt = createRuntime(site, encodeGbk, { ...opts, page: Math.max(1, Number(pageNum) || 1) });
   if (!rt.allowScripts && (sourceHasScript(site) || hasScriptInUrl(exploreUrl))) throw scriptDisabledError();
   const rule = site.rule || {};
@@ -1652,37 +1992,47 @@ async function fetchLegadoExplore(site, exploreUrl, pageNum = 1, encodeGbk, opts
   const siteHeaders = resolveSiteHeaders(rule, baseUrl, rt);
   const reqSpec = parseLegadoUrlSpec(exploreUrl, baseUrl, { key: '', page: rt.page }, rt.encodeGbk, rt);
   reqSpec.headers = { ...siteHeaders, ...reqSpec.headers };
-  const page = await fetchPage({ ...reqSpec, cookieMap: rt.cookieMap });
-  checkBlocked(page);
+  const page = await fetchPageWithRuntime(reqSpec, rt);
   const ctx = makeDocCtx(page);
   const results = extractBookCards(ctx, page.url, site, re, rs, rt, 24);
-  const supportsPaging = /\{\{\s*page\s*\}\}|<js>|@js:/i.test(String(exploreUrl || ''));
+  const supportsPaging = /\{\{\s*page(?:\s*[-+]\s*\d+)?\s*\}\}|<js>|@js:/i.test(String(exploreUrl || ''));
   return { results, page: rt.page, hasMore: results.length > 0 && supportsPaging };
 }
 
 function extractBookMeta(ctx, pageUrl, rb, rt) {
-  if (!rb) return { title: '', author: '', summary: '', coverUrl: '', kind: '', tags: [], status: '', wordCount: '', lastChapter: '' };
+  if (!rb) {
+    return { title: '', author: '', summary: '', coverUrl: '', kind: '', tags: [], status: '', wordCount: '', wordCountNum: 0, rating: null, ratingText: '', popularity: '', updatedAt: '', lastChapter: '', downloads: [] };
+  }
   const title = safeEvalStr(ctx, rb.name, rt).replace(/\s+/g, ' ').trim();
   const author = safeEvalStr(ctx, rb.author, rt).replace(/^作者[：:]\s*/, '').replace(/\s+/g, ' ').trim();
-  const summary = rb.intro ? cleanIntroText(safeEvalStr(ctx, rb.intro, rt)).slice(0, 800) : '';
+  const summary = rb.intro ? cleanIntroText(safeEvalStr(ctx, rb.intro, rt)).slice(0, 1200) : '';
   const coverUrl = rb.coverUrl ? absUrl(safeEvalStr(ctx, rb.coverUrl, rt), pageUrl) : '';
   const kind = safeEvalStr(ctx, rb.kind, rt);
-  const wordCount = safeEvalStr(ctx, rb.wordCount, rt).replace(/\s+/g, ' ').trim().slice(0, 40);
+  const rawWc = safeEvalStr(ctx, rb.wordCount, rt).replace(/\s+/g, ' ').trim();
   const lastChapter = safeEvalStr(ctx, rb.lastChapter, rt).replace(/\s+/g, ' ').trim().slice(0, 120);
+  const sig = extractBookSignals({ kind, intro: summary, wordCount: rawWc });
+  const downloads = rb.downloadUrls ? extractDownloadLinks(ctx, rb.downloadUrls, pageUrl, rt) : [];
   return {
     title,
     author,
     summary,
     coverUrl,
     kind,
-    tags: toList(kind).slice(0, 5),
-    status: /完结|完本/.test(kind) ? '完结' : (/连载/.test(kind) ? '连载' : ''),
-    wordCount,
+    tags: toList(kind).slice(0, 6),
+    status: sig.status,
+    wordCount: sig.wordCount,
+    wordCountNum: sig.wordCountNum,
+    rating: sig.rating,
+    ratingText: sig.ratingText,
+    popularity: sig.popularity,
+    updatedAt: sig.updatedAt,
     lastChapter,
+    downloads,
   };
 }
 
 async function fetchLegadoBookInfo(site, bookUrl, encodeGbk, opts = {}) {
+  assertSourceNotGated(site);
   const rule = site.rule || {};
   const origin = String(rule.bookSourceUrl || site.homeUrl || '').replace(/\/+$/, '');
   const rt = createRuntime(site, encodeGbk, { ...opts, book: { origin, ...(opts.book || { bookUrl }) } });
@@ -1691,14 +2041,51 @@ async function fetchLegadoBookInfo(site, bookUrl, encodeGbk, opts = {}) {
   const baseUrl = rule.bookSourceUrl || site.homeUrl || bookUrl;
   const headers = resolveSiteHeaders(rule, baseUrl, rt);
   const bookReq = resolveUrlMaybeSpec(bookUrl, baseUrl, rt.encodeGbk, rt, headers);
-  const bookPage = await fetchPage({ ...bookReq, cookieMap: rt.cookieMap });
-  checkBlocked(bookPage);
+  const bookPage = await fetchPageWithRuntime(bookReq, rt);
   let ctx = makeDocCtx(bookPage);
   if (rb.init) {
     const initVal = evalString(ctx, rb.init, rt);
     if (initVal) ctx = makeDocCtx({ text: initVal, url: bookPage.url, contentType: '' });
   }
   return extractBookMeta(ctx, bookPage.url, rb, rt);
+}
+
+async function fetchLegadoReviews(site, bookUrl, encodeGbk, opts = {}) {
+  assertSourceNotGated(site);
+  const rule = site.rule || {};
+  const rr = rule.ruleReview;
+  if (!hasRealReviewRule(rr)) return [];
+  const origin = String(rule.bookSourceUrl || site.homeUrl || '').replace(/\/+$/, '');
+  const rt = createRuntime(site, encodeGbk, { ...opts, book: { origin, ...(opts.book || { bookUrl }) } });
+  if (!rt.allowScripts && sourceHasScript(site)) throw scriptDisabledError();
+  const baseUrl = rule.bookSourceUrl || site.homeUrl || bookUrl;
+  const headers = resolveSiteHeaders(rule, baseUrl, rt);
+  const rawRevUrl = str(rr.reviewUrl);
+  let reqSpec;
+  if (rawRevUrl && /^(?:https?:\/\/|\/(?!\/))/i.test(rawRevUrl) && !AT_JS_RE.test(rawRevUrl) && !/<js>/i.test(rawRevUrl)) {
+    reqSpec = parseLegadoUrlSpec(rawRevUrl, bookUrl || baseUrl, {}, rt.encodeGbk, rt);
+    reqSpec.headers = { ...headers, ...reqSpec.headers };
+  } else {
+    const targetUrl = rawRevUrl ? safeEvalStr({ isJson: false, node: parseHtml(''), rawText: '', baseUrl: bookUrl }, rawRevUrl, rt) || bookUrl : bookUrl;
+    reqSpec = resolveUrlMaybeSpec(targetUrl, bookUrl || baseUrl, rt.encodeGbk, rt, headers);
+  }
+  const page = await fetchPageWithRuntime(reqSpec, rt);
+  const ctx = makeDocCtx(page);
+  const listRule = rr.reviewList || rr.listRule;
+  const contentRule = rr.reviewContent || rr.contentRule;
+  if (!listRule || !contentRule) return [];
+  const rows = evalElements(ctx, listRule, rt);
+  const out = [];
+  for (const row of rows.slice(0, 30)) {
+    const content = cleanIntroText(safeEvalStr(row, contentRule, rt)).slice(0, 800);
+    if (!content) continue;
+    out.push({
+      author: safeEvalStr(row, rr.reviewAuthor || rr.authorRule, rt).slice(0, 40),
+      time: safeEvalStr(row, rr.reviewTime || rr.timeRule, rt).slice(0, 40),
+      content,
+    });
+  }
+  return out;
 }
 
 function resolveUrlMaybeSpec(rawUrl, baseUrl, encodeGbk, rt, defaultHeaders) {
@@ -1761,6 +2148,7 @@ function evalUrlCandidates(ctx, rawRule, rt) {
 }
 
 async function fetchLegadoToc(site, bookUrl, encodeGbk, opts = {}) {
+  assertSourceNotGated(site);
   const rule = site.rule || {};
   const origin = String(rule.bookSourceUrl || site.homeUrl || '').replace(/\/+$/, '');
   const rt = createRuntime(site, encodeGbk, { ...opts, book: { origin, ...(opts.book || { bookUrl }) } });
@@ -1771,8 +2159,7 @@ async function fetchLegadoToc(site, bookUrl, encodeGbk, opts = {}) {
   const baseUrl = rule.bookSourceUrl || site.homeUrl || bookUrl;
   const headers = resolveSiteHeaders(rule, baseUrl, rt);
   const bookReq = resolveUrlMaybeSpec(bookUrl, baseUrl, rt.encodeGbk, rt, headers);
-  const bookPage = await fetchPage({ ...bookReq, cookieMap: rt.cookieMap });
-  checkBlocked(bookPage);
+  const bookPage = await fetchPageWithRuntime(bookReq, rt);
   let tocPage = bookPage;
   let tocCtx = makeDocCtx(bookPage);
   if (rb.init) {
@@ -1787,8 +2174,7 @@ async function fetchLegadoToc(site, bookUrl, encodeGbk, opts = {}) {
       const reqSpec = parseLegadoUrlSpec(nextRaw, bookPage.url, {}, rt.encodeGbk, rt);
       reqSpec.headers = { ...headers, ...reqSpec.headers };
       if (reqSpec.url !== bookPage.url) {
-        tocPage = await fetchPage({ ...reqSpec, cookieMap: rt.cookieMap });
-        checkBlocked(tocPage);
+        tocPage = await fetchPageWithRuntime(reqSpec, rt);
         tocCtx = makeDocCtx(tocPage);
       }
     }
@@ -1801,6 +2187,11 @@ async function fetchLegadoToc(site, bookUrl, encodeGbk, opts = {}) {
   const MAX_TOC_PAGES = 30;
   let tocPagesFetched = 0;
 
+  const isTruthyFlag = (v) => {
+    const s = String(v || '').trim().toLowerCase();
+    return !!s && s !== 'false' && s !== '0' && s !== 'null' && s !== 'undefined';
+  };
+
   const collectTocPage = (pageObj, ctxObj) => {
     let workCtx = ctxObj;
     if (rtoc.init) {
@@ -1810,11 +2201,25 @@ async function fetchLegadoToc(site, bookUrl, encodeGbk, opts = {}) {
     const rows = evalElements(workCtx, rtoc.chapterList, rt);
     for (const row of rows) {
       const title = evalString(row, rtoc.chapterName, rt).replace(/\s+/g, ' ').trim();
+      if (!title) continue;
+      const isVolume = rtoc.isVolume ? isTruthyFlag(safeEvalStr(row, rtoc.isVolume, rt)) : false;
       const rawChUrl = evalString(row, rtoc.chapterUrl || 'href', rt);
-      const url = splitUrlAndOptions(rawChUrl).optsPart ? rawChUrl : absUrl(rawChUrl, pageObj.url);
-      if (!title || !url || seen.has(url)) continue;
+      const url = rawChUrl ? (splitUrlAndOptions(rawChUrl).optsPart ? rawChUrl : absUrl(rawChUrl, pageObj.url)) : '';
+      if (isVolume) {
+        chapters.push({ title, url: '', isVolume: true });
+        continue;
+      }
+      if (!url || seen.has(url)) continue;
       seen.add(url);
-      chapters.push({ title, url });
+      const isVip = rtoc.isVip ? isTruthyFlag(safeEvalStr(row, rtoc.isVip, rt)) : false;
+      const isPay = rtoc.isPay ? isTruthyFlag(safeEvalStr(row, rtoc.isPay, rt)) : false;
+      if (isVip || isPay) continue;
+      const updateTime = rtoc.updateTime ? safeEvalStr(row, rtoc.updateTime, rt).replace(/\s+/g, ' ').trim().slice(0, 40) : '';
+      chapters.push({
+        title,
+        url,
+        ...(updateTime ? { updateTime } : {}),
+      });
     }
     if (rtoc.nextTocUrl) {
       for (const nextRaw of evalUrlCandidates(workCtx, rtoc.nextTocUrl, rt)) {
@@ -1832,8 +2237,7 @@ async function fetchLegadoToc(site, bookUrl, encodeGbk, opts = {}) {
   while (tocQueue.length && tocPagesFetched < MAX_TOC_PAGES) {
     const nextSpec = tocQueue.shift();
     try {
-      const nextPage = await fetchPage({ ...nextSpec, cookieMap: rt.cookieMap });
-      checkBlocked(nextPage);
+      const nextPage = await fetchPageWithRuntime(nextSpec, rt);
       collectTocPage(nextPage, makeDocCtx(nextPage));
       tocPagesFetched++;
     } catch { /* ignore failing trailing TOC page */ }
@@ -1857,6 +2261,7 @@ function cleanChapterParagraphs(rawText, rc) {
 }
 
 async function fetchLegadoChapter(site, chapterUrl, encodeGbk, opts = {}) {
+  assertSourceNotGated(site);
   const rule = site.rule || {};
   const origin = String(rule.bookSourceUrl || site.homeUrl || '').replace(/\/+$/, '');
   const rt = createRuntime(site, encodeGbk, { ...opts, book: { origin, ...(opts.book || {}) }, chapter: opts.chapter || { url: chapterUrl } });
@@ -1877,8 +2282,7 @@ async function fetchLegadoChapter(site, chapterUrl, encodeGbk, opts = {}) {
     if (typeof opts.isCancelled === 'function' && opts.isCancelled()) {
       throw Object.assign(new Error('已取消下载'), { code: 'CANCELLED' });
     }
-    const page = await fetchPage({ ...curReq, cookieMap: rt.cookieMap });
-    checkBlocked(page);
+    const page = await fetchPageWithRuntime(curReq, rt);
     seenUrls.add(page.url);
     let ctx = makeDocCtx(page);
     if (rc.init) {
@@ -1902,6 +2306,7 @@ async function fetchLegadoChapter(site, chapterUrl, encodeGbk, opts = {}) {
 }
 
 async function pullLegadoBookToTxt(site, { title, author, bookUrl, maxChapters = 0 }, encodeGbk, opts = {}) {
+  assertSourceNotGated(site);
   if (!opts.allowScripts && sourceHasScript(site)) throw scriptDisabledError();
   const checkCancelled = () => {
     if (typeof opts.isCancelled === 'function' && opts.isCancelled()) {
@@ -1923,6 +2328,8 @@ async function pullLegadoBookToTxt(site, { title, author, bookUrl, maxChapters =
     vars: new Map(),
     cacheMap: new Map(),
     cookieMap: new Map(),
+    sourceState: opts.sourceState || null,
+    onSourceStateChange: opts.onSourceStateChange || null,
     syncHttp: opts.syncHttp,
     book: { origin, title: title || '', name: title || '', author: author || '', bookUrl },
   };
@@ -1964,6 +2371,11 @@ async function pullLegadoBookToTxt(site, { title, author, bookUrl, maxChapters =
       if (typeof opts.isCancelled === 'function' && opts.isCancelled()) break;
       const idx = cursor++;
       const ch = target[idx];
+      if (ch.isVolume || !ch.url) {
+        results[idx] = { ok: true, isVolume: true, text: '' };
+        doneCount++;
+        continue;
+      }
       if (typeof opts.getCachedChapter === 'function') {
         try {
           const cached = opts.getCachedChapter(ch);
@@ -2023,6 +2435,10 @@ async function pullLegadoBookToTxt(site, { title, author, bookUrl, maxChapters =
   checkCancelled();
 
   for (let i = 0; i < target.length; i++) {
+    if (results[i] && results[i].isVolume) {
+      lines.push(target[i].title, '');
+      continue;
+    }
     lines.push(target[i].title, '');
     if (results[i] && results[i].ok && results[i].text) lines.push(results[i].text, '');
     else lines.push(`（本章获取失败：${(results[i] && results[i].error) || '未知错误'}）`, '');
@@ -2042,8 +2458,12 @@ async function pullLegadoBookToTxt(site, { title, author, bookUrl, maxChapters =
 
 module.exports = {
   parseHtml,
+  parseLooseJson,
   isLegadoSource,
   sourceHasScript,
+  detectSourceGates,
+  GATE_REASONS,
+  hasRealReviewRule,
   inspectLegadoSource,
   convertLegadoSource,
   convertLegadoSearchOnly,
@@ -2052,8 +2472,10 @@ module.exports = {
   parseLegadoUrlSpec,
   searchLegado,
   parseLegadoExploreCategories,
+  parseLegadoLoginUi,
   fetchLegadoExplore,
   fetchLegadoBookInfo,
+  fetchLegadoReviews,
   fetchLegadoToc,
   fetchLegadoChapter,
   pullLegadoBookToTxt,

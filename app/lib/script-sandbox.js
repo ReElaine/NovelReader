@@ -412,6 +412,9 @@ const BOOTSTRAP_SRC = `(function(bridge, initJson) {
     s2t(s) { return _String(s ?? ''); },
     reGetBook() {},
     refreshTocUrl() {},
+    startBrowser() { throw new _Error('书源脚本请求了浏览器验证弹窗，已拒绝执行'); },
+    startBrowserAwait() { throw new _Error('书源脚本请求了浏览器验证弹窗，已拒绝执行'); },
+    getVerificationCode() { throw new _Error('书源脚本请求了验证码弹窗，已拒绝执行'); },
     log() {},
     logType() {},
     toast() {},
@@ -419,17 +422,25 @@ const BOOTSTRAP_SRC = `(function(bridge, initJson) {
   });
 
   globalThis.source = _freeze({
+    key: init.sourceUrl,
     bookSourceUrl: init.sourceUrl,
     bookSourceName: init.sourceName,
+    bookSourceGroup: init.sourceGroup,
     bookSourceComment: init.sourceComment,
     getKey() { return init.sourceUrl; },
+    getTag() { return init.sourceName; },
     getVariable() { return call('source.getVariable', []); },
     setVariable(v) { return call('source.setVariable', [v === undefined || v === null ? '' : _String(v)]); },
+    get(k) { return call('source.get', [_String(k ?? '')]); },
+    put(k, v) { return call('source.put', [_String(k ?? ''), v === undefined || v === null ? '' : _String(v)]); },
     getLoginHeader() { return call('source.getLoginHeader', []); },
     getLoginHeaderMap() { return call('source.getLoginHeaderMap', []); },
     putLoginHeader(h) { return call('source.putLoginHeader', [h === undefined || h === null ? '' : (typeof h === 'string' ? h : _stringify(h))]); },
     removeLoginHeader() { return call('source.putLoginHeader', ['']); },
-    getLoginInfoMap() { return {}; },
+    getLoginInfo() { return call('source.getLoginInfo', []); },
+    getLoginInfoMap() { return call('source.getLoginInfoMap', []); },
+    putLoginInfo(info) { return call('source.putLoginInfo', [info === undefined || info === null ? '' : (typeof info === 'string' ? info : _stringify(info))]); },
+    removeLoginInfo() { return call('source.putLoginInfo', ['']); },
   });
 
   globalThis.cache = _freeze({
@@ -473,6 +484,49 @@ const BOOTSTRAP_SRC = `(function(bridge, initJson) {
   };
 })`;
 
+const MAX_JSLIB_LEN = 512 * 1024;
+const jsLibScriptCache = new Map();
+
+function normalizeLegadoJsSyntax(code) {
+  // 仅修正少量 Legado/Rhino 常见缺括号解构箭头写法（如 .map([a,b]=>），不放松任何沙盒隔离限制
+  return String(code || '').replace(
+    /(\b(?:map|forEach|filter|some|every|find|findIndex|flatMap)\s*\(\s*)(\[[^\]\r\n=]+\]|\{[^\}\r\n=]+\})(\s*=>)/g,
+    '$1($2)$3'
+  );
+}
+
+function compileJsLib(rawLib) {
+  const s = String(rawLib || '').trim();
+  if (!s || s.length > MAX_JSLIB_LEN) return null;
+  // 跳过 Legado 的远程脚本映射表（{"libName":"https://..."}），绝不自动拉取执行远端未固定脚本
+  if (s.startsWith('{') && s.endsWith('}')) {
+    try {
+      const obj = JSON.parse(s);
+      if (obj && typeof obj === 'object' && !Array.isArray(obj) && Object.values(obj).every((v) => typeof v === 'string')) {
+        return null;
+      }
+    } catch { /* 普通代码块，继续编译 */ }
+  }
+  const hash = crypto.createHash('sha1').update(s).digest('hex');
+  const hit = jsLibScriptCache.get(hash);
+  if (hit) return hit;
+  let script;
+  try {
+    script = new vm.Script(s, { filename: 'legado-jslib.js' });
+  } catch (e) {
+    if (e instanceof SyntaxError) {
+      const fixed = normalizeLegadoJsSyntax(s);
+      if (fixed !== s) script = new vm.Script(fixed, { filename: 'legado-jslib.js' });
+      else throw e;
+    } else {
+      throw e;
+    }
+  }
+  jsLibScriptCache.set(hash, script);
+  if (jsLibScriptCache.size > 24) jsLibScriptCache.delete(jsLibScriptCache.keys().next().value);
+  return script;
+}
+
 function runScript(code, opts = {}) {
   const srcCode = String(code || '').trim();
   if (!srcCode) return opts.result ?? '';
@@ -483,7 +537,10 @@ function runScript(code, opts = {}) {
     key = '',
     page = 1,
     src = '',
+    jsLib = '',
     sourceObj = {},
+    sourceState = null,
+    onSourceStateChange = null,
     bookObj = {},
     chapterObj = {},
     vars = new Map(),
@@ -497,6 +554,23 @@ function runScript(code, opts = {}) {
     syncHttp = defaultSyncHttp,
     ajaxBudget = { count: 0 },
   } = opts;
+
+  if (sourceState && typeof sourceState === 'object') {
+    if (!vars.has('__source_var__') && typeof sourceState.variable === 'string' && sourceState.variable) {
+      vars.set('__source_var__', sourceState.variable);
+    }
+    if (!vars.has('__source_login_hdr__') && typeof sourceState.loginHeader === 'string' && sourceState.loginHeader) {
+      vars.set('__source_login_hdr__', sourceState.loginHeader);
+    }
+    if (!vars.has('__source_login_info__') && sourceState.loginInfo && typeof sourceState.loginInfo === 'object') {
+      vars.set('__source_login_info__', JSON.stringify(sourceState.loginInfo));
+    }
+    if (sourceState.cookies && typeof sourceState.cookies === 'object') {
+      for (const [ck, cv] of Object.entries(sourceState.cookies)) {
+        if (ck && cv && !cookieMap.has(ck)) cookieMap.set(ck, String(cv));
+      }
+    }
+  }
 
   let activeContent = { src: String(src ?? ''), baseUrl: String(baseUrl || '') };
   let activeCtx = initialCtx || null;
@@ -703,7 +777,17 @@ function runScript(code, opts = {}) {
           break;
         case 'source.setVariable':
           vars.set('__source_var__', a[0]);
+          if (typeof onSourceStateChange === 'function') {
+            try { onSourceStateChange({ variable: a[0] }); } catch { /* ignore persist err */ }
+          }
           v = a[0];
+          break;
+        case 'source.get':
+          v = vars.has('__source_kv__' + a[0]) ? vars.get('__source_kv__' + a[0]) : '';
+          break;
+        case 'source.put':
+          vars.set('__source_kv__' + a[0], a[1]);
+          v = a[1];
           break;
         case 'source.getLoginHeader':
           v = vars.get('__source_login_hdr__') || '';
@@ -714,8 +798,37 @@ function runScript(code, opts = {}) {
         }
         case 'source.putLoginHeader':
           vars.set('__source_login_hdr__', a[0]);
+          if (typeof onSourceStateChange === 'function') {
+            try { onSourceStateChange({ loginHeader: a[0] }); } catch { /* ignore persist err */ }
+          }
           v = a[0];
           break;
+        case 'source.getLoginInfo':
+          v = vars.get('__source_login_info__') || '{}';
+          break;
+        case 'source.getLoginInfoMap': {
+          try {
+            const parsed = JSON.parse(vars.get('__source_login_info__') || '{}');
+            v = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+          } catch {
+            v = {};
+          }
+          break;
+        }
+        case 'source.putLoginInfo': {
+          const rawInfo = String(a[0] || '');
+          vars.set('__source_login_info__', rawInfo || '{}');
+          if (typeof onSourceStateChange === 'function') {
+            try {
+              const parsed = rawInfo ? JSON.parse(rawInfo) : {};
+              if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                onSourceStateChange({ loginInfo: parsed });
+              }
+            } catch { /* ignore invalid json */ }
+          }
+          v = rawInfo;
+          break;
+        }
         case 'cache.get':
           v = cacheMap.has(a[0]) ? cacheMap.get(a[0]) : null;
           break;
@@ -820,6 +933,7 @@ function runScript(code, opts = {}) {
     chapter: { ...chapterObj },
     sourceUrl: String(sourceObj.bookSourceUrl || sourceObj.homeUrl || ''),
     sourceName: String(sourceObj.name || sourceObj.bookSourceName || ''),
+    sourceGroup: String(sourceObj.group || sourceObj.bookSourceGroup || ''),
     sourceComment: String(sourceObj.note || sourceObj.bookSourceComment || ''),
     ua: BROWSER_UA,
   });
@@ -832,10 +946,30 @@ function runScript(code, opts = {}) {
   const initFn = vm.runInContext(BOOTSTRAP_SRC, ctx, { timeout: 500, filename: 'legado-bootstrap.js' });
   const serializeOut = initFn(bridge, initPayload);
 
+  const effectiveJsLib = jsLib || (sourceObj && sourceObj.jsLib) || '';
+  if (effectiveJsLib) {
+    const libScript = compileJsLib(effectiveJsLib);
+    if (libScript) {
+      libScript.runInContext(ctx, { timeout: 1200 });
+    }
+  }
+
   const hasNetApi = /\b(?:ajax|ajaxAll|connect|post|head|cacheFile)\s*\(|java\.get\s*\([^,]+,/i.test(srcCode);
   const defaultTimeout = hasNetApi ? 15000 : 2500;
   const timeout = opts.timeoutMs ? Math.min(Number(opts.timeoutMs), 20000) : defaultTimeout;
-  const rawVal = vm.runInContext(srcCode, ctx, { timeout, filename: 'legado-source.js' });
+  let userScript;
+  try {
+    userScript = new vm.Script(srcCode, { filename: 'legado-source.js' });
+  } catch (e) {
+    if (e instanceof SyntaxError) {
+      const fixed = normalizeLegadoJsSyntax(srcCode);
+      if (fixed !== srcCode) userScript = new vm.Script(fixed, { filename: 'legado-source.js' });
+      else throw e;
+    } else {
+      throw e;
+    }
+  }
+  const rawVal = userScript.runInContext(ctx, { timeout });
   const targetVal = rawVal === undefined ? ctx.result : rawVal;
   if (targetVal === undefined || targetVal === null) return '';
   if (typeof targetVal === 'string' || typeof targetVal === 'number' || typeof targetVal === 'boolean') {

@@ -39,8 +39,10 @@ class Store {
     fs.mkdirSync(this.librariesDir, { recursive: true });
     this.settingsFile = path.join(this.dir, 'settings.json');
     this.progressFile = path.join(this.dir, 'progress.json');
+    this.sourceStateFile = path.join(this.dir, 'source-state.json');
     this.settings = { ...DEFAULTS, ...readJson(this.settingsFile, {}) };
     this.progress = readJson(this.progressFile, {});
+    this.sourceState = readJson(this.sourceStateFile, {});
   }
 
   saveSettings(patch) {
@@ -108,6 +110,63 @@ class Store {
     }
     if (changed) writeJson(this.progressFile, this.progress);
     return changed;
+  }
+
+  getSourceState(key) {
+    const k = String(key || '').trim();
+    const raw = k && this.sourceState[k];
+    if (!raw || typeof raw !== 'object') {
+      return { variable: '', loginInfo: {}, loginHeader: '', cookies: {} };
+    }
+    return {
+      variable: typeof raw.variable === 'string' ? raw.variable : '',
+      loginInfo: raw.loginInfo && typeof raw.loginInfo === 'object' && !Array.isArray(raw.loginInfo) ? { ...raw.loginInfo } : {},
+      loginHeader: typeof raw.loginHeader === 'string' ? raw.loginHeader : '',
+      cookies: raw.cookies && typeof raw.cookies === 'object' && !Array.isArray(raw.cookies) ? { ...raw.cookies } : {},
+    };
+  }
+
+  saveSourceState(key, patch = {}) {
+    const k = String(key || '').trim();
+    if (!k) return this.getSourceState('');
+    const cur = this.getSourceState(k);
+    if ('variable' in patch) cur.variable = String(patch.variable ?? '').slice(0, 64 * 1024);
+    if ('loginHeader' in patch) cur.loginHeader = String(patch.loginHeader ?? '').slice(0, 16 * 1024);
+    if ('loginInfo' in patch) {
+      const next = {};
+      if (patch.loginInfo && typeof patch.loginInfo === 'object' && !Array.isArray(patch.loginInfo)) {
+        for (const [pk, pv] of Object.entries(patch.loginInfo)) {
+          const nk = String(pk || '').trim().slice(0, 120);
+          if (!nk) continue;
+          next[nk] = pv === undefined || pv === null ? '' : String(pv).slice(0, 8192);
+        }
+      }
+      cur.loginInfo = patch.mergeLoginInfo ? { ...cur.loginInfo, ...next } : next;
+    }
+    if ('cookies' in patch && patch.cookies && typeof patch.cookies === 'object' && !Array.isArray(patch.cookies)) {
+      const nextC = {};
+      for (const [ck, cv] of Object.entries(patch.cookies)) {
+        const nk = String(ck || '').trim().slice(0, 200);
+        if (nk && cv !== undefined && cv !== null && String(cv).trim()) nextC[nk] = String(cv).slice(0, 16 * 1024);
+      }
+      cur.cookies = nextC;
+    }
+    const isEmpty = !cur.variable && !cur.loginHeader && !Object.keys(cur.loginInfo).length && !Object.keys(cur.cookies).length;
+    if (isEmpty) {
+      delete this.sourceState[k];
+    } else {
+      this.sourceState[k] = { ...cur, updatedAt: nowIso() };
+    }
+    writeJson(this.sourceStateFile, this.sourceState);
+    return cur;
+  }
+
+  clearSourceState(key) {
+    const k = String(key || '').trim();
+    if (!k || !Object.prototype.hasOwnProperty.call(this.sourceState, k)) return false;
+    delete this.sourceState[k];
+    writeJson(this.sourceStateFile, this.sourceState);
+    return true;
   }
 }
 

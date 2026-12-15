@@ -183,10 +183,10 @@ function decodeHtmlBuf(buf, contentType, forcedCharset) {
 }
 
 function isAntiBotPage(status, text) {
-  if (status === 202 || status === 403 || status === 429) return true;
-  const head = String(text || '').slice(0, 2500);
-  if (/<title>[^<]*(验证码|安全验证|人机验证|Just a moment|Attention Required)/i.test(head)) return true;
-  if (/probe\.js|cf-challenge|turnstile|man-machine-verify/i.test(head)) return true;
+  if (status === 202 || status === 401 || status === 402 || status === 403 || status === 429) return true;
+  const head = String(text || '').slice(0, 2600);
+  if (/<title>[^<]*(验证码|安全验证|人机验证|Just a moment|Attention Required|Access denied)/i.test(head)) return true;
+  if (/probe\.js|cf-challenge|turnstile|man-machine-verify|g-recaptcha|h-captcha|geetest|Checking your browser|Verifying you are human/i.test(head)) return true;
   return false;
 }
 
@@ -413,7 +413,9 @@ const BUILTIN_DRIVERS = {};
 
 function canDirectSearch(site) {
   const d = site && site.driver;
-  return !!(d && (d === 'opds' || d === 'json' || d === 'html' || d === 'legado'));
+  if (!d) return false;
+  if (d === 'legado') return !!str(site.searchUrl);
+  return d === 'opds' || d === 'json' || d === 'html';
 }
 
 function canBrowse(site) {
@@ -429,16 +431,59 @@ async function queryOneSite(site, query, opts = {}) {
   if (d === 'opds') return runOpds(site, query);
   if (d === 'json') return runCustomJson(site, query);
   if (d === 'html') return runCustomHtml(site, query);
-  if (d === 'legado') return legado.searchLegado(site, query, encodeGbkPercent, opts);
+  if (d === 'legado') {
+    const legadoOpts = (typeof opts.getSourceState === 'function' || typeof opts.onSourceStateChange === 'function')
+      ? {
+        ...opts,
+        sourceState: typeof opts.getSourceState === 'function' ? opts.getSourceState(site) : opts.sourceState,
+        onSourceStateChange: typeof opts.onSourceStateChange === 'function'
+          ? (patch) => opts.onSourceStateChange(site, patch)
+          : opts.onSourceStateChange,
+      }
+      : opts;
+    return legado.searchLegado(site, query, encodeGbkPercent, legadoOpts);
+  }
   return [];
 }
 
 /** 并发检索多个站内书源（受控并发，防止导入大批书源时打爆网络），返回 { results, statuses } */
 async function searchSites(sites, query, siteId, opts = {}) {
-  const targets = (sites || []).filter((s) => (!siteId || s.id === siteId) && canDirectSearch(s));
+  const scoped = (sites || []).filter((s) => !siteId || s.id === siteId);
+  const gated = scoped.filter((s) => s.driver === 'legado' && legado.detectSourceGates(s).length > 0);
+  const cleanScoped = scoped.filter((s) => !(s.driver === 'legado' && legado.detectSourceGates(s).length > 0));
+  if (siteId && gated.length && !cleanScoped.length) {
+    return {
+      results: [],
+      statuses: gated.map((s) => ({
+        id: s.id,
+        name: s.name,
+        driver: s.driver,
+        ok: false,
+        count: 0,
+        error: legado.detectSourceGates(s).map((g) => legado.GATE_REASONS[g]).join('；'),
+      })),
+    };
+  }
+  const targets = cleanScoped.filter(canDirectSearch);
   const q = str(query);
-  const pool = q ? targets : targets.filter(canBrowse);
+  const pool = q ? targets : cleanScoped.filter(canBrowse);
   if (!pool.length) {
+    if (q && siteId) {
+      const browseOnly = cleanScoped.filter((s) => !canDirectSearch(s) && canBrowse(s));
+      if (browseOnly.length) {
+        return {
+          results: [],
+          statuses: browseOnly.map((s) => ({
+            id: s.id,
+            name: s.name,
+            driver: s.driver,
+            ok: true,
+            count: 0,
+            note: '该书源仅支持推荐/分类浏览，不支持关键词搜索',
+          })),
+        };
+      }
+    }
     return {
       results: [],
       statuses: targets.map((s) => ({ id: s.id, name: s.name, ok: true, count: 0, note: '请输入关键词检索' })),
@@ -488,7 +533,7 @@ async function fetchJsonText(url) {
   const r = await httpFetch(url, {
     ua: BROWSER_UA,
     headers: { Accept: 'application/json, text/plain;q=0.9, */*;q=0.5' },
-    timeoutMs: 20000,
+    timeoutMs: 45000,
     maxBytes: 12 * 1024 * 1024,
     retries: 3,
   });
@@ -635,9 +680,12 @@ module.exports = {
   fetchJsonText,
   fetchCoverImage,
   detectRasterMime,
+  detectSourceGates: legado.detectSourceGates,
   parseLegadoExploreCategories: (site, opts) => legado.parseLegadoExploreCategories(site, encodeGbkPercent, opts),
+  parseLegadoLoginUi: (site, opts) => legado.parseLegadoLoginUi(site, encodeGbkPercent, opts),
   fetchLegadoExplore: (site, url, page, opts) => legado.fetchLegadoExplore(site, url, page, encodeGbkPercent, opts),
   fetchLegadoBookInfo: (site, bookUrl, opts) => legado.fetchLegadoBookInfo(site, bookUrl, encodeGbkPercent, opts),
+  fetchLegadoReviews: (site, bookUrl, opts) => legado.fetchLegadoReviews(site, bookUrl, encodeGbkPercent, opts),
   fetchLegadoToc: (site, bookUrl, opts) => legado.fetchLegadoToc(site, bookUrl, encodeGbkPercent, opts),
   fetchLegadoChapter: (site, chapterUrl, opts) => legado.fetchLegadoChapter(site, chapterUrl, encodeGbkPercent, opts),
   pullLegadoBookToTxt: (site, pullOpts, rtOpts) => legado.pullLegadoBookToTxt(site, pullOpts, encodeGbkPercent, rtOpts),
