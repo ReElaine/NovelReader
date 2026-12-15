@@ -1,6 +1,6 @@
 {
   "name": "novel-reader",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "description": "Windows 本地小说库阅读器（书库与阅读器分离，书库可用 Git 同步）",
   "repository": "ReElaine/NovelReader",
