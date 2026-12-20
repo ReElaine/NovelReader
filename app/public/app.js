@@ -66,6 +66,35 @@ function toast(msg, isErr) {
 }
 const guard = (fn) => async (...a) => { try { await fn(...a); } catch (e) { console.error(e); toast(e.message, true); } };
 
+function scrollWithinContainer(el, { block = 'center', behavior = 'smooth', offset = 16 } = {}) {
+  if (!el) return;
+  let box = el.parentElement;
+  while (box && box !== document.body && box !== document.documentElement) {
+    const oy = getComputedStyle(box).overflowY;
+    if ((oy === 'auto' || oy === 'scroll') && box.scrollHeight > box.clientHeight + 1) break;
+    box = box.parentElement;
+  }
+  if (!box || box === document.body || box === document.documentElement) return;
+  const bRect = box.getBoundingClientRect();
+  const eRect = el.getBoundingClientRect();
+  const relTop = eRect.top - bRect.top + box.scrollTop;
+  let top = relTop - offset;
+  if (block === 'center') top = relTop - (box.clientHeight - eRect.height) / 2;
+  else if (block === 'nearest') {
+    if (eRect.top >= bRect.top && eRect.bottom <= bRect.bottom) return;
+    top = eRect.top < bRect.top ? relTop - offset : relTop - box.clientHeight + eRect.height + offset;
+  }
+  top = Math.max(0, Math.min(box.scrollHeight - box.clientHeight, top));
+  box.scrollTo({ top, behavior });
+}
+
+function openSettingsSection(selector, block = 'start') {
+  switchView('settings');
+  requestAnimationFrame(() => {
+    scrollWithinContainer($(selector), { block, behavior: 'smooth', offset: 20 });
+  });
+}
+
 async function copyText(text) {
   try {
     await navigator.clipboard.writeText(text);
@@ -2068,8 +2097,7 @@ function importSitesJsonModal() {
     goLink.onclick = (e) => {
       e.preventDefault();
       $('#modal').close('cancel');
-      switchView('settings');
-      $('#setEnableScripts').scrollIntoView({ block: 'center', behavior: 'smooth' });
+      openSettingsSection('#setEnableScripts', 'center');
     };
   }
   $('#pickSiteJsonFileBtn').onclick = () => $('#siteJsonFileInput').click();
@@ -2589,7 +2617,7 @@ function setTocOpen(open) {
     setReaderChromeHidden(false);
     $('#rPopover').classList.add('hidden');
     const cur = $('#rToc li.current');
-    if (cur) cur.scrollIntoView({ block: 'center' });
+    if (cur) scrollWithinContainer(cur, { block: 'center', behavior: 'auto' });
   }
 }
 
@@ -2805,7 +2833,7 @@ async function gotoUnit(i, { ratio = 0, anchor = '', refresh = false } = {}) {
   if (r.loadCtrl === ctrl) r.loadCtrl = null;
 
   const target = anchor && content.querySelector(`[id="${CSS.escape(anchor)}"]`);
-  if (target) target.scrollIntoView();
+  if (target) scrollWithinContainer(target, { block: 'start', behavior: 'auto', offset: 12 });
   else setRatio(ratio);
   r.chapterReady = true;
   updatePercent();
@@ -3090,9 +3118,7 @@ async function askAiFind(payload) {
   if (!S.lib) { toast('请先连接书库', true); return; }
   if (!isAiConfigured()) {
     toast('请先在「设置 → AI 找书 API」配置模型和 API Key', true);
-    switchView('settings');
-    const card = $('#aiSettingsCard');
-    if (card) card.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    openSettingsSection('#aiSettingsCard', 'start');
     return;
   }
   if (S.aiAsking) return;
@@ -3176,6 +3202,8 @@ function switchView(v) {
   S.view = v;
   $$('#tabs button').forEach((b) => b.classList.toggle('active', b.dataset.view === v));
   $$('.view').forEach((el) => el.classList.toggle('hidden', el.id !== 'view-' + v));
+  document.documentElement.scrollTop = 0;
+  document.body.scrollTop = 0;
   // 首次切入「挑书」且已有可逛书单源时，自动载入首批书单或首个推荐频道
   if (v === 'sites' && S.lib && !S.discoverTouched && !S.discoverLoading && S.sites.some(isBrowsableSite)) {
     const feedSites = S.sites.filter((s) => s.driver === 'opds' || ((s.driver === 'json' || s.driver === 'html') && s.feedUrl));
@@ -3674,7 +3702,7 @@ function bind() {
     if (!btn || btn.disabled || !S.exploreActive) return;
     const nextPage = Math.max(1, Number(btn.dataset.exPage) || 1);
     await runExplore(S.exploreActive.siteId, S.exploreActive.url, S.exploreActive.title, nextPage);
-    $('#discoverList').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    scrollWithinContainer($('#discoverList'), { block: 'start', offset: 12 });
   });
   $('#discoverList').onclick = guard(async (e) => {
     const go = e.target.closest('[data-go]');
@@ -3783,9 +3811,7 @@ function bind() {
     const r = S.findings.find((x) => x.id === S.selFind);
     const act = btn.dataset.act;
     if (act === 'goto-ai-settings') {
-      switchView('settings');
-      const card = $('#aiSettingsCard');
-      if (card) card.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      openSettingsSection('#aiSettingsCard', 'start');
     } else if (act === 'quick-askai') {
       const qEl = $('#quickFindQuery');
       const query = qEl ? qEl.value.trim() : '';
@@ -3809,7 +3835,7 @@ function bind() {
     else if (act === 'prompt') {
       S.prompt[r.id] = (await api('/api/find/prompt?id=' + encodeURIComponent(r.id))).prompt;
       renderFindDetail();
-      $('#promptBox').scrollIntoView({ block: 'center', behavior: 'smooth' });
+      scrollWithinContainer($('#promptBox'), { block: 'center' });
     } else if (act === 'copyprompt') {
       await copyText($('#promptBox').value);
       toast('提示词已复制，粘贴给联网 AI 吧');

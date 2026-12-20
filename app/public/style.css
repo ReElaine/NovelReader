@@ -120,7 +120,7 @@ body.sans { --read-font: var(--sans-font); }
   width: 0;
   height: 0;
 }
-html, body { margin: 0; height: 100%; overflow: hidden; }
+html, body { margin: 0; height: 100%; overflow: hidden; overflow: clip; }
 body {
   background: var(--bg);
   color: var(--text);
@@ -335,6 +335,7 @@ textarea { width: 100%; resize: vertical; line-height: 1.6; }
   display: flex;
   flex-direction: column;
   height: 100vh;
+  overflow: clip;
   background-image:
     radial-gradient(ellipse 64% 38% at 14% 26%, rgba(94, 80, 196, 0.055), transparent 68%),
     radial-gradient(ellipse 52% 36% at 86% 24%, rgba(59, 130, 196, 0.045), transparent 68%);
