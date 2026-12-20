@@ -767,6 +767,7 @@ module.exports = {
   parseLegadoExploreCategories: (site, opts) => legado.parseLegadoExploreCategories(site, encodeGbkPercent, opts),
   parseLegadoLoginUi: (site, opts) => legado.parseLegadoLoginUi(site, encodeGbkPercent, opts),
   fetchLegadoExplore: (site, url, page, opts) => legado.fetchLegadoExplore(site, url, page, encodeGbkPercent, opts),
+  detectLegadoExplore: (site, opts) => legado.detectLegadoExplore(site, encodeGbkPercent, opts),
   fetchLegadoBookInfo: (site, bookUrl, opts) => legado.fetchLegadoBookInfo(site, bookUrl, encodeGbkPercent, opts),
   fetchLegadoReviews: (site, bookUrl, opts) => legado.fetchLegadoReviews(site, bookUrl, encodeGbkPercent, opts),
   fetchLegadoToc: (site, bookUrl, opts) => legado.fetchLegadoToc(site, bookUrl, encodeGbkPercent, opts),

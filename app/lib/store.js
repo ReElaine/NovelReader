@@ -4,6 +4,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { readJson, writeJson, nowIso } = require('./util');
+const { maskSecret } = require('./ai');
 
 const DEFAULTS = {
   libraryPath: '',
@@ -18,6 +19,12 @@ const DEFAULTS = {
   autoCheckUpdate: true,
   autoApplyUpdate: false,
   enableSourceScripts: false,
+  aiProvider: 'openai',
+  aiBaseUrl: '',
+  aiModel: '',
+  aiApiKey: '',
+  aiWebSearch: false,
+  aiTemperature: 0.3,
 };
 
 function defaultDataDir() {
@@ -67,8 +74,28 @@ class Store {
     if ('autoCheckUpdate' in patch) s.autoCheckUpdate = !!patch.autoCheckUpdate;
     if ('autoApplyUpdate' in patch) s.autoApplyUpdate = !!patch.autoApplyUpdate;
     if ('enableSourceScripts' in patch) s.enableSourceScripts = !!patch.enableSourceScripts;
+    if ('aiProvider' in patch && ['openai', 'gemini', 'anthropic'].includes(patch.aiProvider)) s.aiProvider = patch.aiProvider;
+    if ('aiBaseUrl' in patch) s.aiBaseUrl = String(patch.aiBaseUrl || '').trim().slice(0, 500);
+    if ('aiModel' in patch) s.aiModel = String(patch.aiModel || '').trim().slice(0, 160);
+    if (patch.aiClearApiKey === true) {
+      s.aiApiKey = '';
+    } else if ('aiApiKey' in patch && String(patch.aiApiKey || '').trim()) {
+      s.aiApiKey = String(patch.aiApiKey).trim().slice(0, 512);
+    }
+    if ('aiWebSearch' in patch) s.aiWebSearch = !!patch.aiWebSearch;
+    if ('aiTemperature' in patch) s.aiTemperature = clamp(patch.aiTemperature, 0, 1.5, DEFAULTS.aiTemperature);
     writeJson(this.settingsFile, s);
     return s;
+  }
+
+  publicSettings() {
+    const s = this.settings;
+    return {
+      ...s,
+      aiApiKey: '',
+      aiHasApiKey: !!s.aiApiKey,
+      aiApiKeyMasked: maskSecret(s.aiApiKey),
+    };
   }
 
   getProgress(libId) {

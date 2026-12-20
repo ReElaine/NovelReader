@@ -1613,15 +1613,35 @@ function parseLooseJsonObject(raw) {
 
 function splitUrlAndOptions(rawSpec) {
   const spec = String(rawSpec || '').trim();
-  const m = /,\s*\{/.exec(spec);
-  if (m && m.index > 0 && spec.endsWith('}')) {
-    const braceStart = m.index + m[0].length - 1;
-    return {
-      urlPart: spec.slice(0, m.index).trim(),
-      optsPart: spec.slice(braceStart),
-    };
+  if (!spec.endsWith('}')) return { urlPart: spec, optsPart: '' };
+  let angle = 0;
+  let tpl = 0;
+  for (let i = 0; i < spec.length; i++) {
+    const ch = spec[i];
+    if (ch === '{' && spec[i + 1] === '{') { tpl++; i++; continue; }
+    if (ch === '}' && spec[i + 1] === '}' && tpl > 0) { tpl--; i++; continue; }
+    if (tpl === 0) {
+      if (ch === '<') { angle++; continue; }
+      if (ch === '>' && angle > 0) { angle--; continue; }
+      if (angle === 0 && ch === ',' && i > 0) {
+        let j = i + 1;
+        while (j < spec.length && /\s/.test(spec[j])) j++;
+        if (spec[j] === '{' && spec[j + 1] !== '{') {
+          return { urlPart: spec.slice(0, i).trim(), optsPart: spec.slice(j) };
+        }
+      }
+    }
   }
   return { urlPart: spec, optsPart: '' };
+}
+
+function expandLegadoPageAngle(tpl, pageNum) {
+  const p = Math.max(1, Number(pageNum) || 1);
+  return String(tpl || '').replace(/<([^<>]*,[^<>]*)>/g, (full, inner) => {
+    if (/^\s*\/?\s*(?:js|script)\b/i.test(inner)) return full;
+    const parts = inner.split(',');
+    return parts[Math.min(p - 1, parts.length - 1)] ?? '';
+  });
 }
 
 function parseLegadoUrlSpec(rawSpec, baseUrl, vars, encodeGbk, rt) {
@@ -1633,7 +1653,7 @@ function parseLegadoUrlSpec(rawSpec, baseUrl, vars, encodeGbk, rt) {
     let cur = '';
     for (const seg of segs) {
       if (seg.type === 'rule') {
-        const filled = seg.code
+        const filled = expandLegadoPageAngle(seg.code, urlRt.page)
           .replace(/\{\{\s*key\s*\}\}|\{q\}/gi, String(urlRt.key || ''))
           .replace(/\{\{\s*page\s*\}\}/gi, String(urlRt.page || 1));
         cur = cur ? cur + filled : filled;
@@ -1657,9 +1677,10 @@ function parseLegadoUrlSpec(rawSpec, baseUrl, vars, encodeGbk, rt) {
   const isGbk = /gbk|gb2312|gb18030/.test(cs);
   const encodeVal = (v) => (isGbk ? encodeGbk(v) : encodeURIComponent(v));
   const fill = (tpl, encodeKey) => {
-    let out = String(tpl || '')
+    const pageNum = vars.page ?? 1;
+    let out = expandLegadoPageAngle(tpl, pageNum)
       .replace(/\{\{\s*key\s*\}\}|\{q\}/gi, encodeKey ? encodeVal(vars.key || '') : (vars.key || ''))
-      .replace(/\{\{\s*page\s*\}\}/gi, String(vars.page || 1));
+      .replace(/\{\{\s*page\s*\}\}/gi, String(pageNum));
     if (out.includes('{{') && out.includes('}}')) {
       if (!rt || !rt.allowScripts) throw scriptDisabledError();
       const urlRt = { ...rt, key: vars.key ?? rt.key ?? '', page: vars.page ?? rt.page ?? 1 };
@@ -1855,8 +1876,8 @@ function extractBookSignals({ kind = '', intro = '', wordCount = '' } = {}) {
     }
   }
   let popularity = '';
-  const pm = /(\d+(?:\.\d+)?\s*[万亿wW]?\+?\s*(?:人在读|在读|万人气|人气|人收藏|收藏|点赞|追读|订阅|推荐|点击|热度))|(?:热度|人气|在读)[：:\s]*(\d+(?:\.\d+)?\s*[万亿wW]?\+?)/i.exec(kindStr)
-    || /(\d+(?:\.\d+)?\s*[万亿wW]\+?\s*(?:人在读|在读|人气|收藏|热度))/i.exec(String(intro || '').slice(0, 200));
+  const pm = /(\d+(?:\.\d+)?\s*[万亿wW]?\+?\s*(?:人在读|在读|万人气|人气|人收藏|收藏|点赞|追读|订阅|推荐|点击|热度|人阅读|次阅读|阅读))|(?:热度|人气|在读|阅读)[：:\s]*(\d+(?:\.\d+)?\s*[万亿wW]?\+?)/i.exec(kindStr)
+    || /(\d+(?:\.\d+)?\s*[万亿wW]\+?\s*(?:人在读|在读|人气|收藏|热度|阅读))/i.exec(String(intro || '').slice(0, 200));
   if (pm) {
     popularity = (pm[1] || `${pm[0]}`).replace(/\s+/g, '').slice(0, 24);
   }
@@ -2070,8 +2091,79 @@ async function fetchLegadoExplore(site, exploreUrl, pageNum = 1, encodeGbk, opts
   const page = await fetchPageWithRuntime(reqSpec, rt);
   const ctx = makeDocCtx(page);
   const results = extractBookCards(ctx, page.url, site, re, rs, rt, 24);
-  const supportsPaging = /\{\{\s*page(?:\s*[-+]\s*\d+)?\s*\}\}|<js>|@js:/i.test(String(exploreUrl || ''));
+  const supportsPaging = /\{\{\s*page(?:\s*[-+]\s*\d+)?\s*\}\}|<[^<>]*,[^<>]*>|<js>|@js:/i.test(String(exploreUrl || ''));
   return { results, page: rt.page, hasMore: results.length > 0 && supportsPaging };
+}
+
+const SKIP_META_CONTAINER_RE = /(?:^|[\s_-])(?:nav|navbar|topbar|menu|header|footer|breadcrumb|copyright|sidebar)(?:$|[\s_-])/i;
+
+function extractHtmlFallbackMeta(node) {
+  const out = { wordCount: '', wordCountNum: 0, status: '', updatedAt: '' };
+  if (!node) return out;
+  const desc = node.descendants();
+  for (const el of desc) {
+    if (el.tag !== 'meta') continue;
+    const prop = String(el.attrs.property || el.attrs.name || '').toLowerCase();
+    const content = str(el.attrs.content);
+    if (!prop || !content) continue;
+    if (!out.status && prop === 'og:novel:status') {
+      if (/完结|完本|全本/.test(content)) out.status = '完结';
+      else if (/连载/.test(content)) out.status = '连载';
+    } else if (!out.updatedAt && (prop === 'og:novel:update_time' || prop === 'og:novel:updatetime')) {
+      const dm = /(20\d{2}[-/.]\d{1,2}[-/.]\d{1,2})/.exec(content);
+      if (dm) out.updatedAt = dm[1];
+    } else if (!out.wordCount && (prop === 'og:novel:word_count' || prop === 'og:novel:wordcount')) {
+      const n = parseWordCountNum(content);
+      if (n >= 100) {
+        out.wordCount = formatWordCount(content);
+        out.wordCountNum = n;
+      }
+    }
+  }
+  if (out.wordCount && out.status && out.updatedAt) return out;
+
+  const chunks = [];
+  let charCount = 0;
+  const walk = (n) => {
+    if (charCount >= 2200) return;
+    if (n.tag === '#text') {
+      const t = String(n.data || '').replace(/\s+/g, ' ').trim();
+      if (t) {
+        chunks.push(t);
+        charCount += t.length + 1;
+      }
+      return;
+    }
+    if (n.tag === 'script' || n.tag === 'style' || n.tag === 'head' || n.tag === 'nav' || n.tag === 'header' || n.tag === 'footer') return;
+    const idCls = `${n.attrs?.id || ''} ${n.attrs?.class || ''}`;
+    if (idCls.trim() && SKIP_META_CONTAINER_RE.test(idCls)) return;
+    for (const c of n.children || []) {
+      walk(c);
+      if (charCount >= 2200) break;
+    }
+  };
+  walk(node);
+  const headText = chunks.join(' ');
+  if (!out.wordCount) {
+    const wm = /(?:字\s*数[：:\s]*)(\d+(?:\.\d+)?\s*[万亿wWkK千]?\s*字?)|(\d+(?:\.\d+)?\s*[万亿wW]\s*字)/i.exec(headText);
+    const raw = wm ? (wm[1] || wm[2] || '').trim() : '';
+    const n = parseWordCountNum(raw);
+    if (raw && n >= 100) {
+      out.wordCount = formatWordCount(raw);
+      out.wordCountNum = n;
+    }
+  }
+  if (!out.status) {
+    const sm = /(?:状\s*态|进\s*度)[：:\s]*(连载中?|已?完结|已?完本|全本)|(连载中|已完结|已完本|全本完结)/.exec(headText);
+    const rawS = sm ? (sm[1] || sm[2] || '') : '';
+    if (/完结|完本|全本/.test(rawS)) out.status = '完结';
+    else if (/连载/.test(rawS)) out.status = '连载';
+  }
+  if (!out.updatedAt) {
+    const dm = /(?:最后更新|更新时间|最新更新|更新)[：:\s]*(20\d{2}[-/.]\d{1,2}[-/.]\d{1,2})/.exec(headText);
+    if (dm) out.updatedAt = dm[1];
+  }
+  return out;
 }
 
 function extractBookMeta(ctx, pageUrl, rb, rt) {
@@ -2086,6 +2178,15 @@ function extractBookMeta(ctx, pageUrl, rb, rt) {
   const rawWc = safeEvalStr(ctx, rb.wordCount, rt).replace(/\s+/g, ' ').trim();
   const lastChapter = safeEvalStr(ctx, rb.lastChapter, rt).replace(/\s+/g, ' ').trim().slice(0, 120);
   const sig = extractBookSignals({ kind, intro: summary, wordCount: rawWc });
+  if (!ctx.isJson && ctx.node && (!sig.wordCount || !sig.status || !sig.updatedAt)) {
+    const fb = extractHtmlFallbackMeta(ctx.node);
+    if (!sig.wordCount && fb.wordCount) {
+      sig.wordCount = fb.wordCount;
+      sig.wordCountNum = fb.wordCountNum;
+    }
+    if (!sig.status && fb.status) sig.status = fb.status;
+    if (!sig.updatedAt && fb.updatedAt) sig.updatedAt = fb.updatedAt;
+  }
   const downloads = rb.downloadUrls ? extractDownloadLinks(ctx, rb.downloadUrls, pageUrl, rt) : [];
   return {
     title,
@@ -2569,6 +2670,474 @@ async function pullLegadoBookToTxt(site, { title, author, bookUrl, maxChapters =
   };
 }
 
+/* ---------------- 按需自动探测发现分类（纯 HTML 启发式，仅在用户触发时调用，绝不绕过反爬/登录） ---------------- */
+const DETECT_SKIP_PATH_RE = /(?:^|\/)(?:login|signin|register|regist|passport|user|member|account|bookcase|bookshelf|shelf|jilu|history|record|search|so|find|pifu|skin|help|about|contact|privacy|terms|app|download|down|txt|wap|feedback|comment|forum|bbs)(?:\/|\.|$)|\.(?:apk|ipa|zip|rar|txt|epub|pdf|jpg|jpeg|png|gif|webp|svg|ico|css|js|xml|json)(?:$|\?)/i;
+const DETECT_HUB_TEXT_RE = /^(?:全部分类|小说分类|分类大全|分类|作品分类|书库|全部书库|全站书库|全部小说|书单|频道)$/;
+const DETECT_TOP_TEXT_RE = /^(?:阅读排行|总排行榜|小说排行榜|排行榜|排行|热门排行|点击榜|推荐榜|人气榜|热榜|总榜|月榜|周榜|最新更新|最近更新|最新小说|最新入库|新书榜|完结小说|完本小说|全本小说|完本排行|完结排行|完结|完本|全本|热门小说|精品推荐|精选推荐|全部小说|全部作品|书库)$/;
+const DETECT_GENRE_TEXT_RE = /^(?:玄幻|奇幻|武侠|仙侠|修真|都市|历史|军事|科幻|灵异|悬疑|游戏|竞技|体育|言情|现言|古言|现代言情|古代言情|幻想言情|浪漫青春|轻小说|二次元|同人|诸天无限|诸天|无限|女生|女频|男生|男频|耽美|纯爱|穿越|重生|官场|职场|现实|校园|末世|网游|短篇|侦探|推理|恐怖|惊悚|种田|豪门|总裁|青春|文学|名著|经典|科幻末世|玄幻奇幻|武侠仙侠|都市言情|历史军事|游戏竞技|悬疑灵异|其他|其它)(?:小说|奇幻|仙侠|历史|科幻|悬疑|竞技|言情|类|频道|专区)?$/;
+const DETECT_CAT_PATH_HINT_RE = /^\/(?:sort|fenlei|class|category|cate|list|type|channel|tag|quanben|wanben|wanjie|top|rank|paihang|shuku|zuixin|xuanhuan|xianxia|dushi|lishi|kehuan|youxi|qihuan|xuanyi|junshi|yanqing|qing|wuxia|lingyi|wangyou|tongren|zhutian|nvsheng|nansheng)(?:\/|_|-|\d|\.|$)/i;
+const DETECT_NAV_CLASS_RE = /(?:^|[\s_-])(?:nav|navbar|menu|fenlei|sort|class|category|cate|channel|topbar|header|list|tabs?)(?:$|[\s_-])/i;
+const DETECT_PAGER_CLASS_RE = /(?:^|[\s_-])(?:page|pages|pager|pagelink|pagination|pagelist|turnpage|nextpage)(?:$|[\s_-])/i;
+
+const FALLBACK_EXPLORE_RULES = [
+  {
+    name: 'card-item',
+    rule: {
+      bookList: '@css:div.container div.item',
+      name: 'tag.h3@tag.a@text||tag.h4@tag.a@text||tag.a.0@text',
+      bookUrl: 'tag.h3@tag.a@href||tag.h4@tag.a@href||tag.a.0@href',
+      author: 'tag.p.1@tag.a@text||tag.p.1@text##作者[：:]?',
+      coverUrl: 'tag.a.0@tag.img@src||tag.img@src',
+      kind: 'tag.p.0@tag.span@text',
+      lastChapter: 'tag.ul@tag.li.0@tag.a@text',
+    },
+  },
+  {
+    name: 'jieqi-s-list',
+    rule: {
+      bookList: '@css:#newscontent .l ul li||@css:div.l ul li||@css:.novelslist2 ul li||@css:.txt-list li',
+      name: '@css:.s2 a@text||tag.a.0@text',
+      bookUrl: '@css:.s2 a@href||tag.a.0@href',
+      author: '@css:.s4@text||@css:.s5@text##作者[：:]?',
+      kind: '@css:.s1@text##[\\[\\]【】]',
+      lastChapter: '@css:.s3 a@text',
+    },
+  },
+  {
+    name: 'bookbox',
+    rule: {
+      bookList: '@css:.bookbox||@css:.book-item||@css:.list-item||@css:.book_list li||@css:.book-list li',
+      name: '@css:h4 a@text||@css:h3 a@text||@css:.bookname a@text||@css:.title a@text||tag.a.0@text',
+      bookUrl: '@css:h4 a@href||@css:h3 a@href||@css:.bookname a@href||@css:.title a@href||tag.a.0@href',
+      author: '@css:.author@text||@css:.writer@text##作者[：:]?',
+      coverUrl: 'tag.img@data-original||tag.img@data-src||tag.img@src',
+      intro: '@css:.intro@text||@css:.desc@text||@css:.uptime@text',
+      lastChapter: '@css:.update a@text||@css:.last a@text',
+    },
+  },
+  {
+    name: 'jieqi-grid-table',
+    rule: {
+      bookList: '@css:table.grid tr!0||@css:.grid tr!0',
+      name: 'tag.td.0@tag.a@text',
+      bookUrl: 'tag.td.0@tag.a@href',
+      author: 'tag.td.2@text',
+      lastChapter: 'tag.td.1@tag.a@text',
+      wordCount: 'tag.td.3@text',
+    },
+  },
+  {
+    name: 'dl-card',
+    rule: {
+      bookList: '@css:#main dl||@css:.content dl||@css:.hot dl||@css:dl.book',
+      name: 'tag.dt@tag.a@text||tag.h3@tag.a@text',
+      bookUrl: 'tag.dt@tag.a@href||tag.h3@tag.a@href',
+      author: 'tag.dt@tag.span@text||@css:.author@text##作者[：:]?',
+      coverUrl: 'tag.img@src',
+      intro: 'tag.dd@text',
+    },
+  },
+];
+
+function cleanCategoryLabel(raw) {
+  return String(raw || '')
+    .replace(/\s+/g, ' ')
+    .replace(/\s*[([（【]\s*\d+\s*[部本篇条个]?\s*[)\]）】]\s*$/, '')
+    .trim();
+}
+
+function isInsideTagOrClass(node, tagSet, classRe) {
+  let cur = node;
+  let depth = 0;
+  while (cur && depth < 6) {
+    if (tagSet.has(cur.tag)) return true;
+    const idCls = `${cur.attrs?.id || ''} ${cur.attrs?.class || ''}`;
+    if (idCls.trim() && classRe.test(idCls)) return true;
+    cur = cur.parent;
+    depth++;
+  }
+  return false;
+}
+
+function collectExploreLinksFromDoc(node, pageUrl, originUrl, { allowBroad = false } = {}) {
+  const hubs = [];
+  const topLinks = [];
+  const genreLinks = [];
+  const seenKey = new Map();
+  const anchors = node.descendants().filter((el) => el.tag === 'a' && el.attrs && el.attrs.href);
+
+  for (const a of anchors) {
+    const rawHref = str(a.attrs.href);
+    if (!rawHref || rawHref.startsWith('#') || /^(?:javascript|mailto|tel):/i.test(rawHref)) continue;
+    let u;
+    try {
+      u = new URL(rawHref, pageUrl);
+    } catch {
+      continue;
+    }
+    if (u.origin !== originUrl.origin) continue;
+    if ((u.pathname === '/' || u.pathname === '') && !u.search) continue;
+    const rel = u.pathname + u.search;
+    if (DETECT_SKIP_PATH_RE.test(u.pathname)) continue;
+    // 纯数字路径 /123/ 或 /123/456.html 通常是书籍详情/章节，而非分类
+    if (/^\/\d+\/?$/.test(u.pathname) || /^\/\d+\/\d+\.html?$/i.test(u.pathname)) continue;
+    if (/^\/(?:book|novel|xs|info|biquge|read|chapter)\/\d+/i.test(u.pathname)) continue;
+
+    const label = cleanCategoryLabel(a.text());
+    if (!label || label.length > 14) continue;
+    if (/^(?:首页|主页|返回|上一页|下一页|末页|尾页|全部|更多|展开|收起|登录|注册|书架|阅读记录|看过|换肤|报错)$/i.test(label)) continue;
+
+    const isHub = DETECT_HUB_TEXT_RE.test(label);
+    const isTop = DETECT_TOP_TEXT_RE.test(label);
+    const isGenre = DETECT_GENRE_TEXT_RE.test(label);
+    const inNav = allowBroad || isInsideTagOrClass(a.parent, new Set(['nav', 'header']), DETECT_NAV_CLASS_RE);
+    const pathLooksCat = DETECT_CAT_PATH_HINT_RE.test(u.pathname);
+
+    if (isHub && !isTop && (pathLooksCat || inNav)) {
+      if (!hubs.some((h) => h.rel === rel)) hubs.push({ title: label, rel, href: u.href });
+      continue;
+    }
+    if (!isTop && !isGenre) {
+      if (!(inNav && pathLooksCat && /^[\u4e00-\u9fa5]{2,6}$/.test(label))) continue;
+    }
+    const kind = isTop && !isGenre ? 'top' : 'genre';
+    const existing = seenKey.get(rel);
+    if (existing) {
+      if (label.length > existing.title.length && label.length <= 8) existing.title = label;
+      continue;
+    }
+    const item = { title: label, rel, href: u.href, kind };
+    seenKey.set(rel, item);
+    if (kind === 'top') topLinks.push(item);
+    else genreLinks.push(item);
+  }
+  return { hubs, topLinks, genreLinks };
+}
+
+function inferPaginationTransform(sampleHref, sampleNode, originUrl) {
+  let sampleUrl;
+  try { sampleUrl = new URL(sampleHref); } catch { return null; }
+  const anchors = sampleNode.descendants().filter((el) => el.tag === 'a' && el.attrs && el.attrs.href);
+  let nextUrl = null;
+  for (const pass of [0, 1]) {
+    for (const a of anchors) {
+      const txt = str(a.text()).replace(/\s+/g, '');
+      const isNextText = /^(?:下一页|下页|下頁|next|›|»|>)$/i.test(txt);
+      const isPage2 = txt === '2' && isInsideTagOrClass(a.parent, new Set(['nav']), DETECT_PAGER_CLASS_RE);
+      if (pass === 0 ? !isNextText : !isPage2) continue;
+      let u;
+      try { u = new URL(str(a.attrs.href), sampleUrl.href); } catch { continue; }
+      if (u.origin !== originUrl.origin) continue;
+      if (u.pathname === sampleUrl.pathname && u.search === sampleUrl.search) continue;
+      if (DETECT_SKIP_PATH_RE.test(u.pathname)) continue;
+      nextUrl = u;
+      break;
+    }
+    if (nextUrl) break;
+  }
+  if (!nextUrl) return null;
+
+  const sPath = sampleUrl.pathname;
+  const nPath = nextUrl.pathname;
+  const sSearch = sampleUrl.search;
+  const nSearch = nextUrl.search;
+
+  // 1) 同路径，仅 query 参数变化（如 ?page=2 / &p=2）
+  if (sPath === nPath && sSearch !== nSearch) {
+    const sp = new URLSearchParams(sSearch);
+    const np = new URLSearchParams(nSearch);
+    for (const [k, v] of np.entries()) {
+      if (v === '2' && sp.get(k) !== '2') {
+        const param = k;
+        return (rel) => {
+          const u = new URL(rel, originUrl.origin);
+          if (u.searchParams.has(param)) {
+            const pairs = [];
+            for (const [pk, pv] of u.searchParams.entries()) {
+              pairs.push(`${encodeURIComponent(pk)}=${pk === param ? '{{page}}' : encodeURIComponent(pv)}`);
+            }
+            return `${u.pathname}?${pairs.join('&')}`;
+          }
+          const sep = u.search ? '&' : '?';
+          return `${u.pathname}${u.search}<,${sep}${encodeURIComponent(param)}={{page}}>`;
+        };
+      }
+    }
+  }
+
+  // 2) 目录形式：/dushi/ -> /dushi/2.html、/dushi/index_2.html、/dushi/2/
+  if (sPath.endsWith('/') && nPath.startsWith(sPath) && nPath.length > sPath.length) {
+    const rem = nPath.slice(sPath.length);
+    const idx2 = rem.lastIndexOf('2');
+    if (idx2 >= 0 && !rem.slice(0, idx2).includes('/')) {
+      const pageRem = rem.slice(0, idx2) + '{{page}}' + rem.slice(idx2 + 1);
+      return (rel) => {
+        if (rel.includes('?') || !rel.endsWith('/')) return rel;
+        return `${rel}<,${pageRem}>`;
+      };
+    }
+  }
+
+  // 3) 末尾数字 1 -> 2（如 /sort/1/1.html -> /sort/1/2.html，/fenlei/1/1/ -> /fenlei/1/2/）
+  const tail1 = /^(.*?)([/_-])1(\.html?|\/)?$/i.exec(sPath);
+  if (tail1) {
+    const expect2 = `${tail1[1]}${tail1[2]}2${tail1[3] || ''}`;
+    if (nPath.toLowerCase() === expect2.toLowerCase()) {
+      const sep = tail1[2];
+      const ext = tail1[3] || '';
+      const escSep = sep.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const escExt = ext.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const pat = new RegExp(`${escSep}1${escExt}$`, 'i');
+      return (rel) => {
+        const [p, qs] = rel.split('?');
+        if (!pat.test(p)) return rel;
+        return p.replace(pat, `${sep}{{page}}${ext}`) + (qs ? '?' + qs : '');
+      };
+    }
+  }
+
+  // 4) 扩展名前追加 -2 / _2（如 /paihang/dushi.html -> /paihang/dushi-2.html）
+  const extM = /^(.*)(\.html?)$/i.exec(sPath);
+  if (extM) {
+    for (const sep of ['-', '_']) {
+      if (nPath.toLowerCase() === `${extM[1]}${sep}2${extM[2]}`.toLowerCase()) {
+        const ext = extM[2];
+        const pat = new RegExp(`${ext.replace('.', '\\.')}$`, 'i');
+        return (rel) => {
+          const [p, qs] = rel.split('?');
+          if (!pat.test(p)) return rel;
+          return p.replace(pat, `<${ext},${sep}{{page}}${ext}>`) + (qs ? '?' + qs : '');
+        };
+      }
+    }
+  }
+
+  return null;
+}
+
+function validateDetectedCards(cards, sampleHref, originUrl) {
+  const seen = new Set();
+  const valid = [];
+  for (const c of cards || []) {
+    const title = str(c.title);
+    const url = str(c.url);
+    if (!title || title.length > 60 || !url) continue;
+    if (/^(?:首页|主页|上一页|下一页|末页|尾页|分类|排行|完结|登录|注册)$/.test(title)) continue;
+    let u;
+    try { u = new URL(url); } catch { continue; }
+    if (u.origin !== originUrl.origin) continue;
+    if (u.href === sampleHref) continue;
+    if (DETECT_SKIP_PATH_RE.test(u.pathname)) continue;
+    if (seen.has(u.href)) continue;
+    seen.add(u.href);
+    valid.push(c);
+  }
+  return valid;
+}
+
+function synthesizeRepeatingListRule(sampleNode, sampleHref, originUrl) {
+  const containers = sampleNode.descendants().filter((el) => el.tag === 'ul' || el.tag === 'div' || el.tag === 'tbody');
+  let best = null;
+  for (const box of containers) {
+    if (isInsideTagOrClass(box, new Set(['nav', 'header', 'footer']), DETECT_PAGER_CLASS_RE)) continue;
+    const kids = box.elements().filter((c) => c.tag === 'li' || c.tag === 'div' || c.tag === 'tr' || c.tag === 'dl');
+    if (kids.length < 5 || kids.length > 80) continue;
+    const tagCounts = new Map();
+    for (const k of kids) tagCounts.set(k.tag, (tagCounts.get(k.tag) || 0) + 1);
+    let dominantTag = '';
+    let dominantCount = 0;
+    for (const [t, cnt] of tagCounts.entries()) {
+      if (cnt > dominantCount) { dominantTag = t; dominantCount = cnt; }
+    }
+    if (dominantCount < 5) continue;
+    const rows = kids.filter((k) => k.tag === dominantTag);
+    let hits = 0;
+    for (const row of rows) {
+      const a = row.descendants().find((el) => {
+        if (el.tag !== 'a' || !el.attrs?.href) return false;
+        const t = str(el.text());
+        if (t.length < 2 || t.length > 45) return false;
+        try {
+          const u = new URL(el.attrs.href, sampleHref);
+          return u.origin === originUrl.origin && u.href !== sampleHref && !DETECT_SKIP_PATH_RE.test(u.pathname);
+        } catch { return false; }
+      });
+      if (a) hits++;
+    }
+    if (hits < Math.max(5, Math.ceil(rows.length * 0.6))) continue;
+    let sel = '';
+    const id = str(box.attrs?.id);
+    const cls = str(box.attrs?.class).split(/\s+/).find((c) => c && /^[a-zA-Z_-][a-zA-Z0-9_-]{1,30}$/.test(c) && !/^(?:clear|clearfix|container|wrap|wrapper|box|row|col|main)$/i.test(c));
+    if (id && /^[a-zA-Z_-][a-zA-Z0-9_-]*$/.test(id)) sel = `@css:#${id} > ${dominantTag}`;
+    else if (cls) sel = `@css:.${cls} > ${dominantTag}`;
+    else continue;
+    const score = hits + (id ? 3 : 0);
+    if (!best || score > best.score) {
+      best = {
+        score,
+        rule: {
+          bookList: sel,
+          name: '@css:h3 a@text||@css:h4 a@text||@css:h2 a@text||tag.a.0@text',
+          bookUrl: '@css:h3 a@href||@css:h4 a@href||@css:h2 a@href||tag.a.0@href',
+          author: '@css:.author@text||tag.span.1@text##作者[：:]?',
+          coverUrl: 'tag.img@src',
+        },
+      };
+    }
+  }
+  return best ? best.rule : null;
+}
+
+function pickExploreRuleForPage(sampleCtx, sampleHref, originUrl, site, rt) {
+  const rule = site.rule || {};
+  const rs = rule.ruleSearch || {};
+  // 1) 优先尝试直接复用书源自带的 ruleSearch
+  if (rs.bookList && rs.name) {
+    const cards = extractBookCards(sampleCtx, sampleHref, site, {}, rs, rt, 24);
+    const valid = validateDetectedCards(cards, sampleHref, originUrl);
+    if (valid.length >= 3) {
+      return { ruleExplore: null, usedFallback: false, sampleCount: valid.length, sampleTitles: valid.slice(0, 3).map((x) => x.title) };
+    }
+  }
+  // 2) 尝试常见中文小说站模板
+  for (const tpl of FALLBACK_EXPLORE_RULES) {
+    const cards = extractBookCards(sampleCtx, sampleHref, site, tpl.rule, {}, rt, 24);
+    const valid = validateDetectedCards(cards, sampleHref, originUrl);
+    if (valid.length >= 3) {
+      return { ruleExplore: tpl.rule, usedFallback: true, templateName: tpl.name, sampleCount: valid.length, sampleTitles: valid.slice(0, 3).map((x) => x.title) };
+    }
+  }
+  // 3) 通用重复列表容器兜底
+  const synth = synthesizeRepeatingListRule(sampleCtx.node, sampleHref, originUrl);
+  if (synth) {
+    const cards = extractBookCards(sampleCtx, sampleHref, site, synth, {}, rt, 24);
+    const valid = validateDetectedCards(cards, sampleHref, originUrl);
+    if (valid.length >= 3) {
+      return { ruleExplore: synth, usedFallback: true, templateName: 'auto-list', sampleCount: valid.length, sampleTitles: valid.slice(0, 3).map((x) => x.title) };
+    }
+  }
+  return null;
+}
+
+async function detectLegadoExplore(site, encodeGbk, opts = {}) {
+  assertSourceNotGated(site);
+  const rule = site.rule || {};
+  const rawOrigin = String(rule.bookSourceUrl || site.homeUrl || '').replace(/#.*$/, '').replace(/\*+$/, '').trim();
+  let originUrl;
+  try {
+    originUrl = new URL(rawOrigin);
+  } catch {
+    throw Object.assign(new Error('书源缺少有效的网站首页地址，无法自动探测分类'), { status: 400 });
+  }
+  if (originUrl.protocol !== 'http:' && originUrl.protocol !== 'https:') {
+    throw Object.assign(new Error('仅支持 http/https 网页书源自动探测分类'), { status: 400 });
+  }
+  const rt = createRuntime(site, encodeGbk, { timeoutMs: 10000, ...opts });
+  if (!rt.allowScripts && sourceHasScript(site)) throw scriptDisabledError();
+
+  const headers = resolveSiteHeaders(rule, originUrl.origin, rt);
+  const homeUrl = originUrl.origin + '/';
+  const homePage = await fetchPageWithRuntime({ url: homeUrl, method: 'GET', headers, charset: 'utf-8' }, rt);
+  const homeCtx = makeDocCtx(homePage);
+  if (homeCtx.isJson || !homeCtx.node) {
+    throw Object.assign(new Error('该书源返回的是 JSON/API 数据而非网页，无法从页面导航自动识别分类'), { status: 422 });
+  }
+  const finalOrigin = new URL(homePage.url);
+  const homeHarvest = collectExploreLinksFromDoc(homeCtx.node, homePage.url, finalOrigin);
+
+  const combinedMap = new Map();
+  const ordered = [];
+  const pushItem = (it) => {
+    const existing = combinedMap.get(it.rel);
+    if (existing) {
+      if (it.title.length > existing.title.length && it.title.length <= 8) existing.title = it.title;
+      return;
+    }
+    const copy = { ...it };
+    combinedMap.set(copy.rel, copy);
+    ordered.push(copy);
+  };
+
+  for (const it of homeHarvest.topLinks) pushItem(it);
+  for (const it of homeHarvest.genreLinks) pushItem(it);
+
+  // 首页分类不足 4 个且有「分类」总入口时，跟进 1 次分类总页（例如 /fenlei/）
+  if (homeHarvest.genreLinks.length < 4 && homeHarvest.hubs.length) {
+    try {
+      const hub = homeHarvest.hubs[0];
+      const hubPage = await fetchPageWithRuntime({ url: hub.href, method: 'GET', headers, charset: 'utf-8' }, rt);
+      const hubCtx = makeDocCtx(hubPage);
+      if (!hubCtx.isJson && hubCtx.node) {
+        const hubHarvest = collectExploreLinksFromDoc(hubCtx.node, hubPage.url, finalOrigin, { allowBroad: true });
+        for (const it of hubHarvest.genreLinks) pushItem(it);
+        for (const it of hubHarvest.topLinks) pushItem(it);
+      }
+    } catch { /* ignore hub failure and keep homepage links */ }
+  }
+
+  // 如果仍然没有任何候选，把 hub 本身也作为候选尝试（例如 /shuku/ 本身就是书库列表）
+  if (!ordered.length && homeHarvest.hubs.length) {
+    for (const h of homeHarvest.hubs.slice(0, 3)) {
+      pushItem({ title: h.title, rel: h.rel, href: h.href, kind: 'top' });
+    }
+  }
+
+  const candidates = ordered.slice(0, 24);
+  if (!candidates.length) {
+    throw Object.assign(new Error('未在站点首页/分类页发现可识别的分类导航链接，该站可能仅支持搜索'), { status: 422 });
+  }
+
+  // 抽样测试 1~2 个候选分类页（优先题材分类，其次榜单），验证列表规则并反推翻页模板
+  const samplePool = [
+    ...candidates.filter((c) => c.kind === 'genre').slice(0, 1),
+    ...candidates.filter((c) => c.kind === 'top').slice(0, 1),
+    ...candidates.slice(0, 2),
+  ].filter((c, i, arr) => arr.findIndex((x) => x.rel === c.rel) === i).slice(0, 2);
+
+  let matched = null;
+  let pageTransform = null;
+  for (const sample of samplePool) {
+    let samplePage;
+    try {
+      samplePage = await fetchPageWithRuntime({ url: sample.href, method: 'GET', headers, charset: 'utf-8' }, rt);
+    } catch {
+      continue;
+    }
+    const sampleCtx = makeDocCtx(samplePage);
+    if (sampleCtx.isJson || !sampleCtx.node) continue;
+    const hit = pickExploreRuleForPage(sampleCtx, samplePage.url, finalOrigin, site, rt);
+    if (hit) {
+      matched = { ...hit, sampleTitle: sample.title };
+      pageTransform = inferPaginationTransform(samplePage.url, sampleCtx.node, finalOrigin);
+      break;
+    }
+  }
+
+  if (!matched) {
+    throw Object.assign(
+      new Error(`发现了 ${candidates.length} 个疑似分类链接，但无法自动匹配列表解析规则；你仍可直接搜书，或手动编辑书源的 ruleExplore`),
+      { status: 422 }
+    );
+  }
+
+  const categories = candidates.map((c) => {
+    const url = pageTransform ? pageTransform(c.rel) : c.rel;
+    return { title: c.title, url };
+  });
+  const exploreUrl = categories.map((c) => `${c.title}::${c.url}`).join('\n');
+
+  return {
+    exploreUrl,
+    ruleExplore: matched.ruleExplore || undefined,
+    usedFallbackRule: !!matched.usedFallback,
+    categories,
+    sampleCount: matched.sampleCount,
+    sampleTitle: matched.sampleTitle,
+    sampleTitles: matched.sampleTitles,
+    supportsPaging: !!pageTransform,
+  };
+}
+
 module.exports = {
   parseHtml,
   parseLooseJson,
@@ -2592,5 +3161,6 @@ module.exports = {
   fetchLegadoToc,
   fetchLegadoChapter,
   pullLegadoBookToTxt,
+  detectLegadoExplore,
   SCRIPT_DISABLED_ERR,
 };

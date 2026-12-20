@@ -775,6 +775,28 @@ class Library {
     return { removed, sites: next };
   }
 
+  patchSiteExplore(id, { exploreUrl, ruleExplore } = {}) {
+    const list = this.listSites();
+    const idx = list.findIndex((x) => x.id === id);
+    if (idx < 0) throw Object.assign(new Error('未找到对应的书源'), { status: 404 });
+    const cur = list[idx];
+    if (cur.driver !== 'legado' || !cur.rule) {
+      throw Object.assign(new Error('仅 Legado 书源支持写入发现分类规则'), { status: 400 });
+    }
+    const nextRule = { ...cur.rule };
+    if (typeof exploreUrl === 'string' && exploreUrl.trim()) {
+      nextRule.exploreUrl = exploreUrl.trim();
+    }
+    if (ruleExplore && typeof ruleExplore === 'object' && Object.values(ruleExplore).some((v) => str(v))) {
+      nextRule.ruleExplore = { ...ruleExplore };
+    }
+    const hasScript = !!(cur.hasScript || legado.sourceHasScript({ rule: nextRule }));
+    const updated = this._normalizeSite({ ...cur, rule: nextRule, hasScript });
+    list[idx] = updated;
+    this._writeSites(list);
+    return updated;
+  }
+
   clearSites(driver) {
     const list = this.listSites();
     const next = driver ? list.filter((x) => x.driver !== driver) : [];
@@ -1068,6 +1090,33 @@ class Library {
         const prev = list[idx];
         const prevNk = prev.name.toLowerCase();
         const nextSite = { ...s, id: prev.id };
+        if (prev.driver === 'legado' && nextSite.driver === 'legado' && prev.rule && nextSite.rule) {
+          const hasFields = (obj) => !!(obj && typeof obj === 'object' && Object.values(obj).some((v) => str(v)));
+          const mergedRule = { ...nextSite.rule };
+          let mergedChanged = false;
+          if (!str(mergedRule.exploreUrl) && str(prev.rule.exploreUrl)) {
+            const prevExploreRule = hasFields(prev.rule.ruleExplore) ? prev.rule.ruleExplore : undefined;
+            const exploreNeedsScript = legado.sourceHasScript({ rule: { exploreUrl: prev.rule.exploreUrl, ruleExplore: prevExploreRule } });
+            if (allowScripts || !exploreNeedsScript) {
+              mergedRule.exploreUrl = prev.rule.exploreUrl;
+              if (!hasFields(mergedRule.ruleExplore) && prevExploreRule) {
+                mergedRule.ruleExplore = { ...prevExploreRule };
+              }
+              mergedChanged = true;
+            }
+          }
+          if (prev.rule.ruleBookInfo && str(prev.rule.ruleBookInfo.wordCount) && !(mergedRule.ruleBookInfo && str(mergedRule.ruleBookInfo.wordCount))) {
+            const wcNeedsScript = legado.sourceHasScript({ rule: { ruleBookInfo: { wordCount: prev.rule.ruleBookInfo.wordCount } } });
+            if (allowScripts || !wcNeedsScript) {
+              mergedRule.ruleBookInfo = { ...(mergedRule.ruleBookInfo || {}), wordCount: prev.rule.ruleBookInfo.wordCount };
+              mergedChanged = true;
+            }
+          }
+          if (mergedChanged) {
+            nextSite.rule = mergedRule;
+            if (legado.sourceHasScript({ rule: mergedRule })) nextSite.hasScript = true;
+          }
+        }
         if (nextSite.name.toLowerCase() !== prevNk && lookup.usedNamesLower.has(nextSite.name.toLowerCase())) {
           nextSite.name = prev.name;
         }

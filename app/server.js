@@ -13,6 +13,7 @@ const updater = require('./lib/updater');
 const txt = require('./lib/txt');
 const epub = require('./lib/epub');
 const finder = require('./lib/finder');
+const ai = require('./lib/ai');
 const winShell = require('./lib/win-shell');
 const { str, today, nowIso, toList, sanitizeFilename, readJson, writeJson } = require('./lib/util');
 
@@ -847,7 +848,7 @@ function createApp(opts = {}) {
       const updaterOpts = { dataDir: store.dir, apiBase: opts.updateApiBase, launchInstaller: opts.launchInstaller };
       const appInfo = remoteMode ? { supported: false, remoteMode: true } : await updater.getInfo(appRoot, updaterOpts);
       return {
-        settings: store.settings,
+        settings: store.publicSettings(),
         dataDir: store.dir,
         library,
         libraryError,
@@ -881,7 +882,25 @@ function createApp(opts = {}) {
       return { ...res, restarting: willRestart };
     },
 
-    'POST /api/settings': ({ body }) => ({ settings: store.saveSettings(body || {}) }),
+    'POST /api/settings': ({ body }) => {
+      store.saveSettings(body || {});
+      return { settings: store.publicSettings() };
+    },
+
+    'POST /api/ai/test': async ({ body }) => {
+      const b = body && typeof body === 'object' ? body : {};
+      const eff = {
+        ...store.settings,
+        ...(b.aiProvider !== undefined ? { aiProvider: b.aiProvider } : {}),
+        ...(b.aiBaseUrl !== undefined ? { aiBaseUrl: b.aiBaseUrl } : {}),
+        ...(b.aiModel !== undefined ? { aiModel: b.aiModel } : {}),
+        ...(b.aiWebSearch !== undefined ? { aiWebSearch: b.aiWebSearch } : {}),
+        ...(b.aiTemperature !== undefined ? { aiTemperature: b.aiTemperature } : {}),
+      };
+      if (b.aiClearApiKey === true) eff.aiApiKey = '';
+      else if (str(b.aiApiKey)) eff.aiApiKey = str(b.aiApiKey);
+      return ai.testAiConnection(eff, { fetchImpl: opts.aiFetch });
+    },
 
     'POST /api/library/connect': async ({ body }) => {
       const url = git.validateRemoteUrl(body && body.url);
@@ -900,7 +919,7 @@ function createApp(opts = {}) {
       }
       lib = new Library(res.dir);
       store.saveSettings({ libraryPath: res.dir, remoteUrl: url });
-      return { settings: store.settings, library: await scanPayload(), note };
+      return { settings: store.publicSettings(), library: await scanPayload(), note };
     },
 
     'POST /api/library/create-managed': async ({ body }) => {
@@ -914,21 +933,21 @@ function createApp(opts = {}) {
       if (remoteUrl) boundUrl = await git.bindRemote(dir, remoteUrl);
       lib = new Library(dir);
       store.saveSettings({ libraryPath: dir, ...(boundUrl ? { remoteUrl: boundUrl } : {}) });
-      return { settings: store.settings, library: await scanPayload() };
+      return { settings: store.publicSettings(), library: await scanPayload() };
     },
 
     'POST /api/library/open-sample': async () => {
       if (!isLibrary(SAMPLE_DIR)) throw httpError(404, '未找到内置示例书库');
       lib = new Library(SAMPLE_DIR);
       store.saveSettings({ libraryPath: SAMPLE_DIR });
-      return { settings: store.settings, library: await scanPayload() };
+      return { settings: store.publicSettings(), library: await scanPayload() };
     },
 
     'POST /api/library/bind-remote': async ({ body }) => {
       const root = getLib().root;
       const url = await git.bindRemote(root, body && body.url);
       store.saveSettings({ remoteUrl: url });
-      return { settings: store.settings, library: await scanPayload(), url };
+      return { settings: store.publicSettings(), library: await scanPayload(), url };
     },
 
     'POST /api/library/sync/pull': async () => {
@@ -956,7 +975,7 @@ function createApp(opts = {}) {
       lib = new Library(p);
       const st = await git.getStatus(p);
       store.saveSettings({ libraryPath: p, ...(st.remoteUrl ? { remoteUrl: st.remoteUrl } : {}) });
-      return { settings: store.settings, library: await scanPayload() };
+      return { settings: store.publicSettings(), library: await scanPayload() };
     },
 
     'POST /api/library/pick': async () => {
@@ -1305,6 +1324,27 @@ function createApp(opts = {}) {
         timeoutMs: Number(body && body.timeoutMs) || 7500,
       });
       return { results };
+    },
+
+    'POST /api/sites/detect-explore': async ({ body }) => {
+      const l = getLib();
+      const siteId = str(body && body.siteId);
+      const site = l.listSites().find((s) => s.id === siteId);
+      if (!site || site.driver !== 'legado') throw httpError(404, '未找到对应的 Legado 书源');
+      const detected = await sources.detectLegadoExplore(site, scriptOpts(site));
+      const updatedSite = l.patchSiteExplore(site.id, {
+        exploreUrl: detected.exploreUrl,
+        ruleExplore: detected.ruleExplore,
+      });
+      return {
+        site: updatedSite,
+        categories: detected.categories,
+        sampleCount: detected.sampleCount,
+        sampleTitle: detected.sampleTitle,
+        usedFallbackRule: detected.usedFallbackRule,
+        supportsPaging: detected.supportsPaging,
+        library: await scanPayload(),
+      };
     },
 
     'POST /api/sites/presets': async () => {
@@ -1701,6 +1741,67 @@ function createApp(opts = {}) {
       rec.aiReplies = [...(Array.isArray(rec.aiReplies) ? rec.aiReplies : []), { at: today(), source: str(body.source) || 'AI', text: String(body.text) }];
       const saved = l.saveFinding(rec);
       return { record: saved, ...stat, library: await scanPayload() };
+    },
+
+    'POST /api/find/ask': async ({ body }) => {
+      const l = getLib();
+      let rec;
+      const id = str(body && body.id);
+      if (id) {
+        rec = l.getFinding(id);
+      } else {
+        const query = str(body && body.query);
+        if (!query) throw httpError(400, '请输入小说线索描述');
+        const lines = query.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+        const firstLine = lines[0] || query;
+        const title = str(body && body.title) || (firstLine.length > 36 ? firstLine.slice(0, 36) + '…' : firstLine);
+        const clues = lines.map((line) => (
+          /^[?？]/.test(line)
+            ? { text: line.replace(/^[?？]\s*/, ''), certainty: '模糊' }
+            : { text: line, certainty: '确定' }
+        ));
+        rec = l.saveFinding({
+          title,
+          genre: str(body && body.genre),
+          platformHints: body && body.platformHints,
+          clues,
+          notes: str(body && body.notes),
+        });
+      }
+      const extraNote = str(body && body.extraNote);
+      const prompt = finder.buildPrompt(rec, {
+        extraNote,
+        apiMode: true,
+        webSearch: !!store.settings.aiWebSearch,
+      });
+      const res = await ai.callAi(store.settings, {
+        system: finder.AI_FIND_SYSTEM_PROMPT,
+        prompt,
+        fetchImpl: opts.aiFetch,
+      });
+      rec.aiReplies = [
+        ...(Array.isArray(rec.aiReplies) ? rec.aiReplies : []),
+        { at: today(), source: `${res.model} (${res.provider})`, text: res.text },
+      ];
+      let stat = { added: 0, merged: 0, skipped: 0 };
+      let parseError = '';
+      try {
+        const cands = finder.parseAiReply(res.text);
+        stat = finder.mergeCandidates(rec, cands);
+      } catch (e) {
+        parseError = (e && e.message) || String(e);
+      }
+      const saved = l.saveFinding(rec);
+      return {
+        record: saved,
+        ...stat,
+        parseError,
+        summary: finder.extractProseSummary(res.text),
+        model: res.model,
+        provider: res.provider,
+        latencyMs: res.latencyMs,
+        library: await scanPayload(),
+      };
     },
 
     'POST /api/find/candidate': async ({ body }) => {

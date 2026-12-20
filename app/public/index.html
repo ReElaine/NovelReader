@@ -368,6 +368,56 @@
           </p>
         </div>
 
+        <div class="setting-card" id="aiSettingsCard">
+          <div class="setting-card-head">
+            <h2>AI 找书 API</h2>
+            <span id="aiStatusBadge" class="badge">未配置</span>
+          </div>
+          <div class="ai-presets" id="aiPresetBar">
+            <span class="muted" style="font-size:12px">快速填充：</span>
+            <button type="button" class="badge tag" data-ai-preset="openai">OpenAI</button>
+            <button type="button" class="badge tag" data-ai-preset="deepseek">DeepSeek</button>
+            <button type="button" class="badge tag" data-ai-preset="kimi">Kimi</button>
+            <button type="button" class="badge tag" data-ai-preset="gemini">Gemini</button>
+            <button type="button" class="badge tag" data-ai-preset="claude">Claude</button>
+            <button type="button" class="badge tag" data-ai-preset="ollama">本地 Ollama</button>
+          </div>
+          <div class="form-grid-2 ai-config-grid">
+            <div>
+              <div class="field-caption">接口协议</div>
+              <select id="setAiProvider">
+                <option value="openai">OpenAI 兼容（含 DeepSeek / Kimi / 中转站 / Ollama）</option>
+                <option value="gemini">Google Gemini 原生</option>
+                <option value="anthropic">Anthropic Claude 原生</option>
+              </select>
+            </div>
+            <div>
+              <div class="field-caption">模型名称</div>
+              <input id="setAiModel" type="text" placeholder="如 gpt-4o-mini / deepseek-chat / gemini-2.5-flash">
+            </div>
+          </div>
+          <div class="field-caption" style="margin-top:10px">接口地址（Base URL，支持任意中转站或本地服务）</div>
+          <input id="setAiBaseUrl" type="text" placeholder="https://api.openai.com/v1">
+          <div class="field-caption" style="margin-top:10px">API Key（仅存本机，不写入书库）</div>
+          <div class="input-row">
+            <input id="setAiApiKey" type="password" autocomplete="off" placeholder="sk-…（本地 Ollama 可留空）">
+            <button id="clearAiKeyBtn" class="btn ghost sm hidden" type="button">清除 Key</button>
+          </div>
+          <label class="switch-row">
+            <input type="checkbox" id="setAiWebSearch">
+            <span class="switch-ui"></span>
+            <span class="muted">启用联网搜索增强（Gemini 原生自动附带 Google Search；OpenAI 兼容请直接填联网模型名）</span>
+          </label>
+          <div class="sync-action-bar">
+            <button id="saveAiBtn" class="btn primary sm" type="button">保存配置</button>
+            <button id="testAiBtn" class="btn sm" type="button">测试连接</button>
+            <span id="aiTestResult" class="muted" style="font-size:12.5px"></span>
+          </div>
+          <p class="muted" style="margin:10px 0 0;font-size:12px;line-height:1.6">
+            API 配置与密钥仅保存在本机数据目录（<code>settings.json</code>），不会同步到 Git 书库。AI 检索结果仍会先以「待核实」存入 <code>to-find/</code>，由你亲自核对后再转正。
+          </p>
+        </div>
+
         <div class="setting-card">
           <div class="setting-card-head">
             <h2>软件更新</h2>

@@ -2503,3 +2503,273 @@ test('Legado 分页选择器：text.下一页、:eq(2)、### 仅首匹配提取�
     mockSrv.close();
   }
 });
+
+test('Legado <第1页,后续页> 分页、详情兜底元数据、重导保留分类与按需自动探测分类', async () => {
+  const http = require('http');
+  const legado = require('../app/lib/legado');
+
+  // 1. <a,b> 分页模板与 splitUrlAndOptions 不被 ,{{page}} 误截断
+  const u1 = legado.parseLegadoUrlSpec('/dushi/<,{{page}}.html>', 'https://demo.example.com', { page: 1 }, encodeURIComponent, {});
+  const u2 = legado.parseLegadoUrlSpec('/dushi/<,{{page}}.html>', 'https://demo.example.com', { page: 2 }, encodeURIComponent, {});
+  assert.strictEqual(u1.url, 'https://demo.example.com/dushi/');
+  assert.strictEqual(u2.url, 'https://demo.example.com/dushi/2.html');
+
+  const u3 = legado.parseLegadoUrlSpec('/sort/<index.html,index_{{page}}.html>,{"headers":{"X-Test":"ok"}}', 'https://demo.example.com', { page: 1 }, encodeURIComponent, {});
+  const u4 = legado.parseLegadoUrlSpec('/sort/<index.html,index_{{page}}.html>,{"headers":{"X-Test":"ok"}}', 'https://demo.example.com', { page: 3 }, encodeURIComponent, {});
+  assert.strictEqual(u3.url, 'https://demo.example.com/sort/index.html');
+  assert.strictEqual(u3.headers['X-Test'], 'ok');
+  assert.strictEqual(u4.url, 'https://demo.example.com/sort/index_3.html');
+
+  const u5 = legado.parseLegadoUrlSpec('/p/<first,second,{{page}}>.html', 'https://demo.example.com', { page: 2 }, encodeURIComponent, {});
+  assert.strictEqual(u5.url, 'https://demo.example.com/p/second.html');
+
+  // 2. 启动本地模拟站点，测试按需自动探测分类、分页翻页、详情兜底元数据、重导不覆盖已有分类
+  const mockSrv = http.createServer((mreq, mres) => {
+    const u = new URL(mreq.url, 'http://127.0.0.1');
+    mres.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    if (u.pathname === '/') {
+      mres.end(`<html><body>
+        <div class="header"><ul class="menu">
+          <li><a href="/">首页</a></li>
+          <li><a href="/fenlei/">分类</a></li>
+          <li><a href="/paihang/">排行</a></li>
+          <li><a href="/wanjie/">完结</a></li>
+        </ul></div>
+        <div class="container"><h2><a href="/paihang/">阅读排行</a></h2></div>
+      </body></html>`);
+    } else if (u.pathname === '/fenlei/') {
+      mres.end(`<html><body>
+        <div class="fenlei"><ul>
+          <li><a href="/dushi/">都市小说(88部)</a></li>
+          <li><a href="/xuanhuan/">玄幻小说(66部)</a></li>
+          <li><a href="/kehuan/">科幻小说(42部)</a></li>
+        </ul></div>
+      </body></html>`);
+    } else if (u.pathname === '/dushi/') {
+      mres.end(`<html><body><div class="container">
+        <div class="item"><a href="/101/"><img src="/c/101.jpg"></a><div class="itemtxt"><h3><a href="/101/">星港笔记</a></h3><p><span>连载中</span><span>都市小说</span><span>10万阅读</span></p><p><a href="/101/">作者：示例作者甲</a></p><ul><li><a href="/101/1.html">第1章 启航</a></li></ul></div></div>
+        <div class="item"><a href="/102/"><img src="/c/102.jpg"></a><div class="itemtxt"><h3><a href="/102/">海风书店</a></h3><p><span>已完结</span><span>都市小说</span><span>5.2万阅读</span></p><p><a href="/102/">作者：示例作者乙</a></p><ul><li><a href="/102/1.html">第90章 尾声</a></li></ul></div></div>
+        <div class="item"><a href="/103/"><img src="/c/103.jpg"></a><div class="itemtxt"><h3><a href="/103/">雨夜行船</a></h3><p><span>连载中</span><span>都市小说</span><span>980阅读</span></p><p><a href="/103/">作者：示例作者丙</a></p><ul><li><a href="/103/1.html">第12章 迷雾</a></li></ul></div></div>
+        <div class="page"><a href="/dushi/2.html">下一页</a></div>
+      </div></body></html>`);
+    } else if (u.pathname === '/dushi/2.html') {
+      mres.end(`<html><body><div class="container">
+        <div class="item"><a href="/104/"><img src="/c/104.jpg"></a><div class="itemtxt"><h3><a href="/104/">次页新书</a></h3><p><span>连载中</span><span>都市小说</span><span>120阅读</span></p><p><a href="/104/">作者：示例作者丁</a></p><ul><li><a href="/104/1.html">第2章 续篇</a></li></ul></div></div>
+      </div></body></html>`);
+    } else if (u.pathname === '/101/') {
+      mres.end(`<html><body>
+        <div class="header"><ul class="menu"><li><a href="/wanjie/">完结</a></li></ul></div>
+        <div class="container">
+          <div class="item"><div class="itemtxt"><h1><i>245.5万字</i><a href="/101/">星港笔记</a></h1><p><span>连载中</span><span>都市小说</span><span>10万阅读</span></p><p><a href="/101/">作者：示例作者甲</a></p></div></div>
+          <div class="des"><p>一部用于测试的虚构示例简介。</p></div>
+          <h2 id="dir"><span>更新时间：2026-12-20 10:00:00</span>全部章节</h2>
+          <div id="list"><ul><li><a href="/101/1.html">第1章 启航</a></li></ul></div>
+        </div>
+      </body></html>`);
+    } else {
+      mres.end('<html><body>empty</body></html>');
+    }
+  });
+  await new Promise((r) => mockSrv.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${mockSrv.address().port}`;
+
+  try {
+    const libDir = copySample('detect-explore-lib');
+    const dataDir = freshDir('detect-explore-data');
+    const app = await startApp(dataDir, libDir);
+
+    const rawSource = {
+      bookSourceName: '模拟无分类站',
+      bookSourceUrl: baseUrl,
+      bookSourceGroup: '小说',
+      searchUrl: `${baseUrl}/so?q={{key}}`,
+      enabledExplore: true,
+      exploreUrl: '',
+      ruleSearch: {
+        bookList: '@css:div.container div.item',
+        name: 'tag.h3@tag.a@text',
+        author: 'tag.p.1@tag.a@text##作者：',
+        bookUrl: 'tag.h3@tag.a@href',
+        coverUrl: 'tag.a@tag.img@src',
+        kind: 'tag.p.0@tag.span@text',
+        lastChapter: 'tag.ul@tag.li.0@tag.a@text',
+      },
+      ruleBookInfo: {
+        name: 'class.itemtxt@tag.h1@tag.a@text',
+        author: 'class.itemtxt@tag.p.1@tag.a@text##作者：',
+        intro: 'class.des@text',
+      },
+      ruleToc: {
+        chapterList: 'id.list@tag.li@tag.a',
+        chapterName: 'text',
+        chapterUrl: 'href',
+      },
+      ruleContent: { content: 'p@text' },
+    };
+
+    const imp1 = await req(app.port, 'POST', '/api/sites/import-json', { json: JSON.stringify([rawSource]) });
+    assert.strictEqual(imp1.added, 1);
+    const site = imp1.library.sites.find((s) => s.name === '模拟无分类站');
+    assert.ok(site);
+    assert.ok(!site.rule.exploreUrl);
+
+    // 触发按需自动探测分类
+    const det = await req(app.port, 'POST', '/api/sites/detect-explore', { siteId: site.id });
+    assert.strictEqual(det.supportsPaging, true);
+    assert.strictEqual(det.usedFallbackRule, false);
+    assert.ok(det.categories.some((c) => c.title === '都市小说' && c.url === '/dushi/<,{{page}}.html>'));
+    assert.ok(det.categories.some((c) => c.title === '阅读排行' && c.url === '/paihang/<,{{page}}.html>'));
+    assert.ok(det.categories.some((c) => c.title === '玄幻小说'));
+
+    // 用探测出的规则拉取第 1 页与第 2 页 + 校验阅读量热度识别
+    const ex1 = await req(app.port, 'GET', `/api/discover/explore?siteId=${encodeURIComponent(site.id)}&url=${encodeURIComponent('/dushi/<,{{page}}.html>')}&page=1`);
+    assert.strictEqual(ex1.results.length, 3);
+    assert.strictEqual(ex1.hasMore, true);
+    assert.strictEqual(ex1.results[0].title, '星港笔记');
+    assert.strictEqual(ex1.results[0].popularity, '10万阅读');
+
+    const ex2 = await req(app.port, 'GET', `/api/discover/explore?siteId=${encodeURIComponent(site.id)}&url=${encodeURIComponent('/dushi/<,{{page}}.html>')}&page=2`);
+    assert.strictEqual(ex2.results.length, 1);
+    assert.strictEqual(ex2.results[0].title, '次页新书');
+
+    // 详情页未配 wordCount / status / updatedAt 时，自动兜底提取且不受导航栏「完结」误干扰
+    const infoRes = await req(app.port, 'GET', `/api/discover/info?siteId=${encodeURIComponent(site.id)}&bookUrl=${encodeURIComponent(`${baseUrl}/101/`)}`);
+    assert.strictEqual(infoRes.info.wordCount, '245.5万字');
+    assert.strictEqual(infoRes.info.status, '连载');
+    assert.strictEqual(infoRes.info.updatedAt, '2026-12-20');
+
+    // 重新导入原始空 exploreUrl 书源链接时，自动保留已探测到的分类
+    const imp2 = await req(app.port, 'POST', '/api/sites/import-json', { json: JSON.stringify([rawSource]) });
+    assert.strictEqual(imp2.added, 0);
+    assert.strictEqual(imp2.updated, 1);
+    const afterSite = imp2.library.sites.find((s) => s.id === site.id);
+    assert.ok(afterSite.rule.exploreUrl.includes('/dushi/<,{{page}}.html>'));
+  } finally {
+    mockSrv.close();
+  }
+});
+
+test('自接 AI API 找书：密钥本机存储脱敏、多协议构建、连接测试与待核实入库', async () => {
+  const ai = require('../app/lib/ai');
+
+  // 1. 三种协议请求格式校验
+  const rOpen = ai.buildRequest(
+    ai.normalizeAiConfig({ aiProvider: 'openai', aiBaseUrl: 'https://relay.example.com/v1', aiModel: 'deepseek-chat', aiApiKey: 'sk-open' }),
+    { system: 'sys', prompt: 'hi' }
+  );
+  assert.strictEqual(rOpen.url, 'https://relay.example.com/v1/chat/completions');
+  assert.strictEqual(rOpen.headers.Authorization, 'Bearer sk-open');
+
+  const rGem = ai.buildRequest(
+    ai.normalizeAiConfig({ aiProvider: 'gemini', aiModel: 'gemini-2.5-flash', aiApiKey: 'gm-key', aiWebSearch: true }),
+    { system: 'sys', prompt: 'hi' }
+  );
+  assert.strictEqual(rGem.url, 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent');
+  assert.strictEqual(rGem.headers['x-goog-api-key'], 'gm-key');
+  assert.ok(JSON.parse(rGem.body).tools[0].google_search);
+
+  const rAnt = ai.buildRequest(
+    ai.normalizeAiConfig({ aiProvider: 'anthropic', aiModel: 'claude-sonnet-4-20250514', aiApiKey: 'ak-key' }),
+    { system: 'sys', prompt: 'hi' }
+  );
+  assert.strictEqual(rAnt.url, 'https://api.anthropic.com/v1/messages');
+  assert.strictEqual(rAnt.headers['x-api-key'], 'ak-key');
+
+  // 2. 端到端测试（注入 mock aiFetch，不发外网请求）
+  const libDir = copySample('ai-find-lib');
+  const dataDir = freshDir('ai-find-data');
+  const calls = [];
+  let replyMode = 'ok';
+  const app = createApp({
+    dataDir,
+    libraryPath: libDir,
+    aiFetch: async (url, init) => {
+      calls.push({ url, headers: init.headers, body: JSON.parse(init.body) });
+      if (replyMode === 'test') {
+        return { status: 200, text: JSON.stringify({ choices: [{ message: { content: 'OK' } }] }) };
+      }
+      if (replyMode === 'proseOnly') {
+        return { status: 200, text: JSON.stringify({ choices: [{ message: { content: '暂未找到完全匹配的作品，建议补充更多配角或金手指细节。' } }] }) };
+      }
+      const content = [
+        '根据你提供的线索，最有可能是《星砂旅人》：',
+        '```json',
+        JSON.stringify({
+          candidates: [{
+            title: '星海守灯人',
+            author: '示例作者丙',
+            sources: [{ platform: '示例站', url: 'https://books.example.org/star-keeper' }],
+            evidence: [{ clue: '主角守护雾港灯塔', chapter: '第3章 点灯', detail: '主角在雾夜重新点亮灯塔' }],
+            matched: ['主角守护雾港灯塔'],
+            unmatched: ['不确定是否完结'],
+            confidence: '高',
+            note: '待人工核对原站章节',
+          }],
+        }, null, 2),
+        '```',
+      ].join('\n');
+      return { status: 200, text: JSON.stringify({ choices: [{ message: { content } }] }) };
+    },
+  });
+  app.setPort(PORT);
+
+  // 保存 AI 配置并验证脱敏（绝不返回明文 Key，也不写入书库目录）
+  const saveRes = await req(app, 'POST', '/api/settings', {
+    aiProvider: 'openai',
+    aiBaseUrl: 'https://api.example.com/v1',
+    aiModel: 'mock-finder-1',
+    aiApiKey: 'sk-secret-99887766abcd',
+  });
+  assert.strictEqual(saveRes.settings.aiApiKey, '');
+  assert.strictEqual(saveRes.settings.aiHasApiKey, true);
+  assert.strictEqual(saveRes.settings.aiApiKeyMasked, 'sk-s••••abcd');
+
+  // 修改无关设置不会清空已保存的 API Key
+  const fontRes = await req(app, 'POST', '/api/settings', { fontSize: 22 });
+  assert.strictEqual(fontRes.settings.aiHasApiKey, true);
+  assert.strictEqual(fontRes.settings.aiApiKey, '');
+
+  // GET /api/state 同样脱敏，且书库目录中不包含密钥
+  const stateRes = await req(app, 'GET', '/api/state');
+  assert.strictEqual(stateRes.settings.aiApiKey, '');
+  assert.strictEqual(stateRes.settings.aiHasApiKey, true);
+  const libFiles = fs.readdirSync(libDir).map((f) => path.join(libDir, f)).filter((p) => fs.statSync(p).isFile());
+  for (const lf of libFiles) {
+    assert.ok(!fs.readFileSync(lf, 'utf8').includes('sk-secret-99887766abcd'));
+  }
+
+  // 测试连接
+  replyMode = 'test';
+  const testRes = await req(app, 'POST', '/api/ai/test', {});
+  assert.strictEqual(testRes.ok, true);
+  assert.strictEqual(testRes.model, 'mock-finder-1');
+  assert.strictEqual(calls[0].headers.Authorization, 'Bearer sk-secret-99887766abcd');
+
+  // 快速模式直接 AI 找书（仅传 query，不传 id）-> 候选必须以「待核实」存入 to-find/，不能写入 catalog/
+  replyMode = 'ok';
+  const catalogBefore = fs.readdirSync(path.join(libDir, 'catalog')).length;
+  const askRes = await req(app, 'POST', '/api/find/ask', {
+    query: '主角守护雾港灯塔\n? 不确定是否完结',
+    genre: '奇幻',
+  });
+  assert.strictEqual(askRes.added, 1);
+  assert.strictEqual(askRes.parseError, '');
+  assert.strictEqual(askRes.record.candidates.length, 1);
+  assert.strictEqual(askRes.record.candidates[0].title, '星海守灯人');
+  assert.strictEqual(askRes.record.candidates[0].status, '待核实');
+  assert.strictEqual(askRes.record.candidates[0].origin, 'ai');
+  assert.strictEqual(fs.readdirSync(path.join(libDir, 'catalog')).length, catalogBefore);
+  assert.ok(fs.existsSync(path.join(libDir, askRes.record.recordPath)));
+
+  // AI 回复不含 JSON 时仍安全存档，不丢回复也不崩溃
+  replyMode = 'proseOnly';
+  const ask2 = await req(app, 'POST', '/api/find/ask', { id: askRes.record.id, extraNote: '主角是女性' });
+  assert.ok(ask2.parseError);
+  assert.strictEqual(ask2.record.aiReplies.length, 2);
+  assert.ok(ask2.summary.includes('暂未找到'));
+
+  // 清除 API Key
+  const clrRes = await req(app, 'POST', '/api/settings', { aiClearApiKey: true });
+  assert.strictEqual(clrRes.settings.aiHasApiKey, false);
+  assert.strictEqual(clrRes.settings.aiApiKeyMasked, '');
+});

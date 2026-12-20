@@ -88,9 +88,9 @@ const S = {
   siteMode: 'discover', discoverSiteId: '', discoverLoading: false, discoverResults: [], discoverStatuses: [], discoverTouched: false,
   discoverFilter: 'all', discoverSort: 'default', discoverStatusOpen: false, siteManageQuery: '',
   siteChecks: {}, siteChecking: false, siteCheckStop: false, siteCheckMsg: '',
-  exploreCats: {}, exploreActive: null, exploreExpanded: false, exploreFilter: '',
+  exploreCats: {}, exploreActive: null, exploreExpanded: false, exploreFilter: '', detectingExploreId: '',
   newKeys: new Set(), knownKeys: null,
-  reader: null, prompt: {},
+  reader: null, prompt: {}, aiAsking: false, aiSummary: {},
   jobs: [], jobHandled: new Set(), jobPollTimer: null,
   authRequired: false, remoteMode: false, wakeLock: null,
 };
@@ -110,7 +110,22 @@ const isBadCheckedSite = (s) => !!(s && S.siteChecks[s.id] && !S.siteChecks[s.id
 const isUsableSite = (s) => isDirectSite(s) && !isGatedSite(s) && !isBadCheckedSite(s);
 const isDirectSite = (s) => !!(s && s.driver && s.driver !== 'link');
 const hasExplore = (s) => !!(s && s.driver === 'legado' && s.rule && s.rule.exploreUrl);
+const canDetectExplore = (s) => !!(s && s.driver === 'legado' && !hasExplore(s) && !isGatedSite(s) && (!s.hasScript || S.settings.enableSourceScripts) && (s.homeUrl || (s.rule && s.rule.bookSourceUrl)));
 const isExploreOnlySite = (s) => !!(s && s.driver === 'legado' && hasExplore(s) && !s.searchUrl);
+const isAiConfigured = () => {
+  const s = S.settings || {};
+  if (!String(s.aiModel || '').trim()) return false;
+  if (s.aiHasApiKey) return true;
+  return /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?/i.test(String(s.aiBaseUrl || '').trim());
+};
+const AI_PRESETS = {
+  openai: { provider: 'openai', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
+  deepseek: { provider: 'openai', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
+  kimi: { provider: 'openai', baseUrl: 'https://api.moonshot.cn/v1', model: 'moonshot-v1-8k' },
+  gemini: { provider: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', model: 'gemini-2.5-flash' },
+  claude: { provider: 'anthropic', baseUrl: 'https://api.anthropic.com/v1', model: 'claude-sonnet-4-20250514' },
+  ollama: { provider: 'openai', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:14b' },
+};
 const hasSourceVarsUi = (s) => !!(s && s.driver === 'legado' && s.rule && (s.rule.loginUi || s.rule.variableComment || s.rule.loginUrl));
 const hasSourceDownloads = (s) => !!(s && s.driver === 'legado' && s.rule && (s.rule.sourceType === 3 || (s.rule.ruleBookInfo && s.rule.ruleBookInfo.downloadUrls)));
 const isBrowsableSite = (s) => !!(s && (s.driver === 'opds' || hasExplore(s) || ((s.driver === 'json' || s.driver === 'html') && s.feedUrl)));
@@ -300,6 +315,29 @@ function applySettings() {
   const scriptBadge = $('#scriptStatusBadge');
   scriptBadge.className = 'badge ' + (scriptsOn ? 'warn' : 'ok');
   scriptBadge.textContent = scriptsOn ? '已开启（沙盒运行）' : '已关闭（默认）';
+
+  const aiReady = isAiConfigured();
+  const aiBadge = $('#aiStatusBadge');
+  if (aiBadge) {
+    aiBadge.className = 'badge ' + (aiReady ? 'ok' : '');
+    aiBadge.textContent = aiReady ? `已配置 · ${s.aiModel}` : '未配置';
+  }
+  const aiProv = $('#setAiProvider');
+  if (aiProv && document.activeElement !== aiProv) aiProv.value = s.aiProvider || 'openai';
+  const aiUrl = $('#setAiBaseUrl');
+  if (aiUrl && document.activeElement !== aiUrl) aiUrl.value = s.aiBaseUrl || '';
+  const aiModel = $('#setAiModel');
+  if (aiModel && document.activeElement !== aiModel) aiModel.value = s.aiModel || '';
+  const aiWs = $('#setAiWebSearch');
+  if (aiWs) aiWs.checked = !!s.aiWebSearch;
+  const aiKey = $('#setAiApiKey');
+  if (aiKey) {
+    aiKey.placeholder = s.aiHasApiKey
+      ? `已保存（${s.aiApiKeyMasked || '••••••'}），留空保持不变`
+      : 'sk-…（本地 Ollama 可留空）';
+  }
+  const clearKeyBtn = $('#clearAiKeyBtn');
+  if (clearKeyBtn) clearKeyBtn.classList.toggle('hidden', !s.aiHasApiKey);
 
   $$('#themePicker .theme-tile, #rThemeSwatches .dot-swatch').forEach((el) => {
     el.classList.toggle('active', el.dataset.theme === s.theme);
@@ -929,16 +967,29 @@ function updateExploreChipsOnly() {
 function renderExploreBar() {
   const bar = $('#discoverExploreBar');
   const site = S.discoverSiteId ? S.sites.find((s) => s.id === S.discoverSiteId) : null;
-  if (!S.lib || !site || !hasExplore(site) || isGatedSite(site)) {
+  if (!S.lib || !site || isGatedSite(site)) {
     bar.classList.add('hidden');
     bar.classList.remove('is-open');
     bar.innerHTML = '';
     return;
   }
-  bar.classList.remove('hidden');
   const varsBtn = hasSourceVarsUi(site)
     ? '<button type="button" class="btn ghost sm" data-ex-vars="1" title="源筛选 / 变量（仅存本机）">筛选</button>'
     : '';
+  if (!hasExplore(site)) {
+    if (canDetectExplore(site)) {
+      const busy = S.detectingExploreId === site.id;
+      bar.classList.remove('hidden');
+      bar.classList.remove('is-open');
+      bar.innerHTML = `<div class="explore-row"><span class="muted" style="font-size:12.5px">该书源未写分类规则</span><button type="button" class="btn sm" data-ex-detect="${esc(site.id)}" ${busy ? 'disabled' : ''}>${busy ? '探测分类中…' : '自动探测分类'}</button>${varsBtn}</div>`;
+    } else {
+      bar.classList.add('hidden');
+      bar.classList.remove('is-open');
+      bar.innerHTML = '';
+    }
+    return;
+  }
+  bar.classList.remove('hidden');
   const entry = S.exploreCats[site.id];
   if (!entry || entry.loading) {
     bar.classList.remove('is-open');
@@ -1007,6 +1058,33 @@ async function loadExploreCats(siteId) {
   }
   renderExploreBar();
   return (S.exploreCats[siteId] && S.exploreCats[siteId].categories) || [];
+}
+
+async function detectSiteExplore(siteId, { autoBrowse = true } = {}) {
+  if (!S.lib || !siteId || S.detectingExploreId) return;
+  S.detectingExploreId = siteId;
+  renderExploreBar();
+  renderSites();
+  try {
+    const res = await api('/api/sites/detect-explore', { body: { siteId } });
+    setLibrary(res.library);
+    const cats = res.categories || [];
+    S.exploreCats[siteId] = { loaded: true, loading: false, categories: cats, error: '' };
+    toast(`已探测到 ${cats.length} 个分类${res.supportsPaging ? '（支持翻页）' : ''}，抽样验证 ${res.sampleCount} 本`);
+    renderAll();
+    if (autoBrowse && cats.length) {
+      const first = cats.find((c) => !c.isGroup && c.url);
+      if (first) {
+        if (S.siteMode !== 'discover') setSiteMode('discover');
+        S.discoverSiteId = siteId;
+        await runExplore(siteId, first.url, first.title, 1);
+      }
+    }
+  } finally {
+    S.detectingExploreId = '';
+    renderExploreBar();
+    renderSites();
+  }
 }
 
 async function runExplore(siteId, url, title, pageNum = 1) {
@@ -1676,6 +1754,7 @@ function renderSites() {
       ${noteText ? `<div class="site-card-note">${esc(noteText)}</div>` : ''}
       <div class="site-card-actions">
         ${direct ? '<button class="btn sm" data-sact="discover">挑书</button>' : ''}
+        ${canDetectExplore(s) ? `<button class="btn ghost sm" data-sact="detect-explore" ${S.detectingExploreId === s.id ? 'disabled' : ''}>${S.detectingExploreId === s.id ? '探测中…' : '探测分类'}</button>` : ''}
         ${hasSourceVarsUi(s) && !isGatedSite(s) ? '<button class="btn ghost sm" data-sact="vars">筛选</button>' : ''}
         <span class="spacer"></span>
         ${s.homeUrl ? `<button class="icon-btn sm" data-sact="home" title="首页">${IC.ext}</button>` : ''}
@@ -2847,16 +2926,43 @@ function renderFindings() {
 function renderFindDetail() {
   const el = $('#findDetail');
   const r = S.findings.find((x) => x.id === S.selFind);
+  const aiReady = isAiConfigured();
+  const aiModelLabel = aiReady ? `${S.settings.aiModel}` : '';
   if (!r) {
-    el.innerHTML = `<div class="empty-state">
-      <div class="empty-icon">${IC.sparkles}</div>
-      <h3>AI 辅助找书</h3>
-      <p>记录记忆线索 → 一键生成提示词交给任意联网 AI → 粘贴回复保存为待核实候选 → 核对无误后转为正式书目。无需 API Key。</p>
-      ${S.lib ? `<button class="btn primary" id="emptyNewFindBtn">${IC.plus}<span>新建待找记录</span></button>` : `<button class="btn primary" data-go="library">先连接书库</button>`}
+    if (!S.lib) {
+      el.innerHTML = `<div class="empty-state">
+        <div class="empty-icon">${IC.sparkles}</div>
+        <h3>AI 辅助找书</h3>
+        <p>连接书库后，可以接入你自己的 AI API 直接在软件内找书，也可以生成提示词手动粘贴。AI 候选默认存为「待核实」。</p>
+        <button class="btn primary" data-go="library">先连接书库</button>
+      </div>`;
+      return;
+    }
+    el.innerHTML = `<div class="panel-card quick-find-card">
+      <div class="panel-head">
+        <h3>${IC.sparkles}<span>直接让 AI 找小说</span></h3>
+        ${aiReady
+          ? `<span class="badge ok">${esc(aiModelLabel)}</span>`
+          : `<button class="btn ghost sm" data-act="goto-ai-settings">去配置 AI API</button>`}
+      </div>
+      <p class="muted" style="margin:0 0 10px;font-size:13px">输入你记得的情节、主角设定或片段（每行一条，不确定可在行首加 <code>?</code>），直接调用你配置的 AI 接口查找；候选会先以「待核实」存入 <code>to-find/</code>。</p>
+      <textarea id="quickFindQuery" rows="5" placeholder="例如：&#10;主角是西幻反派，手下有一冰一火两个强力部下&#10;? 好像在番茄或起点看过，后期有黑龙出场"></textarea>
+      <div class="form-grid-2" style="margin-top:8px">
+        <input type="text" id="quickFindGenre" placeholder="题材（可选，如 西幻 / 都市）">
+        <input type="text" id="quickFindPlatform" placeholder="可能平台（可选，如 起点、番茄）">
+      </div>
+      <div class="reply-actions" style="margin-top:12px">
+        <button class="btn primary" data-act="quick-askai" ${S.aiAsking ? 'disabled' : ''}>${IC.sparkles}<span>${S.aiAsking ? 'AI 检索中…' : 'AI 帮我找'}</span></button>
+        <button class="btn" id="emptyNewFindBtn">${IC.plus}<span>新建详细记录</span></button>
+        <span class="spacer"></span>
+        <button class="btn ghost sm" data-act="goto-ai-settings">${aiReady ? 'API 设置' : '配置 API'}</button>
+      </div>
+      ${S.aiAsking ? `<div class="muted" style="margin-top:10px;font-size:12.5px">正在调用 ${esc(aiModelLabel || 'AI')} 检索，请稍候…</div>` : ''}
     </div>`;
     return;
   }
   const prompt = S.prompt[r.id];
+  const aiSummary = S.aiSummary[r.id] || '';
   const resolved = r.resolvedBookId && S.books.find((b) => b.id === r.resolvedBookId);
   el.innerHTML = `<div class="find-inner">
     <div class="find-hero">
@@ -2882,42 +2988,50 @@ function renderFindDetail() {
         ${r.clues.map((c) => `<li class="${c.certainty === '模糊' ? 'fuzzy' : ''}"><span class="badge ${c.certainty === '模糊' ? 'warn' : 'ok'}">${esc(c.certainty)}</span><span>${esc(c.text)}</span></li>`).join('') || '<li class="muted">还没有线索</li>'}
       </ul>
       ${r.evidenceRequired.length ? `<div class="sub-block"><div class="sub-label">要求候选提供具体章节证据</div><ul class="clue-list">${r.evidenceRequired.map((e) => `<li>• ${esc(e)}</li>`).join('')}</ul></div>` : ''}
-      ${r.excluded.length ? `<div class="sub-block"><div class="sub-label">已排除（生成提示词时自动告知 AI 不再推荐）</div><div class="excluded-chips">${r.excluded.map((e) => `<span class="excluded-chip"><s>《${esc(e.title)}》</s>${e.author ? ' ' + esc(e.author) : ''}${e.reason ? ' · ' + esc(e.reason) : ''}</span>`).join('')}</div></div>` : ''}
+      ${r.excluded.length ? `<div class="sub-block"><div class="sub-label">已排除（生成提示词和调用 AI 时自动告知不再推荐）</div><div class="excluded-chips">${r.excluded.map((e) => `<span class="excluded-chip"><s>《${esc(e.title)}》</s>${e.author ? ' ' + esc(e.author) : ''}${e.reason ? ' · ' + esc(e.reason) : ''}</span>`).join('')}</div></div>` : ''}
       ${r.notes ? `<div class="sub-block"><div class="sub-label">补充说明</div><div class="pre muted" style="font-size:13px">${esc(r.notes)}</div></div>` : ''}
     </div>
 
     <div class="panel-card">
       <div class="panel-head">
-        <h3><span class="step-num">2</span>交给联网 AI 检索</h3>
-        <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <button class="btn primary sm" data-act="prompt">${IC.sparkles}<span>${prompt !== undefined ? '重新生成提示词' : '生成搜索提示词'}</span></button>
+        <h3><span class="step-num">2</span>AI 检索</h3>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          ${aiReady ? `<span class="badge ok">${esc(aiModelLabel)}</span>` : '<span class="badge">未配置 API</span>'}
+          <button class="btn ghost sm" data-act="goto-ai-settings">${aiReady ? 'API 设置' : '配置 API'}</button>
           <button class="btn sm" data-act="addcand">${IC.plus}<span>手动添加候选</span></button>
         </div>
       </div>
 
-      ${prompt !== undefined ? `<div class="prompt-area">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-          <span class="muted" style="font-size:12px">复制给 ChatGPT、Gemini、Kimi、豆包、Perplexity 等任意联网 AI</span>
-          <button data-act="copyprompt" class="btn accent sm">${IC.copy}<span>复制提示词</span></button>
-        </div>
-        <textarea id="promptBox" rows="9" readonly>${esc(prompt)}</textarea>
-      </div>` : '<p class="muted" style="margin:0 0 12px;font-size:13px">点击上方「生成搜索提示词」复制给任意联网 AI，再把 AI 的回复粘贴到下方解析。</p>'}
-
-      <div class="sub-block">
-        <div class="sub-label">粘贴 AI 回复（需包含提示词要求的 JSON 代码块，仅存为待核实候选）</div>
-        <textarea id="replyBox" rows="5" placeholder="粘贴 AI 的完整回复…"></textarea>
-        <div class="reply-actions">
-          <input type="text" id="replySource" placeholder="来源（可选，如 Gemini / Kimi）">
-          <button data-act="reply" class="btn primary">解析并保存为待核实</button>
-        </div>
+      <div class="ai-ask-row">
+        <input type="text" id="aiExtraNote" placeholder="可选：本轮追问补充（如：偏向都市日常 / 主角不是穿越者）…">
+        <button class="btn primary" data-act="askai" ${S.aiAsking ? 'disabled' : ''}>${IC.sparkles}<span>${S.aiAsking ? 'AI 检索中…' : '直接调用 AI 找书'}</span></button>
       </div>
+      ${S.aiAsking ? `<div class="muted" style="margin-top:8px;font-size:12.5px">正在调用 ${esc(aiModelLabel || 'AI')} 分析线索，可能需要 10~40 秒…</div>` : ''}
+      ${aiSummary ? `<div class="ai-summary-box"><div class="sub-label" style="margin-bottom:4px">最新 AI 分析说明</div>${esc(aiSummary)}</div>` : ''}
+
+      <details class="tech-details" style="margin-top:14px" ${prompt !== undefined ? 'open' : ''}>
+        <summary><span>手动模式：复制提示词给外部 AI / 粘贴回复</span><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></summary>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+          <button class="btn sm" data-act="prompt">${IC.sparkles}<span>${prompt !== undefined ? '重新生成提示词' : '生成搜索提示词'}</span></button>
+          ${prompt !== undefined ? `<button data-act="copyprompt" class="btn accent sm">${IC.copy}<span>复制提示词</span></button>` : ''}
+        </div>
+        ${prompt !== undefined ? `<div class="prompt-area"><textarea id="promptBox" rows="8" readonly>${esc(prompt)}</textarea></div>` : ''}
+        <div class="sub-block">
+          <div class="sub-label">粘贴 AI 回复（需包含提示词要求的 JSON 代码块，仅存为待核实候选）</div>
+          <textarea id="replyBox" rows="4" placeholder="粘贴 AI 的完整回复…"></textarea>
+          <div class="reply-actions">
+            <input type="text" id="replySource" placeholder="来源（可选，如 Gemini / Kimi）">
+            <button data-act="reply" class="btn sm">解析并保存为待核实</button>
+          </div>
+        </div>
+      </details>
     </div>
 
     <div class="panel-card">
       <div class="panel-head">
         <h3><span class="step-num">3</span>候选核实（${r.candidates.length}）</h3>
       </div>
-      ${r.candidates.length ? `<div class="callout warn">${IC.alert}<div>候选尚未核实。请亲自打开原站核对书名、作者与证据章节，确认无误后再转为正式书目。</div></div>` : '<div class="muted" style="font-size:13px">暂无候选记录。</div>'}
+      ${r.candidates.length ? `<div class="callout warn">${IC.alert}<div>候选尚未核实。请亲自打开原站或用站内书源核对书名、作者与证据章节，确认无误后再转为正式书目。</div></div>` : '<div class="muted" style="font-size:13px">暂无候选记录。</div>'}
       ${r.candidates.map(candCard).join('')}
     </div>
 
@@ -2964,11 +3078,43 @@ function candCard(c) {
 
     ${verifyChips ? `<div class="sub-block" style="margin-top:10px;padding-top:10px"><div class="sub-label">去资源站交叉核实</div>${verifyChips}</div>` : ''}
 
-    ${c.status === '待核实' ? `<div class="cand-actions">
-      <button class="btn primary sm" data-act="confirm" data-cid="${esc(c.id)}">${IC.check}<span>已核对，转为正式书目</span></button>
-      <button class="btn danger sm" data-act="reject" data-cid="${esc(c.id)}">排除</button>
-    </div>` : ''}
+    <div class="cand-actions">
+      ${S.sites.some(isUsableSite) ? `<button class="btn sm" data-act="discover-cand" data-q="${esc(c.title)}">${IC.search}<span>站内书源搜此书</span></button>` : ''}
+      ${c.status === '待核实' ? `<button class="btn primary sm" data-act="confirm" data-cid="${esc(c.id)}">${IC.check}<span>已核对，转为正式书目</span></button>
+      <button class="btn danger sm" data-act="reject" data-cid="${esc(c.id)}">排除</button>` : ''}
+    </div>
   </div>`;
+}
+
+async function askAiFind(payload) {
+  if (!S.lib) { toast('请先连接书库', true); return; }
+  if (!isAiConfigured()) {
+    toast('请先在「设置 → AI 找书 API」配置模型和 API Key', true);
+    switchView('settings');
+    const card = $('#aiSettingsCard');
+    if (card) card.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    return;
+  }
+  if (S.aiAsking) return;
+  S.aiAsking = true;
+  renderFindDetail();
+  try {
+    const res = await api('/api/find/ask', { body: payload });
+    setLibrary(res.library);
+    S.selFind = res.record.id;
+    if (res.summary) S.aiSummary[res.record.id] = res.summary;
+    renderAll();
+    if (res.parseError) {
+      toast('AI 已返回分析（未解析出结构化候选，完整回复已存档）', true);
+    } else if (res.added + res.merged === 0) {
+      toast(`AI 检索完成（${res.model}）：暂无新候选，回复已存档`);
+    } else {
+      toast(`AI 检索完成（${res.model}）：新增 ${res.added} 个候选${res.merged ? `、合并 ${res.merged} 个` : ''}（待核实）`);
+    }
+  } finally {
+    S.aiAsking = false;
+    renderFindDetail();
+  }
 }
 
 function editFinding(r) {
@@ -2983,7 +3129,8 @@ function editFinding(r) {
     <textarea name="evidenceRequired" rows="2">${esc(r.evidenceRequired.join('\n'))}</textarea>
     <label>已排除的作品（每行：书名 | 作者 | 原因）</label>
     <textarea name="excluded" rows="3">${esc(r.excluded.map((e) => [e.title, e.author || '', e.reason || ''].join(' | ')).join('\n'))}</textarea>
-    <label>备注</label><textarea name="notes" rows="2">${esc(r.notes || '')}</textarea>`,
+    <label>备注</label><textarea name="notes" rows="2">${esc(r.notes || '')}</textarea>
+    ${!r.id && isAiConfigured() ? `<label style="display:flex;align-items:center;gap:8px;margin-top:10px;cursor:pointer"><input type="checkbox" name="askNow" checked style="width:auto"><span>保存后立即调用 AI（${esc(S.settings.aiModel)}）检索</span></label>` : ''}`,
   async (fd) => {
     const lines = (k) => String(fd.get(k) || '').split('\n').map((l) => l.trim()).filter(Boolean);
     const payload = {
@@ -2999,6 +3146,9 @@ function editFinding(r) {
     delete S.prompt[res.record.id];
     renderAll();
     toast(`已保存到 ${res.record.recordPath}`);
+    if (!r.id && fd.has('askNow') && isAiConfigured()) {
+      askAiFind({ id: res.record.id }).catch((e) => toast(e.message, true));
+    }
   });
 }
 
@@ -3183,6 +3333,61 @@ function bind() {
     renderSites();
     renderDiscover();
     toast(wantOn ? '已开启 Legado 书源脚本（仅本机生效）' : '已关闭 Legado 书源脚本');
+  });
+
+  // AI 找书 API 设置（仅存本机 settings.json）
+  $('#aiPresetBar').onclick = (e) => {
+    const b = e.target.closest('[data-ai-preset]');
+    if (!b) return;
+    const p = AI_PRESETS[b.dataset.aiPreset];
+    if (!p) return;
+    $('#setAiProvider').value = p.provider;
+    $('#setAiBaseUrl').value = p.baseUrl;
+    $('#setAiModel').value = p.model;
+    $('#aiTestResult').textContent = '';
+    toast(`已填充 ${b.textContent} 模板，填好 API Key 后点「保存配置」`);
+  };
+  const readAiForm = () => {
+    const rawKey = $('#setAiApiKey').value.trim();
+    return {
+      aiProvider: $('#setAiProvider').value,
+      aiBaseUrl: $('#setAiBaseUrl').value.trim(),
+      aiModel: $('#setAiModel').value.trim(),
+      aiWebSearch: $('#setAiWebSearch').checked,
+      ...(rawKey ? { aiApiKey: rawKey } : {}),
+    };
+  };
+  $('#saveAiBtn').onclick = guard(async () => {
+    const patch = readAiForm();
+    await updateSettings(patch, true);
+    $('#setAiApiKey').value = '';
+    applySettings();
+    renderFindDetail();
+    toast('AI 接口配置已保存（仅存本机，不同步到书库）');
+  });
+  $('#clearAiKeyBtn').onclick = guard(async () => {
+    await updateSettings({ aiClearApiKey: true }, true);
+    $('#setAiApiKey').value = '';
+    $('#aiTestResult').textContent = '';
+    applySettings();
+    renderFindDetail();
+    toast('已清除本机保存的 API Key');
+  });
+  $('#testAiBtn').onclick = guard(async () => {
+    const btn = $('#testAiBtn');
+    const out = $('#aiTestResult');
+    btn.disabled = true;
+    out.textContent = '连接测试中…';
+    try {
+      const r = await api('/api/ai/test', { body: readAiForm() });
+      out.textContent = `连接成功 · ${r.model} · ${r.latencyMs}ms`;
+      toast(`AI 接口连接成功（${r.latencyMs}ms）`);
+    } catch (e) {
+      out.textContent = `失败：${e.message}`;
+      throw e;
+    } finally {
+      btn.disabled = false;
+    }
   });
   const toggleTheme = () => updateSettings({ theme: S.settings.theme === 'dark' ? 'light' : 'dark' });
   $('#themeBtn').onclick = toggleTheme;
@@ -3411,6 +3616,11 @@ function bind() {
     if (c) await switchDiscoverSite(c.dataset.dsite);
   });
   $('#discoverExploreBar').onclick = guard(async (e) => {
+    const detectBtn = e.target.closest('[data-ex-detect]');
+    if (detectBtn) {
+      await detectSiteExplore(detectBtn.dataset.exDetect, { autoBrowse: true });
+      return;
+    }
     if (e.target.closest('[data-ex-vars]')) {
       const site = S.sites.find((s) => s.id === S.discoverSiteId);
       if (site) await openSourceVarsModal(site);
@@ -3522,6 +3732,7 @@ function bind() {
     if (!site) return;
     const act = btn.dataset.sact;
     if (act === 'home') await openUrl(site.homeUrl);
+    else if (act === 'detect-explore') await detectSiteExplore(site.id, { autoBrowse: false });
     else if (act === 'vars') await openSourceVarsModal(site);
     else if (act === 'discover') {
       setSiteMode('discover');
@@ -3571,7 +3782,29 @@ function bind() {
     e.preventDefault();
     const r = S.findings.find((x) => x.id === S.selFind);
     const act = btn.dataset.act;
-    if (act === 'editfind') editFinding(r);
+    if (act === 'goto-ai-settings') {
+      switchView('settings');
+      const card = $('#aiSettingsCard');
+      if (card) card.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    } else if (act === 'quick-askai') {
+      const qEl = $('#quickFindQuery');
+      const query = qEl ? qEl.value.trim() : '';
+      if (!query) { toast('请先输入你记得的小说线索', true); return; }
+      const genre = $('#quickFindGenre') ? $('#quickFindGenre').value.trim() : '';
+      const platformHints = $('#quickFindPlatform') ? $('#quickFindPlatform').value.trim() : '';
+      await askAiFind({ query, genre, platformHints });
+    } else if (act === 'askai') {
+      const extraEl = $('#aiExtraNote');
+      const extraNote = extraEl ? extraEl.value.trim() : '';
+      await askAiFind({ id: r.id, extraNote });
+    } else if (act === 'discover-cand') {
+      const q = btn.dataset.q || '';
+      if (!q) return;
+      switchView('sites');
+      setSiteMode('discover');
+      $('#siteQuery').value = q;
+      await runDiscover(q, '');
+    } else if (act === 'editfind') editFinding(r);
     else if (act === 'addcand') addCandidate(r);
     else if (act === 'prompt') {
       S.prompt[r.id] = (await api('/api/find/prompt?id=' + encodeURIComponent(r.id))).prompt;

@@ -1176,6 +1176,55 @@ body.dark .badge.hot { background: rgba(244, 114, 152, 0.18); color: #f69ab6; }
 .reply-actions { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; align-items: center; }
 .reply-actions input { flex: 1; min-width: 180px; }
 
+.ai-presets {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+.ai-presets button.badge {
+  cursor: pointer;
+  border: 1px solid var(--line);
+}
+.ai-presets button.badge:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.ai-config-grid { gap: 10px 12px; }
+.ai-config-grid input,
+.ai-config-grid select { width: 100%; }
+.ai-ask-row {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.ai-ask-row input { flex: 1; min-width: 200px; }
+.ai-summary-box {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: var(--radius);
+  background: var(--bg-soft, var(--bg));
+  border: 1px solid var(--line);
+  font-size: 13px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+}
+.quick-find-card {
+  max-width: 620px;
+  margin: 24px auto;
+  text-align: left;
+}
+.quick-find-card textarea {
+  width: 100%;
+  resize: vertical;
+  margin-top: 8px;
+}
+@media (max-width: 640px) {
+  .ai-config-grid { grid-template-columns: 1fr; }
+}
+
 /* 候选卡片 */
 .cand-card {
   background: var(--surface);

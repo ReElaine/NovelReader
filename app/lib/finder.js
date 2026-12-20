@@ -2,15 +2,28 @@
 // AI 找书：生成提示词、解析 AI 回复（只保存为「待核实」候选）。
 const { normalizeCandidate } = require('./library');
 
-function buildPrompt(rec) {
+const AI_FIND_SYSTEM_PROMPT = '你是一名严谨的中文网络小说检索助手。绝对禁止编造不存在的书名、作者、原站链接或章节情节；不确定的信息必须明确说明，并严格在回复末尾输出符合要求的 ```json 代码块。';
+
+function buildPrompt(rec, opts = {}) {
   const L = [];
-  L.push('你是一名擅长检索中文网络小说的研究助手。请联网搜索，帮我找出符合下面记忆的小说。');
+  const apiMode = !!opts.apiMode;
+  const webSearch = opts.webSearch !== undefined ? !!opts.webSearch : !apiMode;
+  if (webSearch) {
+    L.push('你是一名擅长检索中文网络小说的研究助手。请联网搜索，帮我找出符合下面记忆的小说。');
+  } else {
+    L.push('你是一名擅长检索与辨识中文网络小说的研究助手。请结合你的知识（若具备联网检索能力请先联网核实），帮我找出符合下面记忆的小说。');
+  }
   L.push('');
   L.push('## 我记得的内容');
   if (rec.genre) L.push(`- 类型/题材：${rec.genre}`);
   if (rec.platformHints.length) L.push(`- 可能的平台：${rec.platformHints.join('、')}（不确定，其他平台也可以）`);
   for (const c of rec.clues) L.push(`- 【${c.certainty === '模糊' ? '模糊记忆，可能记错' : '确定'}】${c.text}`);
   if (rec.notes) L.push(`- 补充：${rec.notes}`);
+  if (opts.extraNote && String(opts.extraNote).trim()) {
+    L.push('');
+    L.push('## 本轮补充提示');
+    L.push(String(opts.extraNote).trim());
+  }
   L.push('');
   if (rec.excluded.length) {
     L.push('## 已经排除的作品（不要再推荐）');
@@ -20,7 +33,11 @@ function buildPrompt(rec) {
     L.push('');
   }
   L.push('## 要求');
-  L.push('1. 只推荐你实际检索到、能给出原站作品页链接的作品。找不到就直接说找不到，不要编造书名、作者、链接或章节。');
+  if (webSearch) {
+    L.push('1. 只推荐你实际检索到、能给出原站作品页链接的作品。找不到就直接说找不到，不要编造书名、作者、链接或章节。');
+  } else {
+    L.push('1. 只推荐你确信真实存在的作品；找不到就直接说找不到。无法确认原站链接或章节链接时请将对应 url 留空字符串 ""，绝对不要编造书名、作者、链接或章节。');
+  }
   L.push('2. 每个候选必须给出：书名、作者、平台和原站作品页链接；同一本书在多个平台都有的，全部列出。');
   const must = rec.evidenceRequired.length ? rec.evidenceRequired : rec.clues.filter((c) => c.certainty !== '模糊').map((c) => c.text);
   if (must.length) {
@@ -98,4 +115,11 @@ function mergeCandidates(rec, incoming) {
   return { added, merged, skipped };
 }
 
-module.exports = { buildPrompt, parseAiReply, mergeCandidates };
+function extractProseSummary(text) {
+  return String(text || '')
+    .replace(/```(?:json|JSON)?[\s\S]*?```/g, '')
+    .trim()
+    .slice(0, 1200);
+}
+
+module.exports = { AI_FIND_SYSTEM_PROMPT, buildPrompt, parseAiReply, mergeCandidates, extractProseSummary };
