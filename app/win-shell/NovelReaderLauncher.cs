@@ -179,6 +179,12 @@ namespace NovelReaderLauncher
 
         private static string BuildForwardArgs(string[] args, ref int port)
         {
+            string envPort = Environment.GetEnvironmentVariable("NOVELREADER_PORT");
+            int parsedEnv;
+            if (!string.IsNullOrWhiteSpace(envPort) && int.TryParse(envPort.Trim(), out parsedEnv) && parsedEnv > 0 && parsedEnv <= 65535)
+            {
+                port = parsedEnv;
+            }
             StringBuilder sb = new StringBuilder();
             for (int i = 0; i < args.Length; i++)
             {
@@ -192,6 +198,11 @@ namespace NovelReaderLauncher
                 {
                     int parsed;
                     if (int.TryParse(args[i + 1], out parsed) && parsed > 0 && parsed <= 65535) port = parsed;
+                }
+                else if (a.StartsWith("--port=", StringComparison.OrdinalIgnoreCase))
+                {
+                    int parsed;
+                    if (int.TryParse(a.Substring(7), out parsed) && parsed > 0 && parsed <= 65535) port = parsed;
                 }
                 sb.Append(" \"").Append(a.Replace("\"", "\\\"")).Append('"');
             }

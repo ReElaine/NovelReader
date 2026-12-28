@@ -26,6 +26,8 @@ function decodeName(buf) {
   }
 }
 
+const MAX_ENTRY_UNCOMPRESSED = 64 * 1024 * 1024;
+
 class ZipReader {
   constructor(buf) {
     this.buf = buf;
@@ -35,6 +37,7 @@ class ZipReader {
 
   _readCentral() {
     const b = this.buf;
+    if (!Buffer.isBuffer(b) || b.length < 22) throw new Error('不是有效的 ZIP/EPUB 文件');
     let eocd = -1;
     for (let i = b.length - 22; i >= Math.max(0, b.length - 65557); i--) {
       if (b.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
@@ -43,7 +46,7 @@ class ZipReader {
     const count = b.readUInt16LE(eocd + 10);
     let off = b.readUInt32LE(eocd + 16);
     for (let n = 0; n < count; n++) {
-      if (b.readUInt32LE(off) !== 0x02014b50) throw new Error('ZIP 中央目录损坏');
+      if (off < 0 || off + 46 > b.length || b.readUInt32LE(off) !== 0x02014b50) throw new Error('ZIP 中央目录损坏');
       const flags = b.readUInt16LE(off + 8);
       const method = b.readUInt16LE(off + 10);
       const csize = b.readUInt32LE(off + 20);
@@ -52,6 +55,7 @@ class ZipReader {
       const elen = b.readUInt16LE(off + 30);
       const clen = b.readUInt16LE(off + 32);
       const lho = b.readUInt32LE(off + 42);
+      if (off + 46 + nlen + elen + clen > b.length) throw new Error('ZIP 中央目录越界');
       const nameBuf = b.subarray(off + 46, off + 46 + nlen);
       const name = flags & 0x800 ? nameBuf.toString('utf8') : decodeName(nameBuf);
       this.entries.set(name, { name, method, csize, usize, lho });
@@ -68,11 +72,18 @@ class ZipReader {
     if (!e) return null;
     const b = this.buf;
     const o = e.lho;
-    if (b.readUInt32LE(o) !== 0x04034b50) throw new Error('ZIP 本地文件头损坏');
+    if (o < 0 || o + 30 > b.length || b.readUInt32LE(o) !== 0x04034b50) throw new Error('ZIP 本地文件头损坏');
     const start = o + 30 + b.readUInt16LE(o + 26) + b.readUInt16LE(o + 28);
+    if (start < 0 || start + e.csize > b.length) throw new Error('ZIP 条目数据越界');
     const data = b.subarray(start, start + e.csize);
-    if (e.method === 0) return Buffer.from(data);
-    if (e.method === 8) return zlib.inflateRawSync(data);
+    if (e.method === 0) {
+      if (data.length > MAX_ENTRY_UNCOMPRESSED) throw new Error('ZIP 条目体积超过上限');
+      return Buffer.from(data);
+    }
+    if (e.method === 8) {
+      if (e.usize > MAX_ENTRY_UNCOMPRESSED) throw new Error('ZIP 解压体积超过上限');
+      return zlib.inflateRawSync(data, { maxOutputLength: MAX_ENTRY_UNCOMPRESSED });
+    }
     throw new Error('不支持的 ZIP 压缩方式：' + e.method);
   }
 }

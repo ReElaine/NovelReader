@@ -49,7 +49,7 @@ namespace NovelReaderUninstall
                     };
                     CheckBox chk = new CheckBox
                     {
-                        Text = "同时删除本机阅读进度、排版设置与本地缓存数据",
+                        Text = "同时删除本机阅读进度、排版设置与本地缓存（不影响托管书库）",
                         Checked = false,
                         Location = new System.Drawing.Point(24, 76),
                         AutoSize = true,
@@ -84,8 +84,31 @@ namespace NovelReaderUninstall
             {
                 try
                 {
+                    // 仅清理阅读进度、设置、密钥与缓存；绝不删除 libraries/ 下的用户书库。
                     string dataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "NovelReader");
-                    if (Directory.Exists(dataDir)) Directory.Delete(dataDir, true);
+                    if (Directory.Exists(dataDir))
+                    {
+                        string[] files = new string[] { "settings.json", "progress.json", "source-state.json", "server-secret.key" };
+                        foreach (string f in files)
+                        {
+                            try
+                            {
+                                string fp = Path.Combine(dataDir, f);
+                                if (File.Exists(fp)) File.Delete(fp);
+                            }
+                            catch { }
+                        }
+                        string[] dirs = new string[] { "cache", "shell", "webview2-profile", "updates" };
+                        foreach (string d in dirs)
+                        {
+                            try
+                            {
+                                string dp = Path.Combine(dataDir, d);
+                                if (Directory.Exists(dp)) Directory.Delete(dp, true);
+                            }
+                            catch { }
+                        }
+                    }
                 }
                 catch { }
             }
@@ -156,9 +179,19 @@ namespace NovelReaderUninstall
         {
             try
             {
+                string full = Path.GetFullPath(installDir ?? "").TrimEnd('\\', '/');
+                if (string.IsNullOrEmpty(full) || full.Length <= 3) return;
+                // 仅在确认属于 NovelReader 安装目录时才执行清理，防止误删任意目录。
+                if (!File.Exists(Path.Combine(full, "install-meta.json")) ||
+                    !File.Exists(Path.Combine(full, "NovelReader.exe")))
+                {
+                    return;
+                }
                 string tempDir = Path.GetTempPath();
-                string cmd = string.Format("/c ping 127.0.0.1 -n 3 >nul & rmdir /s /q \"{0}\"", installDir);
-                ProcessStartInfo psi = new ProcessStartInfo("cmd.exe", cmd);
+                string escaped = full.Replace("'", "''");
+                string ps = "Start-Sleep -Seconds 3; Remove-Item -LiteralPath '" + escaped + "' -Recurse -Force -ErrorAction SilentlyContinue";
+                string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(ps));
+                ProcessStartInfo psi = new ProcessStartInfo("powershell.exe", "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand " + encoded);
                 psi.WorkingDirectory = tempDir;
                 psi.CreateNoWindow = true;
                 psi.UseShellExecute = false;

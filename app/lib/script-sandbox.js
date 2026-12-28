@@ -15,23 +15,110 @@ const AJAX_WORKER = path.join(__dirname, 'ajax-sync.js');
 const MAX_AJAX_CALLS = 12;
 const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
+function parseIpv6Groups(ip) {
+  let s = String(ip || '').toLowerCase().replace(/^\[|\]$/g, '');
+  const zoneIdx = s.indexOf('%');
+  if (zoneIdx >= 0) s = s.slice(0, zoneIdx);
+  const lastColon = s.lastIndexOf(':');
+  if (lastColon >= 0 && s.slice(lastColon + 1).includes('.')) {
+    const v4 = s.slice(lastColon + 1);
+    if (!net.isIPv4(v4)) return null;
+    const p = v4.split('.').map(Number);
+    const hi = ((p[0] << 8) | p[1]).toString(16);
+    const lo = ((p[2] << 8) | p[3]).toString(16);
+    s = `${s.slice(0, lastColon)}:${hi}:${lo}`;
+  }
+  const halves = s.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  if (halves.length === 1 && left.length !== 8) return null;
+  const fill = 8 - left.length - right.length;
+  if (fill < 0) return null;
+  const parts = halves.length === 2 ? [...left, ...Array(fill).fill('0'), ...right] : left;
+  if (parts.length !== 8) return null;
+  const out = [];
+  for (const part of parts) {
+    if (!/^[0-9a-f]{1,4}$/.test(part)) return null;
+    out.push(parseInt(part, 16));
+  }
+  return out;
+}
+
+function embeddedIpv4FromV6(g) {
+  if (!g) return '';
+  const zeros04 = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0;
+  // ::ffff:0:0/96 (IPv4-mapped) or ::/96 (IPv4-compatible)
+  if (zeros04 && (g[5] === 0xffff || g[5] === 0)) {
+    return `${g[6] >> 8}.${g[6] & 0xff}.${g[7] >> 8}.${g[7] & 0xff}`;
+  }
+  // 64:ff9b::/96 (NAT64 well-known prefix)
+  if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+    return `${g[6] >> 8}.${g[6] & 0xff}.${g[7] >> 8}.${g[7] & 0xff}`;
+  }
+  // 2002::/16 (6to4)
+  if (g[0] === 0x2002) {
+    return `${g[1] >> 8}.${g[1] & 0xff}.${g[2] >> 8}.${g[2] & 0xff}`;
+  }
+  return '';
+}
+
+function isCloudMetadataHost(hostname) {
+  const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return false;
+  if (h === '169.254.169.254' || h === '169.254.170.2' || h === '100.100.100.200') return true;
+  if (h === 'metadata.google.internal' || h === 'metadata.goog' || h === 'metadata.azure.com') return true;
+  if (net.isIPv6(h) || h.includes(':')) {
+    const g = parseIpv6Groups(h);
+    if (!g) return true;
+    const v4 = embeddedIpv4FromV6(g);
+    if (v4) return isCloudMetadataHost(v4);
+    if (g[0] === 0xfd00 && g[1] === 0x0ec2 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && g[6] === 0 && g[7] === 0x0254) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isPrivateHost(hostname) {
   const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
   if (!h || h === 'localhost' || h.endsWith('.localhost') || h === '::1' || h === '0.0.0.0') return true;
+  if (isCloudMetadataHost(h)) return true;
   if (net.isIPv4(h)) {
     const p = h.split('.').map(Number);
-    if (p[0] === 127 || p[0] === 10 || p[0] === 0) return true;
+    if (p[0] === 127 || p[0] === 10 || p[0] === 0 || p[0] >= 224) return true;
     if (p[0] === 169 && p[1] === 254) return true;
     if (p[0] === 192 && p[1] === 168) return true;
     if (p[0] === 172 && p[1] >= 16 && p[1] <= 31) return true;
     if (p[0] === 100 && p[1] >= 64 && p[1] <= 127) return true;
+    return false;
   }
-  if (net.isIPv6(h)) {
-    if (h === '::1' || h === '::' || h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe80')) return true;
-    const v4m = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(h);
-    if (v4m) return isPrivateHost(v4m[1]);
+  if (net.isIPv6(h) || h.includes(':')) {
+    const g = parseIpv6Groups(h);
+    if (!g) return true;
+    // :: (unspecified) or ::1 (loopback)
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && g[6] === 0 && (g[7] === 0 || g[7] === 1)) {
+      return true;
+    }
+    const v4 = embeddedIpv4FromV6(g);
+    if (v4) return isPrivateHost(v4);
+    // fc00::/7 (ULA), fe80::/10 (link-local), fec0::/10 (site-local), ff00::/8 (multicast)
+    if ((g[0] & 0xfe00) === 0xfc00) return true;
+    if ((g[0] & 0xffc0) === 0xfe80) return true;
+    if ((g[0] & 0xffc0) === 0xfec0) return true;
+    if ((g[0] & 0xff00) === 0xff00) return true;
   }
   return false;
+}
+
+function assertSafeUrl(rawUrl, { blockPrivate = false } = {}) {
+  const u = new URL(String(rawUrl || '').trim());
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') throw Object.assign(new Error('只允许 http/https 协议'), { status: 400 });
+  if (isCloudMetadataHost(u.hostname)) throw Object.assign(new Error('出于安全限制，禁止访问云元数据服务地址'), { status: 403 });
+  if (blockPrivate && isPrivateHost(u.hostname)) {
+    throw Object.assign(new Error('出于安全限制，服务端模式下禁止访问本机或局域网地址'), { status: 403 });
+  }
+  return u.href;
 }
 
 function assertSafeAjaxUrl(rawUrl) {
@@ -997,4 +1084,4 @@ function runScript(code, opts = {}) {
   return revive(JSON.parse(encoded));
 }
 
-module.exports = { runScript, isPrivateHost, assertSafeAjaxUrl, aesCipher, mergeSetCookies, getCookieFromMap };
+module.exports = { runScript, isPrivateHost, isCloudMetadataHost, assertSafeUrl, assertSafeAjaxUrl, aesCipher, mergeSetCookies, getCookieFromMap };

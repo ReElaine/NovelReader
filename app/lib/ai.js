@@ -3,6 +3,7 @@
 // API Key 与配置仅存储在阅读器本机数据目录（settings.json），绝不写入书库。
 const { getProxyUrl, fetchWithProxy } = require('./proxy');
 const { str } = require('./util');
+const { isCloudMetadataHost } = require('./script-sandbox');
 
 const AI_PROVIDERS = {
   openai: {
@@ -59,6 +60,9 @@ function validateAiConfig(cfg) {
   }
   if (u.protocol !== 'http:' && u.protocol !== 'https:') {
     throw Object.assign(new Error('AI 接口地址仅支持 http:// 或 https:// 协议'), { status: 400 });
+  }
+  if (isCloudMetadataHost(u.hostname)) {
+    throw Object.assign(new Error('出于安全限制，禁止将 AI 接口指向云元数据服务地址'), { status: 403 });
   }
   if (!cfg.model) {
     throw Object.assign(new Error('请先填写模型名称（例如 gpt-4o-mini / deepseek-chat / gemini-2.5-flash）'), { status: 400 });

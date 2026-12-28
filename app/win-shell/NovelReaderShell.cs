@@ -19,6 +19,20 @@ namespace NovelReaderShell
         [DllImport("user32.dll")]
         private static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
 
+        internal static bool IsAllowedLoopbackHttp(string rawUrl, out Uri parsed)
+        {
+            parsed = null;
+            if (string.IsNullOrWhiteSpace(rawUrl)) return false;
+            Uri u;
+            if (!Uri.TryCreate(rawUrl, UriKind.Absolute, out u)) return false;
+            if (!string.Equals(u.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)) return false;
+            if (!string.IsNullOrEmpty(u.UserInfo)) return false;
+            if (!string.Equals(u.Host, "127.0.0.1", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(u.Host, "localhost", StringComparison.OrdinalIgnoreCase)) return false;
+            parsed = u;
+            return true;
+        }
+
         [STAThread]
         static void Main(string[] args)
         {
@@ -39,14 +53,14 @@ namespace NovelReaderShell
             );
             string initBg = args.Length > 2 ? args[2] : "#f6f5f9";
 
-            if (!url.StartsWith("http://127.0.0.1:", StringComparison.OrdinalIgnoreCase) &&
-                !url.StartsWith("http://localhost:", StringComparison.OrdinalIgnoreCase))
+            Uri startUri;
+            if (!IsAllowedLoopbackHttp(url, out startUri))
             {
                 MessageBox.Show("Invalid NovelReader URL.", "NovelReader", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
 
-            Application.Run(new MainForm(url, userDataDir, initBg));
+            Application.Run(new MainForm(startUri.AbsoluteUri, userDataDir, initBg));
         }
     }
 
@@ -230,20 +244,29 @@ namespace NovelReaderShell
                 core.Settings.AreDevToolsEnabled = true;
                 core.Settings.AreBrowserAcceleratorKeysEnabled = true;
 
-                await core.AddScriptToExecuteOnDocumentCreatedAsync("window.__NOVELREADER_SHELL__ = true;");
+                Uri expectedStartUri;
+                string expectedOrigin = Program.IsAllowedLoopbackHttp(this.startUrl, out expectedStartUri)
+                    ? expectedStartUri.GetLeftPart(UriPartial.Authority)
+                    : "";
+
+                await core.AddScriptToExecuteOnDocumentCreatedAsync(
+                    "if (location.origin === '" + expectedOrigin.Replace("'", "") + "') window.__NOVELREADER_SHELL__ = true;"
+                );
 
                 core.NewWindowRequested += delegate(object s, CoreWebView2NewWindowRequestedEventArgs args)
                 {
-                    string uri = args.Uri ?? "";
-                    if ((uri.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
-                         uri.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) &&
-                        !uri.StartsWith("http://127.0.0.1:", StringComparison.OrdinalIgnoreCase) &&
-                        !uri.StartsWith("http://localhost:", StringComparison.OrdinalIgnoreCase))
+                    string rawUri = args.Uri ?? "";
+                    Uri target;
+                    if (!Uri.TryCreate(rawUri, UriKind.Absolute, out target)) return;
+                    bool isHttp = string.Equals(target.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) ||
+                                  string.Equals(target.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
+                    Uri loopbackCheck;
+                    if (isHttp && !Program.IsAllowedLoopbackHttp(target.AbsoluteUri, out loopbackCheck))
                     {
                         args.Handled = true;
                         try
                         {
-                            Process.Start(new ProcessStartInfo(uri) { UseShellExecute = true });
+                            Process.Start(new ProcessStartInfo(target.AbsoluteUri) { UseShellExecute = true });
                         }
                         catch { }
                     }
@@ -251,6 +274,12 @@ namespace NovelReaderShell
 
                 core.WebMessageReceived += delegate(object s, CoreWebView2WebMessageReceivedEventArgs args)
                 {
+                    Uri srcUri;
+                    if (!Program.IsAllowedLoopbackHttp(core.Source, out srcUri) ||
+                        !string.Equals(srcUri.GetLeftPart(UriPartial.Authority), expectedOrigin, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return;
+                    }
                     string msg = null;
                     try { msg = args.TryGetWebMessageAsString(); } catch { return; }
                     if (string.IsNullOrEmpty(msg)) return;

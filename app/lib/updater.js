@@ -5,7 +5,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { execFile, spawn } = require('child_process');
 const { readJson, writeJson, writeFileAtomic, nowIso, sanitizeFilename } = require('./util');
-const { gitEnv, getProxyUrl, fetchWithProxy } = require('./proxy');
+const { gitEnv, getProxyUrl, maskProxyUrl, fetchWithProxy, stripCrossOriginHeaders } = require('./proxy');
 const { ZipReader } = require('./zip');
 
 const DEFAULT_REPO = 'ReElaine/NovelReader';
@@ -86,37 +86,83 @@ function parseSha256Sums(text) {
   return map;
 }
 
-function isAllowedUpdateUrl(url) {
+const ALLOWED_UPDATE_HOSTS = new Set([
+  'github.com',
+  'api.github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+  'codeload.github.com',
+]);
+
+function allowedLocalOrigin(opts = {}) {
+  const raw = String(opts.apiBase || process.env.NOVELREADER_UPDATE_API || '').trim();
+  if (!raw) return '';
+  try {
+    const u = new URL(raw);
+    if (u.protocol === 'http:' && (u.hostname === '127.0.0.1' || u.hostname === 'localhost')) {
+      return u.origin;
+    }
+  } catch { /* ignore */ }
+  return '';
+}
+
+function isAllowedUpdateUrl(url, localOrigin = '') {
   try {
     const u = new URL(String(url || '').trim());
-    if (u.protocol === 'https:') return true;
-    return u.protocol === 'http:' && (u.hostname === '127.0.0.1' || u.hostname === 'localhost');
+    if (u.protocol === 'https:') {
+      const h = u.hostname.toLowerCase();
+      return ALLOWED_UPDATE_HOSTS.has(h) || h.endsWith('.release-assets.githubusercontent.com');
+    }
+    return !!(localOrigin && u.protocol === 'http:' && u.origin === localOrigin);
   } catch {
     return false;
   }
 }
 
-async function httpGetBuf(url, { headers = {}, timeoutMs = 20000, maxBytes = 16 * 1024 * 1024 } = {}) {
-  if (!isAllowedUpdateUrl(url)) throw httpError(400, `不安全的更新下载地址：${url}`);
+async function httpGetBuf(url, { headers = {}, timeoutMs = 20000, maxBytes = 16 * 1024 * 1024, localOrigin = '' } = {}) {
+  const checkUrl = (u) => {
+    if (!isAllowedUpdateUrl(u, localOrigin)) throw httpError(400, `不安全的更新下载地址：${u}`);
+  };
+  checkUrl(url);
   const reqHeaders = { 'User-Agent': 'NovelReader-Updater/1.0', ...headers };
   const parsed = new URL(String(url).trim());
   const isLocal = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost';
-  const viaProxy = isLocal ? null : await fetchWithProxy(url, { headers: reqHeaders, timeoutMs, maxBytes });
+  const viaProxy = isLocal ? null : await fetchWithProxy(url, {
+    headers: reqHeaders,
+    timeoutMs,
+    maxBytes,
+    onRedirect: (nextUrl) => checkUrl(nextUrl),
+  });
   if (viaProxy) {
     return { status: viaProxy.status, buf: viaProxy.buf, headers: viaProxy.headers || {} };
   }
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, { headers: reqHeaders, signal: ctrl.signal, redirect: 'follow' });
-    const cl = Number(res.headers.get('content-length') || 0);
-    if (cl > maxBytes) throw httpError(502, `更新包体积超过上限 (${Math.round(maxBytes / 1024 / 1024)} MB)`);
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.length > maxBytes) throw httpError(502, '更新包体积超过上限');
-    return { status: res.status, buf, headers: res.headers };
-  } finally {
-    clearTimeout(timer);
+  let cur = url;
+  let curHeaders = reqHeaders;
+  for (let hop = 0; hop < 6; hop++) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const res = await fetch(cur, { headers: curHeaders, signal: ctrl.signal, redirect: 'manual' });
+      if (res.status >= 300 && res.status < 400) {
+        const loc = res.headers.get('location');
+        if (loc) {
+          const prevOrigin = new URL(cur).origin;
+          cur = new URL(loc, cur).href;
+          checkUrl(cur);
+          if (new URL(cur).origin !== prevOrigin) curHeaders = stripCrossOriginHeaders(curHeaders);
+          continue;
+        }
+      }
+      const cl = Number(res.headers.get('content-length') || 0);
+      if (cl > maxBytes) throw httpError(502, `更新包体积超过上限 (${Math.round(maxBytes / 1024 / 1024)} MB)`);
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length > maxBytes) throw httpError(502, '更新包体积超过上限');
+      return { status: res.status, buf, headers: res.headers };
+    } finally {
+      clearTimeout(timer);
+    }
   }
+  throw httpError(502, '更新下载重定向次数过多');
 }
 
 function selectReleaseAssets(assets, arch) {
@@ -152,7 +198,7 @@ async function getInfo(appRoot, opts = {}) {
       currentDate: installMeta && installMeta.installedAt ? String(installMeta.installedAt).slice(0, 10) : '',
       currentSubject: '',
       dirty: false,
-      proxy: getProxyUrl(),
+      proxy: maskProxyUrl(getProxyUrl()),
     };
   }
 
@@ -166,7 +212,7 @@ async function getInfo(appRoot, opts = {}) {
     currentDate: '',
     currentSubject: '',
     dirty: false,
-    proxy: getProxyUrl(),
+    proxy: maskProxyUrl(getProxyUrl()),
   };
   const info = { ...base };
   try {
@@ -197,10 +243,11 @@ async function checkUpdate(appRoot, opts = {}) {
   const info = await getInfo(appRoot, opts);
   if (info.channel === 'release') {
     const apiBase = String(opts.apiBase || process.env.NOVELREADER_UPDATE_API || 'https://api.github.com').replace(/\/$/, '');
+    const localOrigin = allowedLocalOrigin(opts);
     const apiUrl = `${apiBase}/repos/${info.repo}/releases/latest`;
     let res;
     try {
-      res = await httpGetBuf(apiUrl, { headers: { Accept: 'application/vnd.github+json' }, timeoutMs: 20000, maxBytes: 2 * 1024 * 1024 });
+      res = await httpGetBuf(apiUrl, { headers: { Accept: 'application/vnd.github+json' }, timeoutMs: 20000, maxBytes: 2 * 1024 * 1024, localOrigin });
     } catch (e) {
       if (e && e.status) throw e;
       throw httpError(502, '检查更新失败（无法连接 GitHub Releases）：' + e.message);
@@ -316,18 +363,20 @@ async function applyUpdate(appRoot, opts = {}) {
     if (!chk.assetUrl || !chk.assetName) {
       throw httpError(404, '该版本未附带适用于当前系统的安装包');
     }
-    const dl = await httpGetBuf(chk.assetUrl, { timeoutMs: 180000, maxBytes: 150 * 1024 * 1024 });
+    if (!chk.shaSumsUrl) {
+      throw httpError(502, '该版本缺少 SHA256SUMS 校验清单，出于安全考虑已拒绝自动安装');
+    }
+    const localOrigin = allowedLocalOrigin(opts);
+    const dl = await httpGetBuf(chk.assetUrl, { timeoutMs: 180000, maxBytes: 150 * 1024 * 1024, localOrigin });
     if (dl.status >= 400) throw httpError(502, `下载安装包失败（HTTP ${dl.status}）`);
 
-    if (chk.shaSumsUrl) {
-      const shaRes = await httpGetBuf(chk.shaSumsUrl, { timeoutMs: 20000, maxBytes: 512 * 1024 });
-      if (shaRes.status >= 400) throw httpError(502, `下载校验清单失败（HTTP ${shaRes.status}）`);
-      const sums = parseSha256Sums(shaRes.buf.toString('utf8'));
-      const expected = sums[chk.assetName];
-      if (!expected) throw httpError(502, `SHA256SUMS 中缺少 ${chk.assetName} 的校验值`);
-      const actual = crypto.createHash('sha256').update(dl.buf).digest('hex').toLowerCase();
-      if (actual !== expected) throw httpError(502, '安装包校验失败（SHA-256 不匹配），已取消更新');
-    }
+    const shaRes = await httpGetBuf(chk.shaSumsUrl, { timeoutMs: 20000, maxBytes: 512 * 1024, localOrigin });
+    if (shaRes.status >= 400) throw httpError(502, `下载校验清单失败（HTTP ${shaRes.status}）`);
+    const sums = parseSha256Sums(shaRes.buf.toString('utf8'));
+    const expected = sums[chk.assetName];
+    if (!expected) throw httpError(502, `SHA256SUMS 中缺少 ${chk.assetName} 的校验值`);
+    const actual = crypto.createHash('sha256').update(dl.buf).digest('hex').toLowerCase();
+    if (actual !== expected) throw httpError(502, '安装包校验失败（SHA-256 不匹配），已取消更新');
 
     const updatesDir = path.join(opts.dataDir || appRoot, 'updates');
     fs.mkdirSync(updatesDir, { recursive: true });

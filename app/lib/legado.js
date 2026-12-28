@@ -2,8 +2,8 @@
 // 零第三方依赖的 Legado (阅读 3.0) 书源解析引擎。
 // 默认仅解析纯声明式 CSS/Jsoup/JSONPath/正则规则；<js>/@js:/{{expr}} 脚本仅在用户显式开启设置开关时于隔离沙盒内执行；绝不绕过 webView/验证码。
 const { str, toList } = require('./util');
-const { getProxyUrl, fetchWithProxy } = require('./proxy');
-const { runScript, mergeSetCookies, getCookieFromMap } = require('./script-sandbox');
+const { getProxyUrl, fetchWithProxy, stripCrossOriginHeaders } = require('./proxy');
+const { runScript, mergeSetCookies, getCookieFromMap, assertSafeUrl } = require('./script-sandbox');
 
 const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const VOID_TAGS = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']);
@@ -1729,10 +1729,11 @@ function formatFetchError(e) {
   return detail ? `连接失败 (${detail})` : (e.message || String(e));
 }
 
-async function fetchPage({ url, method = 'GET', body, headers = {}, charset = 'utf-8', timeoutMs = 15000, cookieMap = null }) {
-  const parsedUrl = new URL(url);
+async function fetchPage({ url, method = 'GET', body, headers = {}, charset = 'utf-8', timeoutMs = 15000, cookieMap = null, blockPrivate = false }) {
+  const safeInitial = assertSafeUrl(url, { blockPrivate });
+  const parsedUrl = new URL(safeInitial);
   const hasHdr = (name) => Object.keys(headers || {}).some((k) => k.toLowerCase() === name);
-  const cookieVal = (!hasHdr('cookie') && cookieMap) ? getCookieFromMap(cookieMap, url, parsedUrl.origin, '') : '';
+  const cookieVal = (!hasHdr('cookie') && cookieMap) ? getCookieFromMap(cookieMap, safeInitial, parsedUrl.origin, '') : '';
   const fullHeaders = {
     'User-Agent': BROWSER_UA,
     Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -1746,28 +1747,59 @@ async function fetchPage({ url, method = 'GET', body, headers = {}, charset = 'u
   // 检测到系统代理时（GET 与 POST 均支持）优先走 proxy.js 隧道
   if (!isLocal && getProxyUrl()) {
     try {
-      const pr = await fetchWithProxy(url, { method, body, headers: fullHeaders, timeoutMs, maxBytes: 8 * 1024 * 1024 });
+      const pr = await fetchWithProxy(safeInitial, {
+        method,
+        body,
+        headers: fullHeaders,
+        timeoutMs,
+        maxBytes: 8 * 1024 * 1024,
+        onRedirect: (nextUrl) => assertSafeUrl(nextUrl, { blockPrivate }),
+      });
       if (pr) {
-        if (cookieMap && pr.setCookies && pr.setCookies.length) mergeSetCookies(cookieMap, pr.url || url, pr.setCookies);
+        if (cookieMap && pr.setCookies && pr.setCookies.length) mergeSetCookies(cookieMap, pr.url || safeInitial, pr.setCookies);
         const text = decodeBuf(pr.buf, pr.contentType, charset);
         return { status: pr.status, url: pr.url, contentType: pr.contentType, text };
       }
-    } catch { /* fallback to direct */ }
+    } catch (e) {
+      if (e && (e.status === 400 || e.status === 403)) throw e;
+      /* fallback to direct */
+    }
   }
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, { method, body, headers: fullHeaders, redirect: 'follow', signal: ctrl.signal });
-    const sc = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [];
-    if (cookieMap && sc.length) mergeSetCookies(cookieMap, res.url || url, sc);
-    const buf = Buffer.from(await res.arrayBuffer());
-    const ct = res.headers.get('content-type') || '';
-    return { status: res.status, url: res.url || url, contentType: ct, text: decodeBuf(buf, ct, charset) };
-  } catch (e) {
-    throw new Error(formatFetchError(e));
-  } finally {
-    clearTimeout(timer);
+  let cur = safeInitial;
+  let curMethod = method;
+  let curBody = body;
+  let curHeaders = fullHeaders;
+  for (let hop = 0; hop < 6; hop++) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const res = await fetch(cur, { method: curMethod, body: curBody, headers: curHeaders, redirect: 'manual', signal: ctrl.signal });
+      const sc = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [];
+      if (cookieMap && sc.length) mergeSetCookies(cookieMap, res.url || cur, sc);
+      if (res.status >= 300 && res.status < 400) {
+        const loc = res.headers.get('location');
+        if (loc) {
+          const prevOrigin = new URL(cur).origin;
+          cur = assertSafeUrl(new URL(loc, cur).href, { blockPrivate });
+          if (new URL(cur).origin !== prevOrigin) curHeaders = stripCrossOriginHeaders(curHeaders);
+          if (res.status === 301 || res.status === 302 || res.status === 303) {
+            curMethod = 'GET';
+            curBody = undefined;
+          }
+          continue;
+        }
+      }
+      const buf = Buffer.from(await res.arrayBuffer());
+      const ct = res.headers.get('content-type') || '';
+      return { status: res.status, url: res.url || cur, contentType: ct, text: decodeBuf(buf, ct, charset) };
+    } catch (e) {
+      if (e && (e.status === 400 || e.status === 403)) throw e;
+      throw new Error(formatFetchError(e));
+    } finally {
+      clearTimeout(timer);
+    }
   }
+  throw new Error('重定向次数过多');
 }
 
 function makeDocCtx(page) {
@@ -1821,7 +1853,12 @@ function safeEvalStr(ctx, rule, rt) {
 }
 
 async function fetchPageWithRuntime(reqSpec, rt) {
-  const page = await fetchPage({ timeoutMs: rt && rt.timeoutMs ? rt.timeoutMs : 15000, ...reqSpec, cookieMap: rt.cookieMap });
+  const page = await fetchPage({
+    timeoutMs: rt && rt.timeoutMs ? rt.timeoutMs : 15000,
+    blockPrivate: !!(rt && rt.blockPrivate),
+    ...reqSpec,
+    cookieMap: rt.cookieMap,
+  });
   checkBlocked(page);
   if (reqSpec.bodyJs && rt && rt.allowScripts) {
     try {
@@ -2423,15 +2460,28 @@ async function fetchLegadoToc(site, bookUrl, encodeGbk, opts = {}) {
 
   collectTocPage(tocPage, tocCtx);
   tocPagesFetched = 1;
+  let failedTocPages = 0;
+  let lastTocError = '';
   while (tocQueue.length && tocPagesFetched < MAX_TOC_PAGES) {
     const nextSpec = tocQueue.shift();
     try {
       const nextPage = await fetchPageWithRuntime(nextSpec, rt);
       collectTocPage(nextPage, makeDocCtx(nextPage));
       tocPagesFetched++;
-    } catch { /* ignore failing trailing TOC page */ }
+    } catch (e) {
+      failedTocPages++;
+      lastTocError = (e && e.message) || String(e);
+    }
   }
-  return { meta, chapters, tocUrl: tocPage.url };
+  const incompleteToc = failedTocPages > 0 || tocQueue.length > 0;
+  return {
+    meta,
+    chapters,
+    tocUrl: tocPage.url,
+    incompleteToc,
+    failedTocPages,
+    ...(lastTocError ? { tocError: lastTocError } : {}),
+  };
 }
 
 function cleanChapterParagraphs(rawText, rc, ctx, rt) {
@@ -2549,6 +2599,7 @@ async function pullLegadoBookToTxt(site, { title, author, bookUrl, maxChapters =
   };
   const tocRes = await fetchLegadoToc(site, bookUrl, encodeGbk, shared);
   checkCancelled();
+  const tocVarsSnapshot = new Map(shared.vars);
   const { meta, chapters } = tocRes;
   if (typeof opts.onTocFetched === 'function') {
     try { opts.onTocFetched(tocRes); } catch { /* ignore cache hook error */ }
@@ -2616,6 +2667,7 @@ async function pullLegadoBookToTxt(site, { title, author, bookUrl, maxChapters =
         const nextChapterUrl = target[idx + 1] ? target[idx + 1].url : (chapters[idx + 1] ? chapters[idx + 1].url : '');
         const text = await fetchLegadoChapter(site, ch.url, encodeGbk, {
           ...shared,
+          vars: new Map(tocVarsSnapshot),
           chapter: ch,
           nextChapterUrl,
           isCancelled: opts.isCancelled,
@@ -2666,6 +2718,9 @@ async function pullLegadoBookToTxt(site, { title, author, bookUrl, maxChapters =
     cachedChapters: cachedCount,
     failedChapters: failCount,
     truncated: chapters.length > target.length,
+    incompleteToc: !!tocRes.incompleteToc,
+    failedTocPages: tocRes.failedTocPages || 0,
+    ...(tocRes.tocError ? { tocError: tocRes.tocError } : {}),
     meta,
   };
 }

@@ -46,9 +46,21 @@ function httpError(status, msg, extra) {
   return Object.assign(new Error(msg), { status, ...(extra ? { extra } : {}) });
 }
 
+const SEC_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'SAMEORIGIN',
+  'Referrer-Policy': 'no-referrer',
+};
+
 function sendJson(res, obj, status = 200, extraHeaders = {}) {
   const b = Buffer.from(JSON.stringify(obj));
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Length': b.length, ...extraHeaders });
+  res.writeHead(status, {
+    ...SEC_HEADERS,
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Content-Length': b.length,
+    ...extraHeaders,
+  });
   res.end(b);
 }
 
@@ -130,8 +142,8 @@ function isHttpsReq(req, trustProxy) {
 
 function clientIp(req, trustProxy) {
   if (trustProxy && req && req.headers && req.headers['x-forwarded-for']) {
-    const first = String(req.headers['x-forwarded-for']).split(',')[0].trim();
-    if (first) return first;
+    const parts = String(req.headers['x-forwarded-for']).split(',').map((s) => s.trim()).filter(Boolean);
+    if (parts.length) return parts[parts.length - 1];
   }
   return (req && req.socket && req.socket.remoteAddress) || 'unknown';
 }
@@ -143,7 +155,7 @@ function safePasswordEqual(input, expected) {
 }
 
 function sendBuf(res, buf, type, extra = {}) {
-  res.writeHead(200, { 'Content-Type': type || 'application/octet-stream', 'Content-Length': buf.length, ...extra });
+  res.writeHead(200, { ...SEC_HEADERS, 'Content-Type': type || 'application/octet-stream', 'Content-Length': buf.length, ...extra });
   res.end(buf);
 }
 
@@ -201,6 +213,7 @@ function createApp(opts = {}) {
   const LOGIN_WINDOW_MS = 15 * 60 * 1000;
   const LOGIN_MAX_FAILS = 10;
   const loginAttempts = new Map();
+  const revokedSessions = new Map();
 
   let lib = null;
   let lastScan = null;
@@ -208,8 +221,26 @@ function createApp(opts = {}) {
   const inFlightOnlineChapters = new Map();
   const downloadJobs = new Map();
   const importPreviewCache = new Map();
+  const libraryLocks = new Map();
   const IMPORT_PREVIEW_TTL_MS = 10 * 60 * 1000;
   let allowedHosts = opts.allowedHosts !== undefined ? parseAllowedHosts(opts.allowedHosts) : null;
+
+  function withLibraryLock(root, fn) {
+    const key = path.resolve(String(root || '')).toLowerCase();
+    const prev = libraryLocks.get(key) || Promise.resolve();
+    let release;
+    const next = new Promise((r) => { release = r; });
+    const tail = prev.then(() => next);
+    libraryLocks.set(key, tail);
+    return prev.then(async () => {
+      try {
+        return await fn();
+      } finally {
+        release();
+        if (libraryLocks.get(key) === tail) libraryLocks.delete(key);
+      }
+    });
+  }
 
   function putImportPreview(rawText) {
     const now = Date.now();
@@ -236,27 +267,43 @@ function createApp(opts = {}) {
     return hit.raw;
   }
 
+  function pruneRevokedSessions(now = Date.now()) {
+    if (revokedSessions.size < 200) return;
+    for (const [sid, exp] of revokedSessions.entries()) {
+      if (exp <= now) revokedSessions.delete(sid);
+    }
+    while (revokedSessions.size > 2000) {
+      revokedSessions.delete(revokedSessions.keys().next().value);
+    }
+  }
+
   function signSession() {
     const exp = Date.now() + SESSION_TTL_SEC * 1000;
-    const sig = crypto.createHmac('sha256', sessionKey).update(String(exp)).digest('hex');
-    return `${exp}.${sig}`;
+    const sid = crypto.randomBytes(12).toString('hex');
+    const payload = `${exp}.${sid}`;
+    const sig = crypto.createHmac('sha256', sessionKey).update(payload).digest('hex');
+    return `${payload}.${sig}`;
+  }
+
+  function parseVerifiedSession(token) {
+    if (!authRequired || !token || typeof token !== 'string') return null;
+    const parts = token.split('.');
+    if (parts.length !== 3) return null;
+    const [expStr, sid, sig] = parts;
+    const exp = Number(expStr);
+    if (!Number.isFinite(exp) || exp <= Date.now() || !/^[a-f0-9]{24}$/.test(sid)) return null;
+    if (revokedSessions.has(sid)) return null;
+    const expected = crypto.createHmac('sha256', sessionKey).update(`${expStr}.${sid}`).digest('hex');
+    if (sig.length !== expected.length) return null;
+    try {
+      return crypto.timingSafeEqual(Buffer.from(sig, 'utf8'), Buffer.from(expected, 'utf8')) ? { exp, sid } : null;
+    } catch {
+      return null;
+    }
   }
 
   function verifySession(token) {
-    if (!authRequired || !token || typeof token !== 'string') return false;
-    const dot = token.indexOf('.');
-    if (dot <= 0) return false;
-    const expStr = token.slice(0, dot);
-    const sig = token.slice(dot + 1);
-    const exp = Number(expStr);
-    if (!Number.isFinite(exp) || exp <= Date.now()) return false;
-    const expected = crypto.createHmac('sha256', sessionKey).update(expStr).digest('hex');
-    if (sig.length !== expected.length) return false;
-    try {
-      return crypto.timingSafeEqual(Buffer.from(sig, 'utf8'), Buffer.from(expected, 'utf8'));
-    } catch {
-      return false;
-    }
+    return !!parseVerifiedSession(token);
   }
 
   function isAuthenticated(req) {
@@ -294,13 +341,16 @@ function createApp(opts = {}) {
     // 未编目时按文件记录的进度，编目后（例如 git pull 带来了书目）自动迁移到书籍 ID
     for (const b of lastScan.books) {
       if (b.id && b.file && !prog[b.id] && prog['file:' + b.file]) store.moveProgress(lastScan.libraryId, 'file:' + b.file, b.id);
-      const online = resolveBookOnlineSource(b, lastScan.sites);
+      const prefSid = prog[b.key] && prog[b.key].sourceId ? prog[b.key].sourceId : '';
+      const allOnline = resolveBookOnlineSources(b, lastScan.sites);
+      const online = resolveBookOnlineSource(b, lastScan.sites, prefSid);
       const directDownloads = collectBookDirectDownloads(b);
       b.canReadOnline = !!online;
       if (online) {
         b.onlineSourceId = online.site.id;
         b.onlineSourceName = online.site.name;
         b.onlineBookUrl = online.url;
+        b.onlineSources = allOnline.map((x) => ({ id: x.site.id, name: x.site.name, url: x.url }));
       }
       if (directDownloads.length) b.directDownloads = directDownloads;
     }
@@ -316,6 +366,7 @@ function createApp(opts = {}) {
     if (!key) throw httpError(400, '缺少 key');
     if (key.startsWith('file:')) {
       const rel = normRel(key.slice(5));
+      getLib().resolveInSubdir(rel, 'books', ['.txt', '.epub']);
       return { key, file: rel, format: formatOf(rel), title: path.posix.basename(rel) };
     }
     let b = lastScan && lastScan.books.find((x) => x.key === key);
@@ -326,8 +377,8 @@ function createApp(opts = {}) {
 
   function bookAbs(b) {
     if (!b.file) throw httpError(404, '这本书还没有本地正文');
-    const abs = getLib().resolveRel(b.file);
-    if (!fs.existsSync(abs)) throw httpError(404, '正文文件不存在：' + b.file);
+    const abs = getLib().resolveInSubdir(b.file, 'books', ['.txt', '.epub']);
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) throw httpError(404, '正文文件不存在：' + b.file);
     return abs;
   }
 
@@ -349,7 +400,7 @@ function createApp(opts = {}) {
   };
 
   const scriptOpts = (site) => {
-    const base = { allowScripts: !!store.settings.enableSourceScripts };
+    const base = { allowScripts: !!store.settings.enableSourceScripts, blockPrivate: remoteMode };
     if (!site) {
       return {
         ...base,
@@ -451,9 +502,9 @@ function createApp(opts = {}) {
     }
   }
 
-  function resolveBookOnlineSource(book, sites, preferredSourceId) {
+  function resolveBookOnlineSources(book, sites) {
     const readableSites = (sites || []).filter(isLegadoReadable);
-    if (!readableSites.length || !book || !Array.isArray(book.sources) || !book.sources.length) return null;
+    if (!readableSites.length || !book || !Array.isArray(book.sources) || !book.sources.length) return [];
 
     const matchSiteUrl = (site, srcUrl) => {
       const target = siteOriginHost(srcUrl);
@@ -465,47 +516,55 @@ function createApp(opts = {}) {
       return false;
     };
 
-    if (preferredSourceId) {
-      const prefSite = readableSites.find((st) => st.id === preferredSourceId);
-      if (prefSite) {
-        const src = book.sources.find((s) => /^https?:\/\//i.test(s.url) && s.sourceId === preferredSourceId)
-          || book.sources.find((s) => /^https?:\/\//i.test(s.url) && matchSiteUrl(prefSite, s.url));
-        if (src) return { site: prefSite, url: src.url, source: src };
-      }
-    }
-
     const candidates = [];
+    const seen = new Set();
     for (const s of book.sources) {
       if (!s || !/^https?:\/\//i.test(s.url || '')) continue;
       if (s.sourceId) {
         const exact = readableSites.find((st) => st.id === s.sourceId);
         if (exact) {
-          candidates.push({
-            site: exact,
-            url: s.url,
-            source: s,
-            exactId: true,
-            runnable: !exact.hasScript || !!store.settings.enableSourceScripts,
-          });
+          const dedupKey = `${exact.id}|${s.url}`;
+          if (!seen.has(dedupKey)) {
+            seen.add(dedupKey);
+            candidates.push({
+              site: exact,
+              url: s.url,
+              source: s,
+              exactId: true,
+              runnable: !exact.hasScript || !!store.settings.enableSourceScripts,
+            });
+          }
           continue;
         }
       }
       for (const st of readableSites) {
         if (matchSiteUrl(st, s.url)) {
-          candidates.push({
-            site: st,
-            url: s.url,
-            source: s,
-            exactId: false,
-            runnable: !st.hasScript || !!store.settings.enableSourceScripts,
-          });
+          const dedupKey = `${st.id}|${s.url}`;
+          if (!seen.has(dedupKey)) {
+            seen.add(dedupKey);
+            candidates.push({
+              site: st,
+              url: s.url,
+              source: s,
+              exactId: false,
+              runnable: !st.hasScript || !!store.settings.enableSourceScripts,
+            });
+          }
         }
       }
     }
-    if (!candidates.length) return null;
     candidates.sort((a, b) => ((b.exactId ? 1 : 0) - (a.exactId ? 1 : 0)) || ((b.runnable ? 1 : 0) - (a.runnable ? 1 : 0)));
-    const best = candidates[0];
-    return { site: best.site, url: best.url, source: best.source };
+    return candidates.map(({ site, url, source }) => ({ site, url, source }));
+  }
+
+  function resolveBookOnlineSource(book, sites, preferredSourceId) {
+    const all = resolveBookOnlineSources(book, sites);
+    if (!all.length) return null;
+    if (preferredSourceId) {
+      const hit = all.find((x) => x.site.id === preferredSourceId);
+      if (hit) return hit;
+    }
+    return all[0];
   }
 
   function collectBookDirectDownloads(book) {
@@ -539,8 +598,31 @@ function createApp(opts = {}) {
     fs.rmdirSync(dir);
   }
 
+  function dirStats(dir) {
+    let bytes = 0;
+    let files = 0;
+    if (!fs.existsSync(dir)) return { bytes, files };
+    const walk = (d) => {
+      for (const it of fs.readdirSync(d, { withFileTypes: true })) {
+        const p = path.join(d, it.name);
+        if (it.isDirectory()) walk(p);
+        else {
+          files++;
+          try { bytes += fs.statSync(p).size; } catch { /* ignore */ }
+        }
+      }
+    };
+    try { walk(dir); } catch { /* ignore */ }
+    return { bytes, files };
+  }
+
   function onlineBookCacheDir(bookKey) {
-    return path.join(store.cacheDir, 'online', sanitizeFilename(String(bookKey || 'book')));
+    const raw = String(bookKey || 'book');
+    if (raw.startsWith('file:')) {
+      const libHash = crypto.createHash('sha1').update(String((lib && lib.id) || '')).digest('hex').slice(0, 8);
+      return path.join(store.cacheDir, 'online', `${libHash}-${sanitizeFilename(raw)}`);
+    }
+    return path.join(store.cacheDir, 'online', sanitizeFilename(raw));
   }
 
   function onlineTocPath(bookKey) {
@@ -672,10 +754,13 @@ function createApp(opts = {}) {
 
     if (plan.mode === 'direct') {
       if (onProgress) onProgress({ phase: 'downloading', total: 0, done: 0 });
-      const file = await sources.downloadEbook(plan.dlUrl, plan.dlFmt, plan.headers);
+      const file = await sources.downloadEbook(plan.dlUrl, plan.dlFmt, plan.headers, { blockPrivate: remoteMode });
       ensureActive();
       if (onProgress) onProgress({ phase: 'saving' });
-      curBook = l.importFile(curBook.id, `${curBook.title}${file.ext}`, file.buf, !!curBook.file);
+      curBook = await withLibraryLock(l.root, () => {
+        ensureActive();
+        return l.importFile(curBook.id, `${curBook.title}${file.ext}`, file.buf, !!curBook.file);
+      });
       try { rmDirSafe(onlineBookCacheDir(curBook.id)); } catch {}
       return { book: curBook, chapterStats: null };
     }
@@ -728,13 +813,18 @@ function createApp(opts = {}) {
         cached: pulled.cachedChapters || 0,
         failed: pulled.failedChapters,
         truncated: pulled.truncated,
+        incompleteToc: !!pulled.incompleteToc,
+        failedTocPages: pulled.failedTocPages || 0,
       });
     }
-    const latest = l.getBook(curBook.id) || curBook;
-    curBook = applyMetaPatch(l, latest, pulled.meta);
-    curBook = await ensureBookLocalCover(l, curBook, plan.online.url);
-    curBook = l.importFile(curBook.id, `${curBook.title}.txt`, pulled.buf, !!curBook.file);
-    if (!pulled.truncated && pulled.failedChapters === 0) {
+    curBook = await withLibraryLock(l.root, async () => {
+      ensureActive();
+      const latest = l.getBook(curBook.id) || curBook;
+      let updated = applyMetaPatch(l, latest, pulled.meta);
+      updated = await ensureBookLocalCover(l, updated, plan.online.url);
+      return l.importFile(updated.id, `${updated.title}.txt`, pulled.buf, !!updated.file);
+    });
+    if (!pulled.truncated && !pulled.incompleteToc && pulled.failedChapters === 0) {
       try { rmDirSafe(onlineBookCacheDir(curBook.id)); } catch {}
     }
     return {
@@ -745,6 +835,8 @@ function createApp(opts = {}) {
         cached: pulled.cachedChapters || 0,
         failed: pulled.failedChapters,
         truncated: pulled.truncated,
+        incompleteToc: !!pulled.incompleteToc,
+        failedTocPages: pulled.failedTocPages || 0,
       },
     };
   }
@@ -817,8 +909,18 @@ function createApp(opts = {}) {
       }
       if (!safePasswordEqual(body && body.password, password)) {
         recent.push(now);
+        loginAttempts.delete(ip);
         loginAttempts.set(ip, recent);
-        if (loginAttempts.size > 500) loginAttempts.clear();
+        if (loginAttempts.size > 500) {
+          for (const [k, arr] of loginAttempts.entries()) {
+            const kept = arr.filter((t) => now - t < LOGIN_WINDOW_MS);
+            if (kept.length) loginAttempts.set(k, kept);
+            else loginAttempts.delete(k);
+          }
+          while (loginAttempts.size > 500) {
+            loginAttempts.delete(loginAttempts.keys().next().value);
+          }
+        }
         throw httpError(401, '访问密码错误');
       }
       loginAttempts.delete(ip);
@@ -828,6 +930,11 @@ function createApp(opts = {}) {
     },
 
     'POST /api/auth/logout': ({ req, res }) => {
+      const parsed = parseVerifiedSession(parseCookies(req).nr_session);
+      if (parsed) {
+        revokedSessions.set(parsed.sid, parsed.exp);
+        pruneRevokedSessions();
+      }
       sendJson(res, { ok: true }, 200, { 'Set-Cookie': sessionCookieHeader(req, '', 0) });
       return undefined;
     },
@@ -849,7 +956,7 @@ function createApp(opts = {}) {
       const appInfo = remoteMode ? { supported: false, remoteMode: true } : await updater.getInfo(appRoot, updaterOpts);
       return {
         settings: store.publicSettings(),
-        dataDir: store.dir,
+        dataDir: remoteMode ? '' : store.dir,
         library,
         libraryError,
         hasSample: isLibrary(SAMPLE_DIR),
@@ -858,12 +965,19 @@ function createApp(opts = {}) {
         jobs: listPublicJobs(),
         authRequired,
         remoteMode,
+        warnings: store.corruptWarnings.slice(),
       };
     },
 
-    'GET /api/app/update/info': async () => updater.getInfo(appRoot, { dataDir: store.dir, apiBase: opts.updateApiBase }),
+    'GET /api/app/update/info': async () => {
+      assertDesktopAllowed();
+      return updater.getInfo(appRoot, { dataDir: store.dir, apiBase: opts.updateApiBase });
+    },
 
-    'GET /api/app/update/check': async () => updater.checkUpdate(appRoot, { dataDir: store.dir, apiBase: opts.updateApiBase }),
+    'GET /api/app/update/check': async () => {
+      assertDesktopAllowed();
+      return updater.checkUpdate(appRoot, { dataDir: store.dir, apiBase: opts.updateApiBase });
+    },
 
     'POST /api/app/update/apply': async () => {
       assertDesktopAllowed();
@@ -883,7 +997,14 @@ function createApp(opts = {}) {
     },
 
     'POST /api/settings': ({ body }) => {
-      store.saveSettings(body || {});
+      const patch = body && typeof body === 'object' ? { ...body } : {};
+      if (remoteMode) delete patch.libraryPath;
+      const prevPath = store.settings.libraryPath;
+      store.saveSettings(patch);
+      if ('libraryPath' in patch && store.settings.libraryPath !== prevPath) {
+        lib = null;
+        lastScan = null;
+      }
       return { settings: store.publicSettings() };
     },
 
@@ -897,14 +1018,31 @@ function createApp(opts = {}) {
         ...(b.aiWebSearch !== undefined ? { aiWebSearch: b.aiWebSearch } : {}),
         ...(b.aiTemperature !== undefined ? { aiTemperature: b.aiTemperature } : {}),
       };
+      const storedCfg = ai.normalizeAiConfig(store.settings);
+      const effCfg = ai.normalizeAiConfig(eff);
+      const sameOrigin = (a, c) => {
+        try { return new URL(a).origin === new URL(c).origin; } catch { return false; }
+      };
+      const allowStoredKey = sameOrigin(effCfg.baseUrl, storedCfg.baseUrl);
       if (b.aiClearApiKey === true) eff.aiApiKey = '';
       else if (str(b.aiApiKey)) eff.aiApiKey = str(b.aiApiKey);
+      else if (!allowStoredKey) {
+        eff.aiApiKey = '';
+        if (store.settings.aiApiKey) {
+          let isLocal = false;
+          try {
+            const h = new URL(effCfg.baseUrl).hostname.toLowerCase();
+            isLocal = h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]';
+          } catch { /* let validateAiConfig report bad URL */ }
+          if (!isLocal) throw httpError(400, '切换 AI 接口地址或服务商时，为保护密钥安全，请重新填写 API Key');
+        }
+      }
       return ai.testAiConnection(eff, { fetchImpl: opts.aiFetch });
     },
 
     'POST /api/library/connect': async ({ body }) => {
-      const url = git.validateRemoteUrl(body && body.url);
-      const res = await git.cloneRemote(url, store.librariesDir);
+      const url = git.validateRemoteUrl(body && body.url, { remoteMode });
+      const res = await git.cloneRemote(url, store.librariesDir, { remoteMode });
       let note = res.cloned ? '已从远端仓库克隆并打开书库' : '已连接到本地同步副本';
       if (!isLibrary(res.dir)) {
         initLibrary(res.dir, str(body && body.name) || res.name);
@@ -930,7 +1068,7 @@ function createApp(opts = {}) {
       initLibrary(dir, name);
       await git.ensureRepo(dir);
       let boundUrl = '';
-      if (remoteUrl) boundUrl = await git.bindRemote(dir, remoteUrl);
+      if (remoteUrl) boundUrl = await git.bindRemote(dir, remoteUrl, { remoteMode });
       lib = new Library(dir);
       store.saveSettings({ libraryPath: dir, ...(boundUrl ? { remoteUrl: boundUrl } : {}) });
       return { settings: store.publicSettings(), library: await scanPayload() };
@@ -945,24 +1083,52 @@ function createApp(opts = {}) {
 
     'POST /api/library/bind-remote': async ({ body }) => {
       const root = getLib().root;
-      const url = await git.bindRemote(root, body && body.url);
+      const url = await withLibraryLock(root, () => git.bindRemote(root, body && body.url, { remoteMode }));
       store.saveSettings({ remoteUrl: url });
       return { settings: store.publicSettings(), library: await scanPayload(), url };
     },
 
     'POST /api/library/sync/pull': async () => {
       const root = getLib().root;
-      const res = await git.pull(root);
+      const res = await withLibraryLock(root, () => git.pull(root));
       return { library: await scanPayload(), note: res.note };
     },
 
     'POST /api/library/sync/push': async ({ body }) => {
       const root = getLib().root;
-      const res = await git.push(root, body && body.message);
+      const res = await withLibraryLock(root, () => git.push(root, body && body.message));
       return { library: await scanPayload(), note: res.note, committed: res.committed };
     },
 
+    'POST /api/library/sync/resolve': async ({ body }) => {
+      const root = getLib().root;
+      const strategy = str(body && body.strategy) === 'ours' ? 'ours' : 'theirs';
+      const res = await withLibraryLock(root, () => git.resolveConflict(root, strategy));
+      return { library: await scanPayload(), note: res.note, backupBranch: res.backupBranch || '' };
+    },
+
+    'GET /api/cache/info': () => {
+      const online = dirStats(path.join(store.cacheDir, 'online'));
+      const txtIdx = dirStats(path.join(store.cacheDir, 'txt-index'));
+      return {
+        bytes: online.bytes + txtIdx.bytes,
+        files: online.files + txtIdx.files,
+        onlineBytes: online.bytes,
+        txtIndexBytes: txtIdx.bytes,
+      };
+    },
+
+    'POST /api/cache/clear': () => {
+      const before = dirStats(store.cacheDir);
+      for (const sub of ['online', 'txt-index']) {
+        try { rmDirSafe(path.join(store.cacheDir, sub)); } catch { /* ignore */ }
+      }
+      epubCache.clear();
+      return { cleared: true, freedBytes: before.bytes, freedFiles: before.files };
+    },
+
     'POST /api/library/open': async ({ body }) => {
+      assertDesktopAllowed();
       const raw = str(body && body.path).replace(/^"|"$/g, '');
       if (!raw) throw httpError(400, '请输入书库路径');
       const p = path.resolve(raw);
@@ -1011,8 +1177,15 @@ function createApp(opts = {}) {
         const t = txt.loadTxt(abs, store.cacheDir);
         return { key: b.key, title: b.title, format: 'txt', encoding: t.encoding, units: t.units.map((u) => ({ title: u.title })), toc: t.toc, progress };
       }
-      const online = resolveBookOnlineSource(b, getLib().listSites());
+      const sites = getLib().listSites();
+      const reqSourceId = str(q.get('sourceId'));
+      const prefSid = reqSourceId || (progress && progress.sourceId) || '';
+      const allOnline = resolveBookOnlineSources(b, sites);
+      const online = resolveBookOnlineSource(b, sites, prefSid);
       if (!online) throw httpError(404, '这本书还没有本地正文，也未绑定可在线阅读的书源');
+      if (reqSourceId && online.site.id === reqSourceId) {
+        store.setPreferredSource(libId, b.key, online.site.id);
+      }
       const tocData = await loadOnlineToc(b, online, q.get('refresh') === '1');
       const { readable, toc } = buildOnlineTocView(tocData.chapters);
       return {
@@ -1022,16 +1195,20 @@ function createApp(opts = {}) {
         sourceId: online.site.id,
         sourceName: online.site.name,
         bookUrl: online.url,
+        onlineSources: allOnline.map((x) => ({ id: x.site.id, name: x.site.name, url: x.url })),
         units: readable.map((c) => ({ title: c.title })),
         toc,
         cachedIndices: listOnlineCachedIndices(b.id || b.key, readable, online),
-        progress,
+        progress: store.getProgress(libId)[b.key] || null,
       };
     },
 
     'GET /api/book/online-chapter': async ({ q }) => {
       const b = findBook(q.get('key'));
-      const online = resolveBookOnlineSource(b, getLib().listSites());
+      const libId = getLib().id;
+      const progress = store.getProgress(libId)[b.key] || null;
+      const prefSid = str(q.get('sourceId')) || (progress && progress.sourceId) || '';
+      const online = resolveBookOnlineSource(b, getLib().listSites(), prefSid);
       if (!online) throw httpError(404, '未找到该书对应的在线书源');
       const tocData = await loadOnlineToc(b, online, false);
       const readable = (tocData.chapters || []).filter((c) => c && !c.isVolume && !c.isVip && !c.isPay && c.url);
@@ -1078,6 +1255,8 @@ function createApp(opts = {}) {
         cached: 0,
         failed: 0,
         truncated: false,
+        incompleteToc: false,
+        failedTocPages: 0,
         currentTitle: '',
         exportAfter: !!(body && body.exportAfter),
         error: '',
@@ -1104,6 +1283,8 @@ function createApp(opts = {}) {
               if (p.cached !== undefined) job.cached = p.cached;
               if (p.failed !== undefined) job.failed = p.failed;
               if (p.truncated !== undefined) job.truncated = !!p.truncated;
+              if (p.incompleteToc !== undefined) job.incompleteToc = !!p.incompleteToc;
+              if (p.failedTocPages !== undefined) job.failedTocPages = Number(p.failedTocPages) || 0;
               if (p.currentTitle !== undefined) job.currentTitle = p.currentTitle;
             },
           });
@@ -1118,6 +1299,8 @@ function createApp(opts = {}) {
             job.cached = result.chapterStats.cached || 0;
             job.failed = result.chapterStats.failed;
             job.truncated = !!result.chapterStats.truncated;
+            job.incompleteToc = !!result.chapterStats.incompleteToc;
+            job.failedTocPages = Number(result.chapterStats.failedTocPages) || 0;
           } else {
             job.total = 1;
             job.done = 1;
@@ -1176,6 +1359,7 @@ function createApp(opts = {}) {
       const asciiFallback = ext === '.epub' ? 'book.epub' : 'book.txt';
       const mime = ext === '.epub' ? 'application/epub+zip' : 'text/plain; charset=utf-8';
       sendBuf(res, fs.readFileSync(abs), mime, {
+        'Cache-Control': 'private, no-store',
         'Content-Disposition': `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
       });
       return undefined;
@@ -1194,7 +1378,16 @@ function createApp(opts = {}) {
       const p = q.get('p') || '';
       const data = e.zip.read(p);
       if (!data) throw httpError(404, 'EPUB 内找不到资源：' + p);
-      sendBuf(res, data, MIME[path.extname(p).toLowerCase()] || 'application/octet-stream', { 'Cache-Control': 'max-age=300' });
+      const ext = path.extname(p).toLowerCase();
+      const activeTextExts = new Set(['.html', '.htm', '.xhtml', '.xml', '.ncx', '.opf', '.js', '.mjs']);
+      const mime = activeTextExts.has(ext)
+        ? 'text/plain; charset=utf-8'
+        : (MIME[ext] || 'application/octet-stream');
+      sendBuf(res, data, mime, {
+        'Cache-Control': 'private, max-age=300',
+        'Content-Security-Policy': "default-src 'none'; sandbox",
+        'X-Content-Type-Options': 'nosniff',
+      });
       return undefined;
     },
 
@@ -1219,18 +1412,15 @@ function createApp(opts = {}) {
       const id = str(q.get('id'));
       const b = id ? (l.getBook(id) || findBook(id)) : findBook(q.get('key'));
       if (!b || !b.cover) throw httpError(404, '这本书还没有保存本地封面');
-      const abs = l.resolveRel(b.cover);
-      const coversDir = path.resolve(l.root, 'covers');
-      const prefix = coversDir.endsWith(path.sep) ? coversDir : coversDir + path.sep;
-      const cmp = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
-      if (!cmp(abs).startsWith(cmp(prefix)) || !fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+      const abs = l.resolveInSubdir(b.cover, 'covers', ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.avif', '.bmp']);
+      if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
         throw httpError(404, '本地封面文件不存在：' + b.cover);
       }
       const buf = fs.readFileSync(abs);
       const ext = path.extname(abs).toLowerCase();
       const mime = sources.detectRasterMime(buf, MIME[ext]) || MIME[ext] || 'application/octet-stream';
       sendBuf(res, buf, mime, {
-        'Cache-Control': 'public, max-age=86400',
+        'Cache-Control': authRequired ? 'private, max-age=86400' : 'public, max-age=86400',
         'X-Content-Type-Options': 'nosniff',
         'Content-Security-Policy': "default-src 'none'",
       });
@@ -1254,7 +1444,7 @@ function createApp(opts = {}) {
       const id = str(body && body.id);
       const key = str(body && body.key);
       if (!id && !key) throw httpError(400, '缺少书籍 id 或 key');
-      const res = l.deleteBook({ id, key });
+      const res = await withLibraryLock(l.root, () => l.deleteBook({ id, key }));
       if (res.id) {
         for (const j of downloadJobs.values()) {
           if (j.bookId === res.id && j.status === 'running') {
@@ -1279,18 +1469,58 @@ function createApp(opts = {}) {
       };
     },
 
+    'POST /api/book/clear-asset': async ({ body }) => {
+      const l = getLib();
+      const id = str(body && body.id);
+      const kind = str(body && body.kind);
+      if (!id) throw httpError(400, '缺少书籍 id');
+      const res = await withLibraryLock(l.root, () => l.clearBookAsset(id, kind));
+      if (res.absRemoved) epubCache.delete(res.absRemoved);
+      const library = await scanPayload();
+      const enriched = library.books.find((x) => x.id === id) || res.book;
+      return { book: enriched, removed: res.removed, library };
+    },
+
+    'POST /api/book/link-uncataloged': async ({ body }) => {
+      const l = getLib();
+      const targetId = str(body && body.targetId);
+      const file = str(body && body.file);
+      if (!targetId || !file) throw httpError(400, '缺少目标书目或文件路径');
+      const book = await withLibraryLock(l.root, () => l.linkUncatalogedFile(targetId, file));
+      const fromKey = 'file:' + normRel(file);
+      const prog = store.getProgress(l.id);
+      if (!prog[book.id] && prog[fromKey]) store.moveProgress(l.id, fromKey, book.id);
+      else store.deleteProgress(l.id, fromKey);
+      const library = await scanPayload();
+      const enriched = library.books.find((x) => x.id === book.id) || book;
+      return { book: enriched, library };
+    },
+
+    'POST /api/progress/reset': async ({ body }) => {
+      const l = getLib();
+      const key = str(body && body.key);
+      const id = str(body && body.id);
+      const file = str(body && body.file);
+      const keys = [key, id, file ? 'file:' + normRel(file) : ''].filter(Boolean);
+      if (!keys.length) throw httpError(400, '缺少书籍 key');
+      store.deleteProgress(l.id, keys);
+      return { ok: true, library: await scanPayload() };
+    },
+
     'POST /api/book/import': async ({ q, req }) => {
+      const l = getLib();
       const id = q.get('id');
       const name = decodeURIComponent(req.headers['x-filename'] || '');
       const buf = await readBody(req, 512 * 1024 * 1024);
-      const book = getLib().importFile(id, name, buf, q.get('replace') === '1');
+      const book = await withLibraryLock(l.root, () => l.importFile(id, name, buf, q.get('replace') === '1'));
       return { book, library: await scanPayload() };
     },
 
     'POST /api/book/quick-import': async ({ q, req }) => {
+      const l = getLib();
       const filename = q.get('filename') || decodeURIComponent(req.headers['x-filename'] || '');
       const buf = await readBody(req, 512 * 1024 * 1024);
-      const res = getLib().importStandaloneBook({
+      const res = await withLibraryLock(l.root, () => l.importStandaloneBook({
         filename,
         buf,
         title: q.get('title') || '',
@@ -1298,7 +1528,7 @@ function createApp(opts = {}) {
         tags: q.get('tags') || '',
         status: q.get('status') || '',
         onDuplicate: q.get('onDuplicate') || 'replace',
-      });
+      }));
       return { ...res, library: await scanPayload() };
     },
 
@@ -1347,9 +1577,14 @@ function createApp(opts = {}) {
       };
     },
 
-    'POST /api/sites/presets': async () => {
-      const res = getLib().importPresetSites();
-      return { added: res.added, upgraded: res.upgraded, library: await scanPayload() };
+    'GET /api/sites/export': ({ res }) => {
+      const sites = getLib().listSites();
+      const buf = Buffer.from(JSON.stringify(sites, null, 2) + '\n', 'utf8');
+      sendBuf(res, buf, 'application/json; charset=utf-8', {
+        'Cache-Control': 'private, no-store',
+        'Content-Disposition': 'attachment; filename="novelreader-sites.json"',
+      });
+      return undefined;
     },
 
     'POST /api/sites/import-preview': async ({ body }) => {
@@ -1361,9 +1596,9 @@ function createApp(opts = {}) {
       }
       if (url) {
         try {
-          rawJson = await sources.fetchJsonText(url);
+          rawJson = await sources.fetchJsonText(url, { blockPrivate: remoteMode });
         } catch (e) {
-          throw httpError(502, e.message);
+          throw httpError((e && e.status) || 502, e.message);
         }
       }
       if (rawJson === undefined || rawJson === null || (typeof rawJson === 'string' && !rawJson.trim())) {
@@ -1400,9 +1635,9 @@ function createApp(opts = {}) {
       }
       if (url) {
         try {
-          rawJson = await sources.fetchJsonText(url);
+          rawJson = await sources.fetchJsonText(url, { blockPrivate: remoteMode });
         } catch (e) {
-          throw httpError(502, e.message);
+          throw httpError((e && e.status) || 502, e.message);
         }
       }
       let res;
@@ -1437,10 +1672,11 @@ function createApp(opts = {}) {
       const st = sk ? store.getSourceState(sk) : { variable: '', loginInfo: {}, loginHeader: '', cookies: {} };
       const loginUi = sources.parseLegadoLoginUi(site, scriptOpts(site));
       const pwdNames = new Set(loginUi.filter((c) => c.type === 'password').map((c) => c.name));
+      const SENSITIVE_KEY_RE = /pass|pwd|secret|token|cookie|auth|key|密码|口令|密钥|令牌/i;
       const maskedLoginInfo = {};
       const savedPasswords = [];
       for (const [k, v] of Object.entries(st.loginInfo || {})) {
-        if (pwdNames.has(k)) {
+        if (pwdNames.has(k) || SENSITIVE_KEY_RE.test(k)) {
           if (v !== undefined && v !== null && String(v) !== '') savedPasswords.push(k);
         } else {
           maskedLoginInfo[k] = v;
@@ -1478,9 +1714,10 @@ function createApp(opts = {}) {
         const cur = store.getSourceState(sk);
         const loginUi = sources.parseLegadoLoginUi(site, scriptOpts(site));
         const pwdNames = new Set(loginUi.filter((c) => c.type === 'password').map((c) => c.name));
+        const SENSITIVE_KEY_RE = /pass|pwd|secret|token|cookie|auth|key|密码|口令|密钥|令牌/i;
         const nextInfo = { ...(cur.loginInfo || {}) };
         for (const [k, v] of Object.entries(body.loginInfo)) {
-          if (pwdNames.has(k) && (v === '' || v === null || v === undefined)) continue;
+          if ((pwdNames.has(k) || SENSITIVE_KEY_RE.test(k)) && (v === '' || v === null || v === undefined)) continue;
           if (v === '' || v === null || v === undefined) delete nextInfo[k];
           else nextInfo[k] = String(v);
         }
@@ -1499,20 +1736,10 @@ function createApp(opts = {}) {
     'GET /api/cover': async ({ q, res }) => {
       const url = str(q.get('url'));
       const ref = str(q.get('ref'));
-      const bookId = str(q.get('bookId'));
       if (!url) throw httpError(400, '缺少封面链接');
       const img = await sources.fetchCoverImage(url, ref);
-      if (bookId) {
-        try {
-          const l = getLib();
-          const bk = l.getBook(bookId);
-          if (bk && (!bk.cover || !fs.existsSync(l.resolveRel(bk.cover)))) {
-            l.saveCover(bookId, img.buf, img.mime);
-          }
-        } catch { /* ignore best-effort cover backfill */ }
-      }
       sendBuf(res, img.buf, img.mime, {
-        'Cache-Control': 'public, max-age=86400',
+        'Cache-Control': authRequired ? 'private, max-age=86400' : 'public, max-age=86400',
         'X-Content-Type-Options': 'nosniff',
         'Content-Security-Policy': "default-src 'none'",
       });
@@ -1687,7 +1914,7 @@ function createApp(opts = {}) {
       let chapterStats = null;
       if (downloadUrl) {
         const headers = (site && site.rule && site.rule.headers && typeof site.rule.headers === 'object') ? site.rule.headers : {};
-        const file = await sources.downloadEbook(downloadUrl, downloadFormat, headers);
+        const file = await sources.downloadEbook(downloadUrl, downloadFormat, headers, { blockPrivate: remoteMode });
         book = l.importFile(book.id, `${book.title}${file.ext}`, file.buf, !!book.file);
         downloaded = true;
       } else if (body.pullChapters && url && sourceId) {
@@ -1760,13 +1987,17 @@ function createApp(opts = {}) {
             ? { text: line.replace(/^[?？]\s*/, ''), certainty: '模糊' }
             : { text: line, certainty: '确定' }
         ));
-        rec = l.saveFinding({
+        rec = {
           title,
           genre: str(body && body.genre),
-          platformHints: body && body.platformHints,
+          platformHints: toList(body && body.platformHints),
           clues,
+          evidenceRequired: [],
+          excluded: [],
+          candidates: [],
+          aiReplies: [],
           notes: str(body && body.notes),
-        });
+        };
       }
       const extraNote = str(body && body.extraNote);
       const prompt = finder.buildPrompt(rec, {
@@ -1804,6 +2035,14 @@ function createApp(opts = {}) {
       };
     },
 
+    'POST /api/find/delete': async ({ body }) => {
+      const l = getLib();
+      const id = str(body && body.id);
+      if (!id) throw httpError(400, '缺少待找记录 id');
+      const res = l.deleteFinding(id);
+      return { deleted: true, ...res, library: await scanPayload() };
+    },
+
     'POST /api/find/candidate': async ({ body }) => {
       const l = getLib();
       const rec = l.getFinding(body.id);
@@ -1827,33 +2066,89 @@ function createApp(opts = {}) {
       return { record: l.saveFinding(rec), library: await scanPayload() };
     },
 
+    'POST /api/find/unreject': async ({ body }) => {
+      const l = getLib();
+      const rec = l.getFinding(body.id);
+      const c = rec.candidates.find((x) => x.id === body.candidateId);
+      if (!c) throw httpError(404, '候选不存在');
+      c.status = '待核实';
+      delete c.rejectReason;
+      const norm = (s) => str(s).replace(/\s+/g, '').toLowerCase();
+      rec.excluded = (rec.excluded || []).filter((e) => !(norm(e.title) === norm(c.title) && (!e.author || !c.author || norm(e.author) === norm(c.author))));
+      return { record: l.saveFinding(rec), library: await scanPayload() };
+    },
+
+    'POST /api/find/delete-reply': async ({ body }) => {
+      const l = getLib();
+      const rec = l.getFinding(body.id);
+      const idx = Number(body && body.index);
+      if (!Number.isInteger(idx) || idx < 0 || idx >= (rec.aiReplies || []).length) {
+        throw httpError(404, '指定的 AI 回复不存在');
+      }
+      rec.aiReplies.splice(idx, 1);
+      return { record: l.saveFinding(rec), library: await scanPayload() };
+    },
+
     'POST /api/find/confirm': async ({ body }) => {
       const l = getLib();
       if (body.verified !== true) throw httpError(400, '请先亲自核对原站和章节证据，再确认');
       const rec = l.getFinding(body.id);
       const c = rec.candidates.find((x) => x.id === body.candidateId);
       if (!c) throw httpError(404, '候选不存在');
+      if (c.status === '已确认' && rec.resolvedBookId) {
+        const existingResolved = l.getBook(rec.resolvedBookId);
+        if (existingResolved) return { record: rec, book: existingResolved, merged: true, library: await scanPayload() };
+      }
       const evidence = c.evidence.map((e) => [e.clue, e.chapter, e.detail, e.url].filter(Boolean).join('｜')).join('\n');
-      const book = l.saveBook({
-        title: c.title,
-        author: c.author,
-        tags: [rec.genre].filter(Boolean),
-        sources: c.sources,
-        foundVia: rec.recordPath,
-        notes: evidence ? `找书证据（已人工核对）：\n${evidence}` : '',
-      });
+      const normKey = (t, a) => `${str(t)}|${str(a)}`.replace(/\s+/g, '').toLowerCase();
+      const scan = l.scan();
+      const existing = scan.books.find((b) => b.id && (
+        normKey(b.title, b.author) === normKey(c.title, c.author)
+        || ((!b.author || !c.author) && str(b.title).replace(/\s+/g, '').toLowerCase() === str(c.title).replace(/\s+/g, '').toLowerCase())
+      ));
+      let book;
+      if (existing) {
+        const mergedNotes = [existing.notes, evidence ? `找书证据（已人工核对）：\n${evidence}` : ''].filter(Boolean).join('\n\n');
+        book = l.saveBook({
+          id: existing.id,
+          author: existing.author || c.author,
+          tags: [...new Set([...(existing.tags || []), ...[rec.genre].filter(Boolean)])],
+          sources: [...(existing.sources || []), ...(c.sources || [])],
+          foundVia: existing.foundVia || rec.recordPath,
+          notes: mergedNotes,
+        });
+      } else {
+        book = l.saveBook({
+          title: c.title,
+          author: c.author,
+          tags: [rec.genre].filter(Boolean),
+          sources: c.sources,
+          foundVia: rec.recordPath,
+          notes: evidence ? `找书证据（已人工核对）：\n${evidence}` : '',
+        });
+      }
       c.status = '已确认';
       rec.status = '已确认';
       rec.resolvedBookId = book.id;
-      return { record: l.saveFinding(rec), book, library: await scanPayload() };
+      return { record: l.saveFinding(rec), book, merged: !!existing, library: await scanPayload() };
     },
   };
 
   async function handler(req, res) {
     try {
       const host = req.headers.host || '';
-      if (!isHostAllowed(host, allowedHosts)) throw httpError(403, 'Forbidden host');
-      const u = new URL(req.url, 'http://localhost');
+      let u;
+      try {
+        u = new URL(req.url, 'http://localhost');
+      } catch {
+        throw httpError(400, '无效请求路径');
+      }
+      const remoteAddr = String((req.socket && req.socket.remoteAddress) || '').replace(/^::ffff:/, '');
+      const isLoopbackHealthPing = req.method === 'GET'
+        && u.pathname === '/api/ping'
+        && isLoopbackHost(splitHostPort(host).name)
+        && isLoopbackHost(remoteAddr);
+      if (!isLoopbackHealthPing && !isHostAllowed(host, allowedHosts)) throw httpError(403, 'Forbidden host');
       if (u.pathname.startsWith('/api/')) {
         const fn = routes[`${req.method} ${u.pathname}`];
         if (!fn) throw httpError(404, '未知接口');
@@ -1871,10 +2166,19 @@ function createApp(opts = {}) {
         if (out !== undefined) sendJson(res, out);
         return;
       }
-      let rel = decodeURIComponent(u.pathname);
+      let rel;
+      try {
+        rel = decodeURIComponent(u.pathname);
+      } catch {
+        throw httpError(400, '无效文件路径');
+      }
       if (rel === '/') rel = '/index.html';
-      const abs = path.join(PUBLIC_DIR, path.normalize(rel));
-      if (!abs.startsWith(PUBLIC_DIR) || !fs.existsSync(abs) || fs.statSync(abs).isDirectory()) throw httpError(404, 'Not found');
+      const abs = path.resolve(PUBLIC_DIR, '.' + path.posix.normalize('/' + rel.replace(/\\/g, '/')));
+      const pubPrefix = PUBLIC_DIR.endsWith(path.sep) ? PUBLIC_DIR : PUBLIC_DIR + path.sep;
+      const inPublic = process.platform === 'win32'
+        ? abs.toLowerCase().startsWith(pubPrefix.toLowerCase())
+        : abs.startsWith(pubPrefix);
+      if (!inPublic || !fs.existsSync(abs) || fs.statSync(abs).isDirectory()) throw httpError(404, 'Not found');
       sendBuf(res, fs.readFileSync(abs), MIME[path.extname(abs)] || 'application/octet-stream', { 'Cache-Control': 'no-cache' });
     } catch (e) {
       const status = e.status || 500;

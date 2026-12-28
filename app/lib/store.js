@@ -28,8 +28,15 @@ const DEFAULTS = {
 };
 
 function defaultDataDir() {
-  const base = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-  return path.join(base, 'NovelReader');
+  if (process.platform === 'win32') {
+    const base = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+    return path.join(base, 'NovelReader');
+  }
+  if (process.platform === 'darwin') {
+    return path.join(os.homedir(), 'Library', 'Application Support', 'NovelReader');
+  }
+  const xdg = process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share');
+  return path.join(xdg, 'NovelReader');
 }
 
 const clamp = (v, lo, hi, d) => {
@@ -47,9 +54,16 @@ class Store {
     this.settingsFile = path.join(this.dir, 'settings.json');
     this.progressFile = path.join(this.dir, 'progress.json');
     this.sourceStateFile = path.join(this.dir, 'source-state.json');
-    this.settings = { ...DEFAULTS, ...readJson(this.settingsFile, {}) };
-    this.progress = readJson(this.progressFile, {});
-    this.sourceState = readJson(this.sourceStateFile, {});
+    this.corruptWarnings = [];
+    const loadSafe = (file, label) => readJson(file, {}, {
+      backupCorrupt: true,
+      onCorrupt: (backup) => {
+        this.corruptWarnings.push(`${label} 文件损坏，已自动备份到 ${path.basename(backup)} 并重置为默认值`);
+      },
+    });
+    this.settings = { ...DEFAULTS, ...loadSafe(this.settingsFile, '本机设置 (settings.json)') };
+    this.progress = loadSafe(this.progressFile, '阅读进度 (progress.json)');
+    this.sourceState = loadSafe(this.sourceStateFile, '书源状态 (source-state.json)');
   }
 
   saveSettings(patch) {
@@ -84,7 +98,7 @@ class Store {
     }
     if ('aiWebSearch' in patch) s.aiWebSearch = !!patch.aiWebSearch;
     if ('aiTemperature' in patch) s.aiTemperature = clamp(patch.aiTemperature, 0, 1.5, DEFAULTS.aiTemperature);
-    writeJson(this.settingsFile, s);
+    writeJson(this.settingsFile, s, { mode: 0o600 });
     return s;
   }
 
@@ -104,14 +118,37 @@ class Store {
 
   setProgress(libId, key, p) {
     const lib = (this.progress[libId] = this.progress[libId] || {});
+    const prev = lib[key] || {};
+    const nextSourceId = p.sourceId !== undefined ? (String(p.sourceId || '').trim() || undefined) : prev.sourceId;
     lib[key] = {
       unit: Math.max(0, Math.floor(Number(p.unit) || 0)),
       ratio: clamp(p.ratio, 0, 1, 0),
       title: String(p.title || '').slice(0, 200),
       percent: clamp(p.percent, 0, 100, 0),
       file: p.file ? String(p.file) : undefined,
+      ...(nextSourceId ? { sourceId: nextSourceId } : {}),
       updatedAt: nowIso(),
     };
+    writeJson(this.progressFile, this.progress);
+    return lib[key];
+  }
+
+  setPreferredSource(libId, key, sourceId) {
+    const lib = (this.progress[libId] = this.progress[libId] || {});
+    const prev = lib[key];
+    const sid = String(sourceId || '').trim();
+    if (!sid) {
+      if (prev && prev.sourceId) {
+        delete prev.sourceId;
+        writeJson(this.progressFile, this.progress);
+      }
+      return prev || null;
+    }
+    if (prev) {
+      prev.sourceId = sid;
+    } else {
+      lib[key] = { unit: 0, ratio: 0, title: '', percent: 0, sourceId: sid, updatedAt: nowIso() };
+    }
     writeJson(this.progressFile, this.progress);
     return lib[key];
   }
@@ -184,7 +221,7 @@ class Store {
     } else {
       this.sourceState[k] = { ...cur, updatedAt: nowIso() };
     }
-    writeJson(this.sourceStateFile, this.sourceState);
+    writeJson(this.sourceStateFile, this.sourceState, { mode: 0o600 });
     return cur;
   }
 
@@ -192,7 +229,7 @@ class Store {
     const k = String(key || '').trim();
     if (!k || !Object.prototype.hasOwnProperty.call(this.sourceState, k)) return false;
     delete this.sourceState[k];
-    writeJson(this.sourceStateFile, this.sourceState);
+    writeJson(this.sourceStateFile, this.sourceState, { mode: 0o600 });
     return true;
   }
 }

@@ -25,7 +25,6 @@ const FIND_ORDER = ['id', 'title', 'status', 'genre', 'platformHints', 'clues', 
 const SITE_ORDER = ['id', 'name', 'kind', 'group', 'driver', 'hasScript', 'homeUrl', 'feedUrl', 'searchUrl', 'rule', 'note'];
 const SITE_KINDS = ['正版原站', '资源站', '电子书库', '书评社区'];
 const SITE_DRIVERS = ['link', 'opds', 'json', 'html', 'legado'];
-const PRESET_SITES = [];
 const HAS_ERR_COMMENT_RE = /\/\/\s*Error:|"error:|\berror\s*:\s*org\.mozilla/i;
 
 function siteUrlKey(s) {
@@ -272,9 +271,45 @@ class Library {
   }
 
   resolveRel(rel) {
-    const abs = path.resolve(this.root, normRel(rel));
+    const raw = String(rel || '');
+    if (raw.includes('\0')) throw Object.assign(new Error('无效路径'), { status: 400 });
+    const abs = path.resolve(this.root, normRel(raw));
+    const cmp = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
     const base = this.root.endsWith(path.sep) ? this.root : this.root + path.sep;
-    if (!abs.startsWith(base)) throw Object.assign(new Error('路径超出书库范围：' + rel), { status: 400 });
+    if (!cmp(abs).startsWith(cmp(base))) throw Object.assign(new Error('路径超出书库范围：' + rel), { status: 400 });
+    if (fs.existsSync(this.root)) {
+      const rootReal = fs.realpathSync(this.root);
+      const rootRealBase = rootReal.endsWith(path.sep) ? rootReal : rootReal + path.sep;
+      let cur = abs;
+      while (!fs.existsSync(cur)) {
+        const parent = path.dirname(cur);
+        if (parent === cur) break;
+        cur = parent;
+      }
+      if (fs.existsSync(cur)) {
+        const realCur = fs.realpathSync(cur);
+        if (cmp(realCur) !== cmp(rootReal) && !cmp(realCur).startsWith(cmp(rootRealBase))) {
+          throw Object.assign(new Error('路径符号链接超出书库范围：' + rel), { status: 400 });
+        }
+      }
+    }
+    return abs;
+  }
+
+  resolveInSubdir(rel, subDir, exts = null) {
+    const abs = this.resolveRel(rel);
+    const sub = path.resolve(this.root, subDir);
+    const prefix = sub.endsWith(path.sep) ? sub : sub + path.sep;
+    const cmp = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+    if (!cmp(abs).startsWith(cmp(prefix))) {
+      throw Object.assign(new Error(`路径必须位于 ${subDir}/ 目录下：${rel}`), { status: 400 });
+    }
+    if (Array.isArray(exts) && exts.length) {
+      const ext = path.extname(abs).toLowerCase();
+      if (!exts.includes(ext)) {
+        throw Object.assign(new Error(`不支持的文件类型（仅允许 ${exts.join(' / ')}）：${rel}`), { status: 400 });
+      }
+    }
     return abs;
   }
 
@@ -309,6 +344,7 @@ class Library {
   }
 
   scan() {
+    this.meta = readJson(path.join(this.root, 'library.json'), this.meta || {});
     const errors = [];
     const seen = new Map();
     const books = [];
@@ -364,9 +400,13 @@ class Library {
   saveBook(input) {
     const index = this._catalogIndex();
     let id = str(input.id);
+    if (id && !/^[a-zA-Z0-9_-]{1,80}$/.test(id)) {
+      throw Object.assign(new Error('无效的书目 id（仅允许字母、数字、下划线与连字符）'), { status: 400 });
+    }
     const hit = id ? index.get(id) : null;
     if (!id) do { id = genId('bk'); } while (index.has(id));
     const rel = hit ? hit.rel : `catalog/${id}.json`;
+    const targetAbs = this.resolveInSubdir(rel, 'catalog', ['.json']);
     const prev = hit ? hit.data : {};
     const title = str(input.title ?? prev.title);
     if (!title) throw Object.assign(new Error('书名不能为空'), { status: 400 });
@@ -409,9 +449,9 @@ class Library {
       updatedAt: today(),
     };
     for (const k of ['key', 'catalogPath', 'fileExists', 'coverExists', 'format', 'uncataloged', 'fromKey', 'canReadOnline', 'onlineSourceId', 'onlineSourceName', 'onlineBookUrl', 'directDownloads']) delete book[k];
-    if (book.file) this.resolveRel(book.file);
-    if (book.cover) this.resolveRel(book.cover);
-    writeJson(path.join(this.root, rel), ordered(book, BOOK_ORDER));
+    if (book.file) this.resolveInSubdir(book.file, 'books', BOOK_EXTS);
+    if (book.cover) this.resolveInSubdir(book.cover, 'covers', COVER_EXTS);
+    writeJson(targetAbs, ordered(book, BOOK_ORDER));
     return normalizeBook(book, rel);
   }
 
@@ -477,9 +517,25 @@ class Library {
       const text = decodeText(buf).text.replace(/\r\n?/g, '\n');
       data = Buffer.from(text, 'utf8');
     }
-    const abs = this.resolveRel(rel);
+    const abs = this.resolveInSubdir(rel, 'books', BOOK_EXTS);
     writeFileAtomic(abs, data);
-    if (hasOld && oldAbs.toLowerCase() !== abs.toLowerCase()) fs.unlinkSync(oldAbs);
+    const cmp = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+    if (hasOld && cmp(oldAbs) !== cmp(abs)) {
+      const booksPrefix = path.resolve(this.root, 'books') + path.sep;
+      const inBooks = cmp(oldAbs).startsWith(cmp(booksPrefix)) && BOOK_EXTS.includes(path.extname(oldAbs).toLowerCase());
+      let shared = false;
+      if (inBooks) {
+        for (const [otherId, entry] of this._catalogIndex().entries()) {
+          if (otherId === id || !entry.data || !entry.data.file) continue;
+          try {
+            if (cmp(this.resolveRel(entry.data.file)) === cmp(oldAbs)) { shared = true; break; }
+          } catch { /* ignore */ }
+        }
+      }
+      if (inBooks && !shared) {
+        try { fs.unlinkSync(oldAbs); } catch { /* ignore */ }
+      }
+    }
     return this.saveBook({ id, file: rel });
   }
 
@@ -664,12 +720,23 @@ class Library {
     return r;
   }
 
+  deleteFinding(id) {
+    const rec = this.getFinding(id);
+    const abs = this.resolveInSubdir(rec.recordPath, 'to-find', ['.json']);
+    if (fs.existsSync(abs)) fs.unlinkSync(abs);
+    return { id: rec.id, title: rec.title, recordPath: rec.recordPath };
+  }
+
   saveFinding(input) {
     const all = this.listFindings();
     let id = str(input.id);
+    if (id && !/^[a-zA-Z0-9_-]{1,80}$/.test(id)) {
+      throw Object.assign(new Error('无效的待找记录 id（仅允许字母、数字、下划线与连字符）'), { status: 400 });
+    }
     const prev = id ? all.find((x) => x.id === id) : null;
     if (!id) do { id = genId('q'); } while (all.some((x) => x.id === id));
     const rel = prev ? prev.recordPath : `to-find/${id}.json`;
+    const targetAbs = this.resolveInSubdir(rel, 'to-find', ['.json']);
     const rec = normalizeFinding({ ...(prev || {}), ...input, id }, rel);
     rec.createdAt = (prev && prev.createdAt) || today();
     rec.updatedAt = today();
@@ -680,7 +747,7 @@ class Library {
     const out = { ...rec };
     delete out.recordPath;
     if (!out.notes) delete out.notes;
-    writeJson(path.join(this.root, rel), ordered(out, FIND_ORDER));
+    writeJson(targetAbs, ordered(out, FIND_ORDER));
     return rec;
   }
 
@@ -797,32 +864,68 @@ class Library {
     return updated;
   }
 
+  clearBookAsset(id, kind) {
+    const b = this.getBook(id);
+    if (!b) throw Object.assign(new Error('书目不存在：' + id), { status: 404 });
+    const cmp = (s) => (process.platform === 'win32' ? String(s || '').toLowerCase() : String(s || ''));
+    let absRemoved = '';
+    if (kind === 'file') {
+      if (!b.file) return { book: b, removed: false, absRemoved: '' };
+      const oldRel = normRel(b.file);
+      const oldAbs = this.resolveInSubdir(oldRel, 'books', BOOK_EXTS);
+      const shared = [...this._catalogIndex().values()].some((x) => x.data.id !== b.id && x.data.file && cmp(normRel(x.data.file)) === cmp(oldRel));
+      if (!shared && fs.existsSync(oldAbs)) {
+        fs.unlinkSync(oldAbs);
+        absRemoved = oldAbs;
+      }
+      const updated = this.saveBook({ id: b.id, file: '' });
+      return { book: updated, removed: true, absRemoved };
+    }
+    if (kind === 'cover') {
+      if (!b.cover && !b.coverUrl) return { book: b, removed: false, absRemoved: '' };
+      if (b.cover) {
+        try {
+          const oldRel = normRel(b.cover);
+          const oldAbs = this.resolveInSubdir(oldRel, 'covers', COVER_EXTS);
+          const shared = [...this._catalogIndex().values()].some((x) => x.data.id !== b.id && x.data.cover && cmp(normRel(x.data.cover)) === cmp(oldRel));
+          if (!shared && fs.existsSync(oldAbs)) {
+            fs.unlinkSync(oldAbs);
+            absRemoved = oldAbs;
+          }
+        } catch { /* ignore invalid old cover path */ }
+      }
+      const updated = this.saveBook({ id: b.id, cover: '', coverUrl: '' });
+      return { book: updated, removed: true, absRemoved };
+    }
+    throw Object.assign(new Error('不支持的资源类型：' + kind), { status: 400 });
+  }
+
+  linkUncatalogedFile(targetId, rawRelFile) {
+    const b = this.getBook(targetId);
+    if (!b) throw Object.assign(new Error('目标书目不存在：' + targetId), { status: 404 });
+    const cmp = (s) => (process.platform === 'win32' ? String(s || '').toLowerCase() : String(s || ''));
+    const rel = normRel(rawRelFile);
+    const abs = this.resolveInSubdir(rel, 'books', BOOK_EXTS);
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+      throw Object.assign(new Error('待关联文件不存在：' + rel), { status: 404 });
+    }
+    if (b.file && cmp(normRel(b.file)) !== cmp(rel)) {
+      const oldRel = normRel(b.file);
+      try {
+        const oldAbs = this.resolveInSubdir(oldRel, 'books', BOOK_EXTS);
+        const shared = [...this._catalogIndex().values()].some((x) => x.data.id !== b.id && x.data.file && cmp(normRel(x.data.file)) === cmp(oldRel));
+        if (!shared && fs.existsSync(oldAbs)) fs.unlinkSync(oldAbs);
+      } catch { /* ignore */ }
+    }
+    return this.saveBook({ id: b.id, file: rel });
+  }
+
   clearSites(driver) {
     const list = this.listSites();
     const next = driver ? list.filter((x) => x.driver !== driver) : [];
     const removed = list.length - next.length;
     this._writeSites(next);
     return { removed, sites: next };
-  }
-
-  importPresetSites() {
-    const list = this.listSites();
-    let added = 0;
-    let upgraded = 0;
-    for (const p of PRESET_SITES) {
-      const hit = list.find((s) => s.name.toLowerCase() === p.name.toLowerCase());
-      if (hit) {
-        if ((!hit.driver || hit.driver === 'link') && p.driver !== 'link') {
-          Object.assign(hit, this._normalizeSite({ ...hit, driver: p.driver, rule: p.rule || hit.rule, note: p.note }));
-          upgraded++;
-        }
-        continue;
-      }
-      list.push(this._normalizeSite(p));
-      added++;
-    }
-    if (added > 0 || upgraded > 0) this._writeSites(list);
-    return { added, upgraded, sites: list };
   }
 
   _extractSourceArray(parsed, depth = 0) {
@@ -1156,4 +1259,4 @@ class Library {
   }
 }
 
-module.exports = { Library, isLibrary, initLibrary, guessFromFilename, extractTxtMeta, normalizeCandidate, formatOf, normRel, PRESET_SITES, SITE_KINDS, SITE_DRIVERS };
+module.exports = { Library, isLibrary, initLibrary, guessFromFilename, extractTxtMeta, normalizeCandidate, formatOf, normRel, SITE_KINDS, SITE_DRIVERS };

@@ -2773,3 +2773,630 @@ test('自接 AI API 找书：密钥本机存储脱敏、多协议构建、连接
   assert.strictEqual(clrRes.settings.aiHasApiKey, false);
   assert.strictEqual(clrRes.settings.aiApiKeyMasked, '');
 });
+
+test('Phase 1 安全加固回归：路径越界、EPUB XSS 头、Key 防外泄、会话吊销、IPv6 SSRF 与强制 SHA-256 更新', async () => {
+  const http = require('http');
+  const { Library } = require('../app/lib/library');
+  const { isPrivateHost, isCloudMetadataHost } = require('../app/lib/script-sandbox');
+  const { maskProxyUrl } = require('../app/lib/proxy');
+  const updater = require('../app/lib/updater');
+
+  // 1. 书库路径穿越与任意文件读取阻断
+  const libDir = copySample('sec-p0-lib');
+  const dataDir = freshDir('sec-p0-data');
+  fs.mkdirSync(path.join(libDir, '.git'), { recursive: true });
+  fs.writeFileSync(path.join(libDir, '.git', 'config'), '[core]\n\trepositoryformatversion = 0\n');
+  const libObj = new Library(libDir);
+  assert.throws(() => libObj.saveBook({ id: '../evil', title: '恶意书' }), /无效的书目 id/);
+  assert.throws(() => libObj.saveBook({ title: '越界正文', file: '../secret.txt' }), /路径超出书库范围/);
+  assert.throws(() => libObj.saveBook({ title: '越界目录正文', file: 'library.json' }), /路径必须位于 books\//);
+  assert.throws(() => libObj.saveBook({ title: '越界封面', cover: 'books/test.png' }), /路径必须位于 covers\//);
+  assert.throws(() => libObj.saveFinding({ id: '../../escape', title: '越界找书' }), /无效的.*id/i);
+
+  let aiExfilCalls = 0;
+  const app = createApp({
+    dataDir,
+    libraryPath: libDir,
+    aiFetch: async (url, opts) => {
+      aiExfilCalls++;
+      return { status: 200, text: JSON.stringify({ choices: [{ message: { content: 'OK:' + (opts.headers.Authorization || '') } }] }) };
+    },
+  });
+  app.setPort(PORT);
+
+  // 阻断 file:.git/config 与 file:library.json 下载
+  await assert.rejects(req(app, 'GET', '/api/book/download?key=file:.git/config'), /books\/|越界|无效|允许/);
+  await assert.rejects(req(app, 'GET', '/api/book/download?key=file:library.json'), /books\/|越界|无效|允许/);
+
+  // 2. GET /api/book/epub 强制 text/plain + CSP sandbox 防同源 XSS
+  const rawCall = (targetApp, method, url, body, headers = {}) => {
+    const data = body === undefined ? null : Buffer.from(JSON.stringify(body));
+    const hdrs = {
+      host: `127.0.0.1:${PORT}`,
+      'x-novelreader': '1',
+      ...(data ? { 'content-type': 'application/json' } : {}),
+    };
+    for (const [k, v] of Object.entries(headers)) hdrs[k.toLowerCase()] = v;
+    const reqStream = Readable.from(data ? [data] : []);
+    const remoteAddress = headers._remoteAddr || '127.0.0.1';
+    delete hdrs._remoteaddr;
+    Object.assign(reqStream, { method, url, headers: hdrs, socket: { remoteAddress } });
+    return new Promise((resolve, reject) => {
+      const res = {
+        headersSent: false, statusCode: 200, headers: {},
+        writeHead(status, h) { this.statusCode = status; this.headers = h; this.headersSent = true; },
+        end(buf) {
+          buf = buf || Buffer.alloc(0);
+          const isJson = String(this.headers['Content-Type'] || '').includes('json');
+          resolve({ status: this.statusCode, headers: this.headers, data: isJson ? JSON.parse(buf.toString('utf8')) : buf });
+        },
+      };
+      targetApp.handler(reqStream, res).catch(reject);
+    });
+  };
+  const scan = await req(app, 'GET', '/api/library/scan');
+  const epubBook = scan.books.find((b) => b.format === 'epub');
+  const epubInfo = await req(app, 'GET', `/api/book/info?key=${encodeURIComponent(epubBook.key)}`);
+  const epubRes = await rawCall(app, 'GET', `/api/book/epub?key=${encodeURIComponent(epubBook.key)}&p=${encodeURIComponent(epubInfo.units[0].path)}`);
+  assert.strictEqual(epubRes.status, 200);
+  assert.strictEqual(epubRes.headers['Content-Type'], 'text/plain; charset=utf-8');
+  assert.ok(String(epubRes.headers['Content-Security-Policy'] || '').includes("default-src 'none'"));
+  assert.ok(String(epubRes.headers['Content-Security-Policy'] || '').includes('sandbox'));
+  assert.strictEqual(epubRes.headers['X-Content-Type-Options'], 'nosniff');
+
+  // 3. POST /api/ai/test 禁止把已保存 Key 发往不同源 Base URL
+  await req(app, 'POST', '/api/settings', {
+    aiProvider: 'openai',
+    aiBaseUrl: 'https://api.example.com/v1',
+    aiModel: 'mock-1',
+    aiApiKey: 'sk-keep-me-private-9999',
+  });
+  await assert.rejects(
+    req(app, 'POST', '/api/ai/test', { aiBaseUrl: 'https://evil.example.net/v1' }),
+    /密钥安全|重新填写 API Key/
+  );
+  assert.strictEqual(aiExfilCalls, 0);
+
+  // 4. GET /api/sites/state 在关闭脚本时依然脱敏密码/Token 字段
+  await req(app, 'POST', '/api/settings', { enableSourceScripts: true });
+  const impState = await req(app, 'POST', '/api/sites/import-json', {
+    json: JSON.stringify([{
+      bookSourceName: '动态登录UI测试源',
+      bookSourceUrl: 'https://dynlogin.example.com',
+      loginUi: '@js:JSON.stringify([{name:"线路",type:"text"}])',
+      searchUrl: '/s?q={{key}}',
+      ruleSearch: { bookList: 'div', name: 'a@text' },
+      ruleToc: { chapterList: 'li', chapterName: 'a@text', chapterUrl: 'a@href' },
+      ruleContent: { content: 'div.c@text' },
+    }]),
+  });
+  const dynSite = impState.library.sites.find((s) => s.name === '动态登录UI测试源');
+  assert.ok(dynSite);
+  app.store.saveSourceState('https://dynlogin.example.com', {
+    loginInfo: { '用户名': 'alice', '密码': 'super-secret-pwd', apiToken: 'tok-abc' },
+  });
+  await req(app, 'POST', '/api/settings', { enableSourceScripts: false });
+  const stResp = await req(app, 'GET', `/api/sites/state?siteId=${encodeURIComponent(dynSite.id)}`);
+  assert.strictEqual(stResp.loginInfo['用户名'], 'alice');
+  assert.strictEqual(stResp.loginInfo['密码'], undefined);
+  assert.strictEqual(stResp.loginInfo.apiToken, undefined);
+  assert.ok(stResp.savedPasswords.includes('密码'));
+  assert.ok(stResp.savedPasswords.includes('apiToken'));
+
+  // 5. Proxy 凭据脱敏 + IPv6 SSRF 校验
+  assert.strictEqual(maskProxyUrl('http://alice:s3cr3t@127.0.0.1:7897'), 'http://127.0.0.1:7897');
+  assert.strictEqual(isPrivateHost('::ffff:7f00:1'), true);
+  assert.strictEqual(isPrivateHost('[::ffff:a9fe:a9fe]'), true);
+  assert.strictEqual(isPrivateHost('0:0:0:0:0:ffff:7f00:1'), true);
+  assert.strictEqual(isPrivateHost('fe80::1'), true);
+  assert.strictEqual(isPrivateHost('febf::1'), true);
+  assert.strictEqual(isPrivateHost('ff02::1'), true);
+  assert.strictEqual(isCloudMetadataHost('169.254.169.254'), true);
+  assert.strictEqual(isCloudMetadataHost('::ffff:a9fe:a9fe'), true);
+  assert.strictEqual(isCloudMetadataHost('metadata.google.internal'), true);
+  assert.strictEqual(isPrivateHost('93.184.216.34'), false);
+  assert.strictEqual(isPrivateHost('2606:2800:220:1:248:1893:25c8:1946'), false);
+
+  // 6. 服务端模式深度加固：会话吊销、XFF 最右侧 IP 限流、Host 健康检查豁免、桌面接口/路径屏蔽与 SSRF
+  const remoteApp = createApp({
+    dataDir: freshDir('sec-remote-data'),
+    libraryPath: libDir,
+    password: 'p0-remote-password',
+    remoteMode: true,
+    allowedHosts: 'novel.example.com',
+    trustProxy: true,
+  });
+
+  // 6a. 仅配置域名时，本机回环健康检查 /api/ping 仍放行；外部伪造 Host: 127.0.0.1 拒绝
+  const localPing = await rawCall(remoteApp, 'GET', '/api/ping', undefined, { Host: '127.0.0.1:17890', _remoteAddr: '127.0.0.1' });
+  assert.strictEqual(localPing.status, 200);
+  const spoofPing = await rawCall(remoteApp, 'GET', '/api/ping', undefined, { Host: '127.0.0.1:17890', _remoteAddr: '10.0.0.5' });
+  assert.strictEqual(spoofPing.status, 403);
+
+  // 6b. 伪造 X-Forwarded-For 左侧 IP 无法绕过 10 次限流（取最右侧反代追加 IP）
+  for (let i = 0; i < 10; i++) {
+    const r = await rawCall(remoteApp, 'POST', '/api/auth/login', { password: 'bad' }, {
+      Host: 'novel.example.com',
+      'X-Forwarded-For': `198.51.100.${i + 1}, 203.0.113.77`,
+    });
+    assert.strictEqual(r.status, 401);
+  }
+  const rateBlocked = await rawCall(remoteApp, 'POST', '/api/auth/login', { password: 'p0-remote-password' }, {
+    Host: 'novel.example.com',
+    'X-Forwarded-For': '198.51.100.99, 203.0.113.77',
+  });
+  assert.strictEqual(rateBlocked.status, 429);
+
+  // 6c. 正常登录 -> 隐藏 dataDir -> 屏蔽 libraryPath/open/update/file:// -> 退出后吊销旧 Cookie
+  const loginOk = await rawCall(remoteApp, 'POST', '/api/auth/login', { password: 'p0-remote-password' }, {
+    Host: 'novel.example.com',
+    'X-Forwarded-For': '203.0.113.88',
+  });
+  assert.strictEqual(loginOk.status, 200);
+  const cookiePair = String(loginOk.headers['Set-Cookie'] || '').split(';')[0];
+
+  const remState = await rawCall(remoteApp, 'GET', '/api/state', undefined, { Host: 'novel.example.com', Cookie: cookiePair });
+  assert.strictEqual(remState.status, 200);
+  assert.strictEqual(remState.data.dataDir, '');
+
+  const prevLibPath = remoteApp.store.settings.libraryPath;
+  await rawCall(remoteApp, 'POST', '/api/settings', { libraryPath: '/etc', fontSize: 22 }, { Host: 'novel.example.com', Cookie: cookiePair });
+  assert.strictEqual(remoteApp.store.settings.libraryPath, prevLibPath);
+  assert.strictEqual(remoteApp.store.settings.fontSize, 22);
+
+  for (const [m, u, b] of [
+    ['POST', '/api/library/open', { path: libDir }],
+    ['GET', '/api/app/update/info', undefined],
+    ['GET', '/api/app/update/check', undefined],
+  ]) {
+    const r = await rawCall(remoteApp, m, u, b, { Host: 'novel.example.com', Cookie: cookiePair });
+    assert.strictEqual(r.status, 403, `remoteMode should block ${m} ${u}`);
+  }
+  const fileGit = await rawCall(remoteApp, 'POST', '/api/library/connect', { url: 'file:///etc/passwd' }, { Host: 'novel.example.com', Cookie: cookiePair });
+  assert.strictEqual(fileGit.status, 400);
+
+  const ssrfPreview = await rawCall(remoteApp, 'POST', '/api/sites/import-preview', { url: 'http://127.0.0.1:1/secret.json' }, { Host: 'novel.example.com', Cookie: cookiePair });
+  assert.strictEqual(ssrfPreview.status, 403);
+
+  const logoutRes = await rawCall(remoteApp, 'POST', '/api/auth/logout', {}, { Host: 'novel.example.com', Cookie: cookiePair });
+  assert.strictEqual(logoutRes.status, 200);
+  const replay = await rawCall(remoteApp, 'GET', '/api/state', undefined, { Host: 'novel.example.com', Cookie: cookiePair });
+  assert.strictEqual(replay.status, 401);
+
+  // 7. 自动更新强制要求 SHA256SUMS 且限制官方 GitHub 域名
+  const updRoot = freshDir('sec-upd-root');
+  fs.writeFileSync(path.join(updRoot, 'package.json'), JSON.stringify({ name: 'novel-reader', version: '0.1.0', repository: 'ReElaine/NovelReader' }));
+  fs.writeFileSync(path.join(updRoot, 'install-meta.json'), JSON.stringify({ channel: 'release', repo: 'ReElaine/NovelReader', version: '0.1.0' }));
+  let mode = 'no-sha';
+  let srvBase = '';
+  const updSrv = http.createServer((mreq, mres) => {
+    mres.writeHead(200, { 'Content-Type': 'application/json' });
+    const assetUrl = mode === 'bad-host' ? 'https://evil.example.com/NovelReader-Setup.exe' : `${srvBase}/dl/setup.exe`;
+    const assets = [{ name: `NovelReader-Setup-v0.2.0-win-${process.arch}.exe`, size: 12, browser_download_url: assetUrl }];
+    if (mode === 'bad-host') assets.push({ name: 'SHA256SUMS.txt', size: 64, browser_download_url: `${srvBase}/dl/SHA256SUMS.txt` });
+    mres.end(JSON.stringify({ tag_name: 'v0.2.0', assets }));
+  });
+  await new Promise((r) => updSrv.listen(0, '127.0.0.1', r));
+  srvBase = `http://127.0.0.1:${updSrv.address().port}`;
+  try {
+    await assert.rejects(
+      updater.applyUpdate(updRoot, { dataDir: freshDir('sec-upd-data1'), apiBase: srvBase }),
+      /缺少 SHA256SUMS/
+    );
+    mode = 'bad-host';
+    await assert.rejects(
+      updater.applyUpdate(updRoot, { dataDir: freshDir('sec-upd-data2'), apiBase: srvBase }),
+      /不安全的更新下载地址/
+    );
+  } finally {
+    updSrv.close();
+  }
+});
+
+test('Phase 2 健壮性与找书管理回归：JSON 损坏备份告警、找书删改/撤销/合并、多页目录缺页标记与并发隔离', async () => {
+  const http = require('http');
+
+  // 1. 损坏 progress.json 自动备份且 GET /api/state 返回告警，不静默清空
+  const libDir = copySample('p2-lib');
+  const libDir2 = copySample('p2-lib-2');
+  const dataDir = freshDir('p2-data');
+  fs.writeFileSync(path.join(dataDir, 'progress.json'), '{broken-json', 'utf8');
+
+  let aiShouldFail = true;
+  const app = createApp({
+    dataDir,
+    libraryPath: libDir,
+    aiFetch: async () => {
+      if (aiShouldFail) return { status: 429, text: JSON.stringify({ error: { message: 'rate limited' } }) };
+      return {
+        status: 200,
+        text: JSON.stringify({
+          choices: [{
+            message: {
+              content: '找到一本：\n```json\n' + JSON.stringify({
+                candidates: [{
+                  title: '星海守望者',
+                  author: '示例作者甲',
+                  sources: [{ platform: '示例站', url: 'https://books.example.com/star-watcher' }],
+                  evidence: [{ clue: '星海', chapter: '第1章', detail: '吻合' }],
+                }],
+              }) + '\n```',
+            },
+          }],
+        }),
+      };
+    },
+  });
+  app.setPort(PORT);
+
+  const st0 = await req(app, 'GET', '/api/state');
+  assert.ok(Array.isArray(st0.warnings) && st0.warnings.length >= 1);
+  assert.ok(st0.warnings[0].includes('progress.json'));
+  const corruptFiles = fs.readdirSync(dataDir).filter((f) => f.startsWith('progress.json.corrupt.'));
+  assert.strictEqual(corruptFiles.length, 1);
+
+  // 2. 快速 AI 找书失败时不留下孤儿 to-find 记录
+  await req(app, 'POST', '/api/settings', {
+    aiProvider: 'openai',
+    aiBaseUrl: 'https://api.example.com/v1',
+    aiModel: 'mock-p2',
+    aiApiKey: 'sk-test-p2-1234',
+  });
+  const beforeFinds = fs.readdirSync(path.join(libDir, 'to-find')).length;
+  await assert.rejects(req(app, 'POST', '/api/find/ask', { query: '孤儿防呆测试线索' }), /429|rate limited/);
+  assert.strictEqual(fs.readdirSync(path.join(libDir, 'to-find')).length, beforeFinds);
+
+  // 3. 找书完整 CRUD：成功创建 -> 排除 -> 撤销排除 -> 删回复存档 -> 转正合并已有书 -> 幂等重确认 -> 删除待找记录
+  aiShouldFail = false;
+  const askOk = await req(app, 'POST', '/api/find/ask', { query: '星海守望者线索', genre: '科幻' });
+  const findId = askOk.record.id;
+  const candId = askOk.record.candidates[0].id;
+  assert.strictEqual(askOk.record.aiReplies.length, 1);
+
+  const rej = await req(app, 'POST', '/api/find/reject', { id: findId, candidateId: candId, reason: '误点排除' });
+  assert.strictEqual(rej.record.candidates[0].status, '已排除');
+  assert.strictEqual(rej.record.excluded.length, 1);
+
+  const unrej = await req(app, 'POST', '/api/find/unreject', { id: findId, candidateId: candId });
+  assert.strictEqual(unrej.record.candidates[0].status, '待核实');
+  assert.strictEqual(unrej.record.excluded.length, 0);
+
+  const delRep = await req(app, 'POST', '/api/find/delete-reply', { id: findId, index: 0 });
+  assert.strictEqual(delRep.record.aiReplies.length, 0);
+  assert.strictEqual(delRep.record.candidates.length, 1);
+
+  // 先在书架建同名同作者书，确认转正时自动合并而非新建重复书
+  const preBook = await req(app, 'POST', '/api/book/save', { title: '星海守望者', author: '示例作者甲' });
+  const booksBeforeConfirm = preBook.library.books.length;
+  const conf1 = await req(app, 'POST', '/api/find/confirm', { id: findId, candidateId: candId, verified: true });
+  assert.strictEqual(conf1.merged, true);
+  assert.strictEqual(conf1.book.id, preBook.book.id);
+  assert.strictEqual(conf1.library.books.length, booksBeforeConfirm);
+
+  // 幂等重复确认不会报错也不会重复建书
+  const conf2 = await req(app, 'POST', '/api/find/confirm', { id: findId, candidateId: candId, verified: true });
+  assert.strictEqual(conf2.book.id, preBook.book.id);
+
+  // 删除待找记录
+  const delFind = await req(app, 'POST', '/api/find/delete', { id: findId });
+  assert.strictEqual(delFind.deleted, true);
+  assert.ok(!delFind.library.findings.some((f) => f.id === findId));
+  assert.ok(!fs.existsSync(path.join(libDir, askOk.record.recordPath)));
+
+  // 4. POST /api/settings 修改 libraryPath 立即刷新服务端书库缓存
+  await req(app, 'POST', '/api/settings', { libraryPath: libDir2 });
+  const scan2 = await req(app, 'GET', '/api/library/scan');
+  assert.strictEqual(path.resolve(scan2.root), path.resolve(libDir2));
+  await req(app, 'POST', '/api/settings', { libraryPath: libDir });
+
+  // 5. 多页目录第 2 页失败显式标记 incompleteToc，且并发拉取章节 vars 相互隔离不串章
+  const mockSrv = http.createServer((mreq, mres) => {
+    const u = new URL(mreq.url, 'http://127.0.0.1');
+    if (u.pathname === '/toc/p1') {
+      mres.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      mres.end(`
+        <ul id="list">
+          <li><a href="/ch/1">第一章 甲</a></li>
+          <li><a href="/ch/2">第二章 乙</a></li>
+          <li><a href="/ch/3">第三章 丙</a></li>
+        </ul>
+        <a class="next" href="/toc/p2">下一页</a>
+      `);
+      return;
+    }
+    if (u.pathname === '/toc/p2') {
+      mres.writeHead(500, { 'Content-Type': 'text/plain' });
+      mres.end('server error');
+      return;
+    }
+    if (u.pathname.startsWith('/ch/')) {
+      const n = u.pathname.slice(4);
+      setTimeout(() => {
+        mres.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        mres.end(`<div class="c" data-id="${n}">正文-${n}</div>`);
+      }, n === '1' ? 60 : 10);
+      return;
+    }
+    mres.writeHead(404);
+    mres.end('not found');
+  });
+  await new Promise((r) => mockSrv.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${mockSrv.address().port}`;
+  try {
+    await req(app, 'POST', '/api/settings', { enableSourceScripts: true });
+    const imp = await req(app, 'POST', '/api/sites/import-json', {
+      json: JSON.stringify([{
+        bookSourceName: '并发隔离与缺页目录测试源',
+        bookSourceUrl: baseUrl,
+        searchUrl: '/s?q={{key}}',
+        ruleSearch: { bookList: 'div', name: 'a@text' },
+        ruleToc: {
+          chapterList: 'id.list@tag.li',
+          chapterName: 'tag.a@text',
+          chapterUrl: 'tag.a@href',
+          nextTocUrl: '@css:a.next@href',
+        },
+        ruleContent: {
+          content: 'div.c@text@js:java.put("ch", result); java.get("ch") + "::" + chapter.title',
+        },
+      }]),
+    });
+    const site = imp.library.sites.find((s) => s.name === '并发隔离与缺页目录测试源');
+    const picked = await req(app, 'POST', '/api/discover/pick', {
+      sourceId: site.id, sourceName: site.name, title: '并发隔离传', url: `${baseUrl}/toc/p1`,
+    });
+    const pulled = await req(app, 'POST', '/api/book/pull-txt', { id: picked.book.id, sourceId: site.id });
+    assert.strictEqual(pulled.chapterStats.incompleteToc, true);
+    assert.strictEqual(pulled.chapterStats.failedTocPages, 1);
+    const txtText = fs.readFileSync(path.join(libDir, pulled.book.file), 'utf8');
+    assert.ok(txtText.includes('正文-1::第一章 甲'));
+    assert.ok(txtText.includes('正文-2::第二章 乙'));
+    assert.ok(txtText.includes('正文-3::第三章 丙'));
+  } finally {
+    mockSrv.close();
+  }
+});
+
+test('Phase 4 功能补齐与边界收尾回归：换源阅读、资产清理/关联、缓存管理、书源导出、Git 冲突恢复与解析边界', async () => {
+  const http = require('http');
+  const { execFileSync } = require('child_process');
+  const { pathToFileURL } = require('url');
+  const epub = require('../app/lib/epub');
+  const txt = require('../app/lib/txt');
+  const { ZipReader } = require('../app/lib/zip');
+
+  // 1. 解析器边界兜底：非法数字实体不抛错、仅卷标题 TXT 退化分块、损坏 ZIP 明确拒绝
+  assert.doesNotThrow(() => epub.textOf('<em>星光&#99999999;书目&#x110000;</em>'));
+  assert.ok(epub.textOf('<em>星光&#99999999;书目</em>').includes('星光'));
+  const volOnly = txt.splitChapters(['第一卷 序幕', '', '第二卷 终章']);
+  assert.ok(volOnly.units.length >= 1);
+  assert.throws(() => new ZipReader(Buffer.from('not a valid zip file')), /ZIP|EOCD|格式|无效/i);
+
+  // 2. 在线多书源换源 + 缓存统计与清理 + 资产清理/关联 + 进度重置 + 书源导出 + 死接口移除
+  const mockSrv = http.createServer((mreq, mres) => {
+    const u = new URL(mreq.url, 'http://127.0.0.1');
+    mres.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    if (u.pathname === '/a/book') {
+      mres.end('<ul id="list"><li><a href="/a/ch1">第1章 初遇</a></li><li><a href="/a/ch2">第2章 启程</a></li></ul>');
+      return;
+    }
+    if (u.pathname === '/a/ch1') { mres.end('<div class="c">来自源甲的第一章正文。</div>'); return; }
+    if (u.pathname === '/a/ch2') { mres.end('<div class="c">来自源甲的第二章正文。</div>'); return; }
+    if (u.pathname === '/b/book') {
+      mres.end('<ul id="list"><li><a href="/b/ch1">第1章 初遇</a></li><li><a href="/b/ch2">第2章 启程</a></li></ul>');
+      return;
+    }
+    if (u.pathname === '/b/ch1') { mres.end('<div class="c">来自源乙的第一章精校正文。</div>'); return; }
+    if (u.pathname === '/b/ch2') { mres.end('<div class="c">来自源乙的第二章精校正文。</div>'); return; }
+    mres.writeHead(404);
+    mres.end('not found');
+  });
+  await new Promise((r) => mockSrv.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${mockSrv.address().port}`;
+
+  const libDir = copySample('p4-lib');
+  const dataDir = freshDir('p4-data');
+  const app = createApp({ dataDir, libraryPath: libDir });
+  app.setPort(PORT);
+
+  const rawCall = (method, url, body) => {
+    const data = body === undefined ? null : Buffer.from(JSON.stringify(body));
+    const reqStream = Readable.from(data ? [data] : []);
+    Object.assign(reqStream, {
+      method,
+      url,
+      headers: {
+        host: `127.0.0.1:${PORT}`,
+        'x-novelreader': '1',
+        ...(data ? { 'content-type': 'application/json' } : {}),
+      },
+      socket: { remoteAddress: '127.0.0.1' },
+    });
+    return new Promise((resolve, reject) => {
+      const res = {
+        headersSent: false, statusCode: 200, headers: {},
+        writeHead(status, h) { this.statusCode = status; this.headers = h; this.headersSent = true; },
+        end(buf) { resolve({ status: this.statusCode, headers: this.headers, buf: buf || Buffer.alloc(0) }); },
+      };
+      app.handler(reqStream, res).catch(reject);
+    });
+  };
+
+  try {
+    // 已移除死接口 POST /api/sites/presets
+    const deadPreset = await rawCall('POST', '/api/sites/presets', {});
+    assert.strictEqual(deadPreset.status, 404);
+
+    // 导入两个在线书源（用不同 host 别名避免 URL 合并：127.0.0.1 与 localhost）
+    const baseUrlB = `http://localhost:${mockSrv.address().port}`;
+    const imp = await req(app, 'POST', '/api/sites/import-json', {
+      json: JSON.stringify([
+        {
+          bookSourceName: '测试源甲',
+          bookSourceUrl: baseUrl,
+          searchUrl: '/a/s?q={{key}}',
+          ruleSearch: { bookList: 'div', name: 'a@text' },
+          ruleToc: { chapterList: 'id.list@tag.li', chapterName: 'tag.a@text', chapterUrl: 'tag.a@href' },
+          ruleContent: { content: 'div.c@text' },
+        },
+        {
+          bookSourceName: '测试源乙',
+          bookSourceUrl: baseUrlB,
+          searchUrl: '/b/s?q={{key}}',
+          ruleSearch: { bookList: 'div', name: 'a@text' },
+          ruleToc: { chapterList: 'id.list@tag.li', chapterName: 'tag.a@text', chapterUrl: 'tag.a@href' },
+          ruleContent: { content: 'div.c@text' },
+        },
+      ]),
+    });
+    const siteA = imp.library.sites.find((s) => s.name === '测试源甲');
+    const siteB = imp.library.sites.find((s) => s.name === '测试源乙');
+    assert.ok(siteA && siteB);
+
+    // 创建绑定双在线源的书籍
+    const saved = await req(app, 'POST', '/api/book/save', {
+      title: '双源换读记',
+      author: '示例作者',
+      sources: [
+        { platform: '测试源甲', url: `${baseUrl}/a/book` },
+        { platform: '测试源乙', url: `${baseUrlB}/b/book` },
+      ],
+    });
+    const bookId = saved.book.id;
+    assert.strictEqual(saved.book.onlineSources.length, 2);
+
+    // 默认打开为源甲
+    const infoA = await req(app, 'GET', `/api/book/info?key=${encodeURIComponent(bookId)}`);
+    assert.strictEqual(infoA.format, 'online');
+    assert.strictEqual(infoA.sourceId, siteA.id);
+    assert.strictEqual(infoA.onlineSources.length, 2);
+    const chA = await req(app, 'GET', `/api/book/online-chapter?key=${encodeURIComponent(bookId)}&i=0`);
+    assert.ok(chA.paragraphs[0].includes('来自源甲'));
+
+    // 切换到源乙并记住偏好
+    const infoB = await req(app, 'GET', `/api/book/info?key=${encodeURIComponent(bookId)}&sourceId=${encodeURIComponent(siteB.id)}`);
+    assert.strictEqual(infoB.sourceId, siteB.id);
+    const chB = await req(app, 'GET', `/api/book/online-chapter?key=${encodeURIComponent(bookId)}&i=0`);
+    assert.ok(chB.paragraphs[0].includes('来自源乙'));
+
+    // 保存阅读进度 -> 缓存统计大于 0 -> 清缓存保留进度
+    await req(app, 'POST', '/api/progress', { key: bookId, unit: 1, ratio: 0.5, title: '第2章 启程', percent: 75, sourceId: siteB.id });
+    const cacheBefore = await req(app, 'GET', '/api/cache/info');
+    assert.ok(cacheBefore.bytes > 0 && cacheBefore.files >= 1);
+    const cacheCleared = await req(app, 'POST', '/api/cache/clear', {});
+    assert.strictEqual(cacheCleared.cleared, true);
+    assert.ok(cacheCleared.freedBytes > 0);
+    const cacheAfter = await req(app, 'GET', '/api/cache/info');
+    assert.strictEqual(cacheAfter.bytes, 0);
+    const scanAfterCache = await req(app, 'GET', '/api/library/scan');
+    assert.strictEqual(scanAfterCache.progress[bookId].unit, 1);
+    assert.strictEqual(scanAfterCache.progress[bookId].sourceId, siteB.id);
+
+    // 重置阅读进度
+    const resetRes = await req(app, 'POST', '/api/progress/reset', { key: bookId, id: bookId });
+    assert.strictEqual(resetRes.ok, true);
+    assert.strictEqual(resetRes.library.progress[bookId], undefined);
+
+    // 上传自定义封面 -> 移除自定义封面
+    const png1x1 = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+    const upCov = await new Promise((resolve, reject) => {
+      const r = Readable.from([png1x1]);
+      Object.assign(r, {
+        method: 'POST',
+        url: `/api/book/cover?id=${encodeURIComponent(bookId)}`,
+        headers: { host: `127.0.0.1:${PORT}`, 'x-novelreader': '1', 'content-type': 'image/png' },
+        socket: { remoteAddress: '127.0.0.1' },
+      });
+      const res = {
+        headersSent: false, statusCode: 200, headers: {},
+        writeHead(status, h) { this.statusCode = status; this.headers = h; this.headersSent = true; },
+        end(buf) { resolve({ status: this.statusCode, data: JSON.parse(buf.toString('utf8')) }); },
+      };
+      app.handler(r, res).catch(reject);
+    });
+    assert.strictEqual(upCov.status, 200);
+    assert.ok(upCov.data.book.coverExists);
+    const covAbs = path.join(libDir, upCov.data.book.cover);
+    assert.ok(fs.existsSync(covAbs));
+
+    const clrCov = await req(app, 'POST', '/api/book/clear-asset', { id: bookId, kind: 'cover' });
+    assert.strictEqual(clrCov.removed, true);
+    assert.ok(!clrCov.book.cover);
+    assert.ok(!fs.existsSync(covAbs));
+
+    // 未编目文件关联到已有书目并迁移进度 -> 仅移除本地正文保留书目与在线源
+    fs.writeFileSync(path.join(libDir, 'books', 'unbound-p4.txt'), '第一章 未编目\n\n测试正文内容。\n', 'utf8');
+    const uncatKey = 'file:books/unbound-p4.txt';
+    await req(app, 'POST', '/api/progress', { key: uncatKey, unit: 0, ratio: 0.4, title: '第一章 未编目', percent: 40 });
+    const linked = await req(app, 'POST', '/api/book/link-uncataloged', { targetId: bookId, file: 'books/unbound-p4.txt' });
+    assert.strictEqual(linked.book.file, 'books/unbound-p4.txt');
+    assert.strictEqual(linked.library.progress[bookId].title, '第一章 未编目');
+    assert.strictEqual(linked.library.progress[uncatKey], undefined);
+
+    const clrFile = await req(app, 'POST', '/api/book/clear-asset', { id: bookId, kind: 'file' });
+    assert.strictEqual(clrFile.removed, true);
+    assert.ok(!clrFile.book.file);
+    assert.strictEqual(clrFile.book.canReadOnline, true);
+    assert.ok(!fs.existsSync(path.join(libDir, 'books', 'unbound-p4.txt')));
+
+    // 导出书源 JSON
+    const exp = await rawCall('GET', '/api/sites/export');
+    assert.strictEqual(exp.status, 200);
+    assert.ok(String(exp.headers['Content-Disposition'] || '').includes('novelreader-sites.json'));
+    const expSites = JSON.parse(exp.buf.toString('utf8'));
+    assert.ok(Array.isArray(expSites) && expSites.some((s) => s.id === siteA.id));
+  } finally {
+    mockSrv.close();
+  }
+
+  // 3. Git 同步冲突检测 (409) 与一键恢复（theirs 备份恢复 + ours 合并保留）
+  const g = (args, cwd) => execFileSync('git', args, { cwd, windowsHide: true });
+  const bareDir = freshDir('p4-git-bare.git');
+  g(['init', '--bare', '-b', 'main', bareDir], ROOT);
+  const remoteUrl = pathToFileURL(bareDir).href;
+
+  const dataA = freshDir('p4-git-data-a');
+  const dataB = freshDir('p4-git-data-b');
+  const appA = createApp({ dataDir: dataA });
+  const appB = createApp({ dataDir: dataB });
+  appA.setPort(PORT);
+  appB.setPort(PORT);
+
+  const cA = await req(appA, 'POST', '/api/library/connect', { url: remoteUrl, name: '冲突测试库' });
+  g(['config', 'user.name', 'DevA'], cA.library.root);
+  g(['config', 'user.email', 'a@example.com'], cA.library.root);
+  await req(appA, 'POST', '/api/library/sync/push', { message: 'init' });
+
+  const cB = await req(appB, 'POST', '/api/library/connect', { url: remoteUrl });
+  g(['config', 'user.name', 'DevB'], cB.library.root);
+  g(['config', 'user.email', 'b@example.com'], cB.library.root);
+
+  // A 修改 library.json 并推送；B 修改同一行产生冲突
+  fs.writeFileSync(path.join(cA.library.root, 'library.json'), JSON.stringify({ name: '云端新版名', version: 1 }, null, 2) + '\n', 'utf8');
+  await req(appA, 'POST', '/api/library/sync/push', { message: 'remote change' });
+
+  fs.writeFileSync(path.join(cB.library.root, 'library.json'), JSON.stringify({ name: '本地旧版改动', version: 1 }, null, 2) + '\n', 'utf8');
+  g(['add', 'library.json'], cB.library.root);
+  g(['commit', '-m', 'local conflict'], cB.library.root);
+
+  await assert.rejects(req(appB, 'POST', '/api/library/sync/pull', {}), /冲突/);
+
+  // 策略 1：以云端为准（自动备份分支）
+  const resTheirs = await req(appB, 'POST', '/api/library/sync/resolve', { strategy: 'theirs' });
+  assert.ok(resTheirs.backupBranch && resTheirs.backupBranch.startsWith('backup/local-'));
+  assert.strictEqual(resTheirs.library.name, '云端新版名');
+  const branches = g(['branch', '--list', 'backup/*'], cB.library.root).toString('utf8');
+  assert.ok(branches.includes(resTheirs.backupBranch));
+
+  // 策略 2：再次制造冲突，选择保留本机并合并
+  fs.writeFileSync(path.join(cA.library.root, 'library.json'), JSON.stringify({ name: '云端第三版', version: 1 }, null, 2) + '\n', 'utf8');
+  await req(appA, 'POST', '/api/library/sync/push', { message: 'remote change 2' });
+
+  fs.writeFileSync(path.join(cB.library.root, 'library.json'), JSON.stringify({ name: '本机优先版', version: 1 }, null, 2) + '\n', 'utf8');
+  g(['add', 'library.json'], cB.library.root);
+  g(['commit', '-m', 'local conflict 2'], cB.library.root);
+
+  const resOurs = await req(appB, 'POST', '/api/library/sync/resolve', { strategy: 'ours' });
+  assert.strictEqual(resOurs.library.name, '本机优先版');
+  await req(appB, 'POST', '/api/library/sync/push', { message: 'push ours' });
+});

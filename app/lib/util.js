@@ -7,24 +7,49 @@ function stripBom(s) {
   return s.charCodeAt(0) === 0xfeff ? s.slice(1) : s;
 }
 
-function readJson(file, fallback) {
+function readJson(file, fallback, opts = {}) {
+  let raw;
   try {
-    return JSON.parse(stripBom(fs.readFileSync(file, 'utf8')));
+    raw = fs.readFileSync(file, 'utf8');
   } catch (e) {
+    if (fallback !== undefined) return fallback;
+    throw e;
+  }
+  try {
+    return JSON.parse(stripBom(raw));
+  } catch (e) {
+    if (opts && opts.backupCorrupt) {
+      const backup = `${file}.corrupt.${Date.now()}`;
+      try {
+        fs.copyFileSync(file, backup);
+        console.error(`[NovelReader] JSON 文件损坏，已备份至 ${backup}：${e.message}`);
+        if (typeof opts.onCorrupt === 'function') opts.onCorrupt(backup, e);
+      } catch { /* ignore backup error */ }
+    }
     if (fallback !== undefined) return fallback;
     throw e;
   }
 }
 
-function writeFileAtomic(file, data) {
+function writeFileAtomic(file, data, opts = {}) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, data);
-  fs.renameSync(tmp, file);
+  const tmp = `${file}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  try {
+    if (opts && opts.mode) {
+      fs.writeFileSync(tmp, data, { mode: opts.mode });
+      try { fs.chmodSync(tmp, opts.mode); } catch { /* ignore on non-POSIX */ }
+    } else {
+      fs.writeFileSync(tmp, data);
+    }
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch { /* ignore cleanup error */ }
+    throw e;
+  }
 }
 
-function writeJson(file, obj) {
-  writeFileAtomic(file, JSON.stringify(obj, null, 2) + '\n');
+function writeJson(file, obj, opts) {
+  writeFileAtomic(file, JSON.stringify(obj, null, 2) + '\n', opts);
 }
 
 const pad = (n) => String(n).padStart(2, '0');

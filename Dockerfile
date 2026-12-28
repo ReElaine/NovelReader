@@ -12,6 +12,12 @@ RUN mkdir -p /data && chown -R node:node /data /app
 
 USER node
 
+# 预设默认 Git 提交身份与凭据存储模式，使挂载 /home/node/.git-credentials 即可直接 pull/push；
+# 若挂载了自定义 /home/node/.gitconfig 或设置了 GIT_AUTHOR_NAME/EMAIL，将自动优先使用用户配置。
+RUN git config --global credential.helper store \
+ && git config --global user.name "NovelReader" \
+ && git config --global user.email "novelreader@local"
+
 ENV NOVELREADER_HOST=0.0.0.0 \
     NOVELREADER_PORT=17890 \
     NOVELREADER_DATA=/data \

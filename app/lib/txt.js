@@ -81,6 +81,7 @@ function splitChapters(lines) {
     toc.push({ title: h.title, level, index: units.length });
     units.push({ title: h.title, start: h.i + 1, end });
   });
+  if (!units.length) return chunk(lines);
   for (const t of toc) {
     if (t.index >= units.length) t.index = units.length - 1;
     delete t.pending;

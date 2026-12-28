@@ -2,7 +2,7 @@
   "id": "/",
   "name": "NovelReader",
   "short_name": "NovelReader",
-  "description": "零依赖私有云小说阅读器",
+  "description": "专注阅读的私人小说书架",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

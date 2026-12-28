@@ -117,14 +117,8 @@
                   <button class="pill" data-filter="nolocal">在线 / 仅原站</button>
                   <button class="pill" data-filter="uncataloged">未编目</button>
                 </div>
-                <select id="filter" class="sr-only" aria-hidden="true" tabindex="-1">
-                  <option value="all">全部</option>
-                  <option value="local">本地正文</option>
-                  <option value="nolocal">在线 / 仅原站</option>
-                  <option value="uncataloged">未编目</option>
-                </select>
 
-                <button id="importFilesBtn" class="btn primary" title="直接选择或拖拽 .txt / .epub 文件导入书架">
+                <button id="importFilesBtn" class="btn primary" title="导入本地 .txt / .epub 电子书">
                   <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
                   <span>导入 TXT / EPUB</span>
                 </button>
@@ -142,6 +136,7 @@
           </div>
         </div>
 
+        <div id="inspectorBackdrop" class="inspector-backdrop hidden"></div>
         <aside id="bookDetail" class="inspector hidden" aria-label="书目详情"></aside>
       </div>
     </section>
@@ -150,18 +145,7 @@
     <section id="view-sites" class="view hidden">
       <div class="sites-wrap">
         <div class="sites-inner">
-          <div class="sites-header">
-            <h1>挑书</h1>
-            <div class="sites-head-actions">
-              <div id="siteModeTabs" class="segmented sm">
-                <button type="button" data-smode="discover" class="active">挑书</button>
-                <button type="button" data-smode="manage">书源 <span id="siteCountBadge" class="muted"></span></button>
-              </div>
-            </div>
-          </div>
-
-          <!-- 子模式 A：站内挑书（默认） -->
-          <div id="discoverPane">
+          <div class="sites-top-bar">
             <form id="discoverForm" class="discover-bar">
               <div class="search-wrap">
                 <svg class="ic search-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -170,10 +154,17 @@
                 <input id="siteQuery" type="search" placeholder="搜索书名或作者…">
               </div>
               <select id="discoverSourceSelect" class="discover-src-select hidden" aria-label="选择书源"></select>
-              <button type="button" id="discoverBrowseBtn" class="btn ghost">逛逛</button>
+              <button type="button" id="discoverBrowseBtn" class="btn">逛逛</button>
               <button type="submit" id="discoverSearchBtn" class="btn primary">搜索</button>
             </form>
+            <div id="siteModeTabs" class="segmented sm">
+              <button type="button" data-smode="discover" class="active">挑书</button>
+              <button type="button" data-smode="manage">书源 <span id="siteCountBadge" class="muted"></span></button>
+            </div>
+          </div>
 
+          <!-- 子模式 A：站内挑书（默认） -->
+          <div id="discoverPane">
             <div id="discoverSourceBar" class="source-chip-bar"></div>
             <div id="discoverExploreBar" class="explore-bar hidden"></div>
             <div id="discoverMetaBar" class="discover-meta-bar hidden"></div>
@@ -195,9 +186,10 @@
               <input id="siteManageSearch" type="search" class="site-manage-search" placeholder="筛选书源…">
               <div class="spacer"></div>
               <button id="checkSitesBtn" class="btn sm" title="逐个探测书源是否能返回书目">检测可用性</button>
-              <button id="pruneSitesBtn" class="btn ghost sm hidden" title="一键移除已失效、空结果或被过滤的书源">清理无效</button>
+              <button id="pruneSitesBtn" class="btn danger sm hidden" title="一键移除已失效、空结果或被过滤的书源">清理无效</button>
               <button id="importSitesJsonBtn" class="btn sm">导入书源</button>
-              <button id="clearSitesBtn" class="btn ghost sm" title="清空已配置书源">清空</button>
+              <button id="exportSitesBtn" class="btn sm" title="导出书源 JSON">导出</button>
+              <button id="clearSitesBtn" class="btn danger sm" title="清空已配置书源">清空</button>
               <button id="newSiteBtn" class="btn primary sm">
                 <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
                 <span>添加</span>
@@ -236,46 +228,43 @@
         </div>
 
         <div class="settings-header">
-          <h1>偏好设置</h1>
-          <p class="muted">书库通过远端 Git 仓库托管同步，阅读进度与界面设置单独保存在本机。</p>
+          <h1>设置</h1>
         </div>
 
         <div class="setting-card">
           <div class="setting-card-head">
-            <h2>远端书库与同步</h2>
+            <h2>云端书库与同步</h2>
             <span id="gitStatusBadge" class="badge">未连接</span>
           </div>
 
           <div id="currentRemoteBox" class="remote-summary hidden"></div>
 
-          <div class="field-caption" style="margin-top:4px">连接或切换远端 Git 仓库（自动托管，免选本地目录）</div>
           <div class="input-row">
-            <input id="remoteUrlInput" type="text" placeholder="https://github.com/用户名/novel-library.git">
+            <input id="remoteUrlInput" type="text" placeholder="输入 Git 仓库地址，如 https://github.com/用户名/novel-library.git">
             <button id="connectRemoteBtn" class="btn primary">连接并同步</button>
             <button id="bindRemoteBtn" class="btn hidden" title="将当前书库绑定到该远端仓库">绑定到此仓库</button>
           </div>
 
           <div class="sync-action-bar">
-            <button id="setPullBtn" class="btn sm">从远端拉取 (Pull)</button>
-            <button id="setPushBtn" class="btn sm">提交并推送 (Push)</button>
+            <button id="setPullBtn" class="btn sm">拉取更新</button>
+            <button id="setPushBtn" class="btn sm">推送更改</button>
             <span class="sync-sep"></span>
-            <button id="createManagedBtn" class="btn ghost sm">新建托管书库</button>
-            <button id="openSampleBtn" class="btn ghost sm hidden">切换到示例书库</button>
+            <button id="createManagedBtn" class="btn ghost sm">新建空白书库</button>
+            <button id="openSampleBtn" class="btn ghost sm hidden">示例书库</button>
           </div>
 
           <div id="recentRemotesWrap" class="recent-wrap hidden">
-            <div class="field-caption">最近连接过的远端仓库</div>
+            <div class="field-caption">最近使用</div>
             <div id="recentRemotes" class="recent"></div>
           </div>
 
-          <details class="tech-details" style="margin-top:16px">
-            <summary><span>高级：本地托管副本位置</span><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></summary>
-            <p class="muted" style="margin:0 0 10px;font-size:12.5px">日常使用无需关心本地路径，所有书库由阅读器自动托管在数据目录下。</p>
+          <details class="tech-details" style="margin-top:14px">
+            <summary><span>高级：本机书库路径</span><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></summary>
             <div class="path-box" style="margin-bottom:10px">
               <code id="libPathDisplay">—</code>
-              <button id="revealBtn" class="btn ghost sm" type="button">打开目录</button>
+              <button id="revealBtn" class="btn sm" type="button">打开目录</button>
             </div>
-            <div class="field-caption">如需手动关联本机已有书库目录</div>
+            <div class="field-caption">关联已有本地书库文件夹</div>
             <div class="input-row">
               <input id="libPath" type="text" placeholder="本机已有书库路径">
               <button id="pickBtn" class="btn sm">浏览…</button>
@@ -284,10 +273,10 @@
             <label class="switch-row">
               <input type="checkbox" id="initLib">
               <span class="switch-ui"></span>
-              <span class="muted">若目录还不是书库，则初始化目录结构</span>
+              <span class="muted">若目录为空则初始化为新书库</span>
             </label>
             <div id="recentLibsWrap" class="recent-wrap hidden">
-              <div class="field-caption">历史本地目录</div>
+              <div class="field-caption">历史路径</div>
               <div id="recentLibs" class="recent"></div>
             </div>
           </details>
@@ -295,7 +284,7 @@
 
         <div class="setting-card">
           <div class="setting-card-head">
-            <h2>阅读排版</h2>
+            <h2>阅读外观</h2>
           </div>
 
           <div class="theme-picker" id="themePicker">
@@ -312,11 +301,6 @@
               <span>暗夜深色</span>
             </button>
           </div>
-          <select id="setTheme" class="sr-only" aria-hidden="true" tabindex="-1">
-            <option value="light">浅色</option>
-            <option value="sepia">护眼</option>
-            <option value="dark">深色</option>
-          </select>
 
           <div class="setting-rows">
             <div class="setting-row">
@@ -325,10 +309,6 @@
                 <button type="button" data-family="serif">宋体 · 衬线</button>
                 <button type="button" data-family="sans">黑体 · 无衬线</button>
               </div>
-              <select id="setFamily" class="sr-only" aria-hidden="true" tabindex="-1">
-                <option value="serif">宋体 / 衬线</option>
-                <option value="sans">黑体 / 无衬线</option>
-              </select>
             </div>
 
             <div class="setting-row">
@@ -348,33 +328,33 @@
           </div>
 
           <div class="read-preview" aria-label="排版预览">
-            <div class="preview-tag">实时排版预览</div>
+            <div class="preview-tag">实时预览</div>
             <p>风从沙丘背面翻过来，带着细碎的星砂，在夜里闪着微光。她把地图摊在膝上，顺着褪色的墨线慢慢往前描。</p>
           </div>
         </div>
 
         <div class="setting-card">
           <div class="setting-card-head">
-            <h2>书源与安全</h2>
+            <h2>书源安全</h2>
             <span id="scriptStatusBadge" class="badge ok">已关闭</span>
           </div>
           <label class="switch-row">
             <input type="checkbox" id="setEnableScripts">
             <span class="switch-ui"></span>
-            <span>启用 Legado 书源脚本（支持 <code>&lt;js&gt;</code> / <code>@js:</code> / <code>{{表达式}}</code>）</span>
+            <span>允许运行含脚本的书源</span>
           </label>
-          <p class="muted" style="margin:10px 0 0;font-size:12.5px;line-height:1.65">
-            默认关闭，且仅保存在本机，不会随书库同步到 Git。开启后允许导入并执行含脚本的 Legado 书源：脚本运行在隔离沙盒中（无本地文件与系统命令权限、禁止 <code>eval</code>/<code>Function</code> 逃逸、2.5 秒超时、<code>java.ajax</code> 禁止访问本机与局域网），并自动过滤 <code>webView</code>、验证码、登录墙与付费墙书源。请仅导入可信来源的书源。
+          <p class="muted" style="margin:8px 0 0;font-size:12.5px;line-height:1.6">
+            开启后可兼容带动态解析脚本的书源，所有脚本均在隔离沙盒中执行，仅建议用于信任来源。
           </p>
         </div>
 
         <div class="setting-card" id="aiSettingsCard">
           <div class="setting-card-head">
-            <h2>AI 找书 API</h2>
+            <h2>AI 找书接口</h2>
             <span id="aiStatusBadge" class="badge">未配置</span>
           </div>
           <div class="ai-presets" id="aiPresetBar">
-            <span class="muted" style="font-size:12px">快速填充：</span>
+            <span class="muted" style="font-size:12px">快捷模板：</span>
             <button type="button" class="badge tag" data-ai-preset="openai">OpenAI</button>
             <button type="button" class="badge tag" data-ai-preset="deepseek">DeepSeek</button>
             <button type="button" class="badge tag" data-ai-preset="kimi">Kimi</button>
@@ -386,7 +366,7 @@
             <div>
               <div class="field-caption">接口协议</div>
               <select id="setAiProvider">
-                <option value="openai">OpenAI 兼容（含 DeepSeek / Kimi / 中转站 / Ollama）</option>
+                <option value="openai">OpenAI 兼容（DeepSeek / Kimi / 中转站 / Ollama）</option>
                 <option value="gemini">Google Gemini 原生</option>
                 <option value="anthropic">Anthropic Claude 原生</option>
               </select>
@@ -396,31 +376,28 @@
               <input id="setAiModel" type="text" placeholder="如 gpt-4o-mini / deepseek-chat / gemini-2.5-flash">
             </div>
           </div>
-          <div class="field-caption" style="margin-top:10px">接口地址（Base URL，支持任意中转站或本地服务）</div>
+          <div class="field-caption" style="margin-top:10px">接口地址</div>
           <input id="setAiBaseUrl" type="text" placeholder="https://api.openai.com/v1">
-          <div class="field-caption" style="margin-top:10px">API Key（仅存本机，不写入书库）</div>
+          <div class="field-caption" style="margin-top:10px">API Key（仅保存在本机）</div>
           <div class="input-row">
             <input id="setAiApiKey" type="password" autocomplete="off" placeholder="sk-…（本地 Ollama 可留空）">
-            <button id="clearAiKeyBtn" class="btn ghost sm hidden" type="button">清除 Key</button>
+            <button id="clearAiKeyBtn" class="btn sm hidden" type="button">清除 Key</button>
           </div>
-          <label class="switch-row">
+          <label class="switch-row hidden" id="aiWebSearchRow">
             <input type="checkbox" id="setAiWebSearch">
             <span class="switch-ui"></span>
-            <span class="muted">启用联网搜索增强（Gemini 原生自动附带 Google Search；OpenAI 兼容请直接填联网模型名）</span>
+            <span class="muted">启用 Google 联网搜索（Gemini 原生）</span>
           </label>
           <div class="sync-action-bar">
             <button id="saveAiBtn" class="btn primary sm" type="button">保存配置</button>
             <button id="testAiBtn" class="btn sm" type="button">测试连接</button>
             <span id="aiTestResult" class="muted" style="font-size:12.5px"></span>
           </div>
-          <p class="muted" style="margin:10px 0 0;font-size:12px;line-height:1.6">
-            API 配置与密钥仅保存在本机数据目录（<code>settings.json</code>），不会同步到 Git 书库。AI 检索结果仍会先以「待核实」存入 <code>to-find/</code>，由你亲自核对后再转正。
-          </p>
         </div>
 
         <div class="setting-card">
           <div class="setting-card-head">
-            <h2>软件更新</h2>
+            <h2>软件更新与数据</h2>
             <span id="updateStatusBadge" class="badge">当前版本</span>
           </div>
           <div id="updateSummary" class="remote-summary"></div>
@@ -432,24 +409,24 @@
           <label class="switch-row">
             <input type="checkbox" id="setAutoCheck">
             <span class="switch-ui"></span>
-            <span class="muted">启动时后台静默检查更新（断网不影响使用）</span>
+            <span class="muted">启动时后台检查更新</span>
           </label>
           <label class="switch-row">
             <input type="checkbox" id="setAutoApply">
             <span class="switch-ui"></span>
-            <span class="muted">检测到新版本时自动下载并重启生效（仅本地无代码改动时）</span>
+            <span class="muted">发现新版本时自动下载并更新</span>
           </label>
-        </div>
-
-        <div class="setting-card">
-          <div class="setting-card-head">
-            <h2>本机阅读数据</h2>
+          <div class="sync-action-bar" style="margin-top:12px">
+            <button id="clearCacheBtn" class="btn sm" type="button">清除阅读缓存</button>
+            <span id="cacheSizeLabel" class="muted" style="font-size:12.5px"></span>
           </div>
-          <p class="muted" style="margin:0 0 10px">阅读进度、界面设置与章节缓存保存在独立数据目录，不会提交进你的书库仓库：</p>
-          <div class="path-box">
-            <code id="dataDir"></code>
-            <button id="copyDataDirBtn" class="btn ghost sm" type="button">复制路径</button>
-          </div>
+          <details class="tech-details" id="dataDirDetails" style="margin-top:14px">
+            <summary><span>高级：本机数据与缓存目录</span><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></summary>
+            <div class="path-box">
+              <code id="dataDir"></code>
+              <button id="copyDataDirBtn" class="btn sm" type="button">复制路径</button>
+            </div>
+          </details>
         </div>
       </div>
     </section>
@@ -538,6 +515,10 @@
           <button type="button" id="rTocRefreshBtn" class="btn ghost sm hidden" title="重新从书源拉取最新目录">刷新</button>
         </span>
       </div>
+      <div id="rTocSourceBar" class="toc-source-bar hidden">
+        <label for="rSourceSelect" class="muted">书源</label>
+        <select id="rSourceSelect" aria-label="切换在线书源"></select>
+      </div>
       <ul></ul>
     </aside>
 
@@ -587,6 +568,7 @@
         </button>
       </div>
       <div id="modalBody"></div>
+      <div id="modalError" class="modal-error hidden" role="alert"></div>
       <div class="modal-actions">
         <button type="button" id="modalCancelBtn" class="btn">取消</button>
         <button type="submit" value="ok" class="btn primary" id="modalOk">保存</button>
@@ -614,16 +596,16 @@
           <rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>
         </svg>
       </div>
-      <h1 id="authTitle">星光书斋 · 访问验证</h1>
-      <p class="muted">当前服务运行在私有云模式，请输入访问密码解锁你的书架与阅读进度。</p>
+      <h1 id="authTitle">NovelReader</h1>
+      <p class="muted">请输入访问密码解锁你的私人书架与阅读进度。</p>
       <form id="authForm" class="auth-form">
         <input id="authPassword" type="password" autocomplete="current-password" placeholder="请输入访问密码" required>
         <div id="authError" class="auth-error hidden"></div>
-        <button id="authSubmitBtn" type="submit" class="btn primary lg">进入书斋</button>
+        <button id="authSubmitBtn" type="submit" class="btn primary lg">进入书架</button>
       </form>
     </div>
   </div>
-  <div id="toast" role="status" aria-live="polite"></div>
+  <div id="toast" popover="manual" role="status" aria-live="polite"></div>
   <script src="/app.js"></script>
 </body>
 </html>

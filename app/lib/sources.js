@@ -2,9 +2,9 @@
 // 站内书源引擎（零第三方依赖）：支持内置公开站点、OPDS 1.2/2.0 电子书库、自定义 JSON/HTML 规则。
 // 遵循公开访问原则：遇到验证码/反爬拦截时直接报告状态，绝不尝试绕过。
 const { str, toList } = require('./util');
-const { getProxyUrl, fetchWithProxy } = require('./proxy');
+const { getProxyUrl, fetchWithProxy, stripCrossOriginHeaders } = require('./proxy');
 const legado = require('./legado');
-const { assertSafeAjaxUrl } = require('./script-sandbox');
+const { assertSafeAjaxUrl, assertSafeUrl } = require('./script-sandbox');
 
 const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const APP_UA = 'NovelReader/0.2 (Personal local ebook reader)';
@@ -77,10 +77,8 @@ function encodeGbkPercent(input) {
   return out;
 }
 
-function assertHttpUrl(raw) {
-  const u = new URL(String(raw || '').trim());
-  if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('只支持 http/https 链接');
-  return u.href;
+function assertHttpUrl(raw, blockPrivate = false) {
+  return assertSafeUrl(raw, { blockPrivate });
 }
 
 function formatNetError(e) {
@@ -98,52 +96,73 @@ function formatNetError(e) {
   return code ? `网络请求失败（${code}：${detail}）` : detail;
 }
 
-async function httpFetchOnce(safeUrl, fullHeaders, isLocal, timeoutMs, maxBytes) {
+async function httpFetchOnce(safeUrl, fullHeaders, isLocal, timeoutMs, maxBytes, blockPrivate = false) {
   let proxyErr = null;
   if (!isLocal && getProxyUrl()) {
     try {
-      const pr = await fetchWithProxy(safeUrl, { headers: fullHeaders, timeoutMs, maxBytes });
+      const pr = await fetchWithProxy(safeUrl, {
+        headers: fullHeaders,
+        timeoutMs,
+        maxBytes,
+        onRedirect: (nextUrl) => assertHttpUrl(nextUrl, blockPrivate),
+      });
       if (pr) return pr;
     } catch (e) {
+      if (e && (e.status === 400 || e.status === 403)) throw e;
       proxyErr = e;
     }
   }
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  try {
-    const res = await fetch(safeUrl, {
-      redirect: 'follow',
-      signal: ctrl.signal,
-      headers: fullHeaders,
-    });
-    const len = Number(res.headers.get('content-length') || 0);
-    if (len > maxBytes) throw new Error(`响应体积过大（超过 ${Math.round(maxBytes / 1024 / 1024)} MB）`);
-    const chunks = [];
-    let total = 0;
-    if (res.body && typeof res.body.getReader === 'function') {
-      const reader = res.body.getReader();
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        total += value.byteLength;
-        if (total > maxBytes) { reader.cancel().catch(() => {}); throw new Error(`响应体积超过上限（${Math.round(maxBytes / 1024 / 1024)} MB）`); }
-        chunks.push(Buffer.from(value));
+  let cur = safeUrl;
+  let curHeaders = fullHeaders;
+  for (let hop = 0; hop < 6; hop++) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const res = await fetch(cur, {
+        redirect: 'manual',
+        signal: ctrl.signal,
+        headers: curHeaders,
+      });
+      if (res.status >= 300 && res.status < 400) {
+        const loc = res.headers.get('location');
+        if (loc) {
+          const prevOrigin = new URL(cur).origin;
+          cur = assertHttpUrl(new URL(loc, cur).href, blockPrivate);
+          if (new URL(cur).origin !== prevOrigin) curHeaders = stripCrossOriginHeaders(curHeaders);
+          continue;
+        }
       }
-    } else {
-      const b = Buffer.from(await res.arrayBuffer());
-      if (b.length > maxBytes) throw new Error('响应体积超过上限');
-      chunks.push(b);
+      const len = Number(res.headers.get('content-length') || 0);
+      if (len > maxBytes) throw new Error(`响应体积过大（超过 ${Math.round(maxBytes / 1024 / 1024)} MB）`);
+      const chunks = [];
+      let total = 0;
+      if (res.body && typeof res.body.getReader === 'function') {
+        const reader = res.body.getReader();
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+          if (total > maxBytes) { reader.cancel().catch(() => {}); throw new Error(`响应体积超过上限（${Math.round(maxBytes / 1024 / 1024)} MB）`); }
+          chunks.push(Buffer.from(value));
+        }
+      } else {
+        const b = Buffer.from(await res.arrayBuffer());
+        if (b.length > maxBytes) throw new Error('响应体积超过上限');
+        chunks.push(b);
+      }
+      return { status: res.status, url: res.url || cur, contentType: res.headers.get('content-type') || '', buf: Buffer.concat(chunks) };
+    } catch (e) {
+      if (e && (e.status === 400 || e.status === 403)) throw e;
+      throw e || proxyErr;
+    } finally {
+      clearTimeout(timer);
     }
-    return { status: res.status, url: res.url || safeUrl, contentType: res.headers.get('content-type') || '', buf: Buffer.concat(chunks) };
-  } catch (e) {
-    throw e || proxyErr;
-  } finally {
-    clearTimeout(timer);
   }
+  throw new Error('重定向次数过多');
 }
 
-async function httpFetch(url, { ua = BROWSER_UA, headers = {}, timeoutMs = 15000, maxBytes = 8 * 1024 * 1024, retries = 2 } = {}) {
-  const safeUrl = assertHttpUrl(url);
+async function httpFetch(url, { ua = BROWSER_UA, headers = {}, timeoutMs = 15000, maxBytes = 8 * 1024 * 1024, retries = 2, blockPrivate = false } = {}) {
+  const safeUrl = assertHttpUrl(url, blockPrivate);
   const fullHeaders = {
     'User-Agent': ua,
     'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.7',
@@ -155,8 +174,9 @@ async function httpFetch(url, { ua = BROWSER_UA, headers = {}, timeoutMs = 15000
   let lastErr = null;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      return await httpFetchOnce(safeUrl, fullHeaders, isLocal, timeoutMs, maxBytes);
+      return await httpFetchOnce(safeUrl, fullHeaders, isLocal, timeoutMs, maxBytes, blockPrivate);
     } catch (e) {
+      if (e && (e.status === 400 || e.status === 403)) throw e;
       lastErr = e;
       const msg = `${e && e.code || ''} ${e && e.cause && e.cause.code || ''} ${e && e.message || ''}`;
       const retryable = /ECONNRESET|ETIMEDOUT|UND_ERR_SOCKET|TLS|socket disconnected/i.test(msg);
@@ -293,14 +313,14 @@ function parseOpdsJson(data, baseUrl, site) {
   return items;
 }
 
-async function runOpds(site, query) {
+async function runOpds(site, query, opts = {}) {
   const q = str(query);
   const feedUrl = q && site.searchUrl
     ? (site.searchUrl.includes('{q}') ? site.searchUrl.replace(/\{q\}/g, encodeURIComponent(q)) : site.searchUrl + encodeURIComponent(q))
     : (site.feedUrl || site.homeUrl || site.searchUrl);
   if (!feedUrl) throw new Error('OPDS 书源未配置 Feed 地址');
   const headers = (site.rule && site.rule.headers && typeof site.rule.headers === 'object') ? site.rule.headers : {};
-  const r = await httpFetch(feedUrl, { ua: APP_UA, headers, timeoutMs: 15000 });
+  const r = await httpFetch(feedUrl, { ua: APP_UA, headers, timeoutMs: 15000, blockPrivate: !!opts.blockPrivate });
   if (r.status === 401 || r.status === 403) throw new Error(`该 OPDS 书库需要认证或拒绝访问（HTTP ${r.status}）`);
   if (r.status >= 400) throw new Error(`OPDS 请求失败（HTTP ${r.status}）`);
   const text = r.buf.toString('utf8');
@@ -337,14 +357,14 @@ function renderTemplate(tpl, obj) {
   return v === undefined || v === null ? '' : (Array.isArray(v) ? v.join('、') : String(v));
 }
 
-async function runCustomJson(site, query) {
+async function runCustomJson(site, query, opts = {}) {
   const q = str(query);
   const rule = site.rule || {};
   const baseTpl = q ? (site.searchUrl || site.feedUrl) : (site.feedUrl || site.searchUrl);
   if (!baseTpl) throw new Error('自定义 JSON 书源未配置接口地址');
   if (!q && baseTpl.includes('{q}')) return [];
   const url = baseTpl.replace(/\{q\}/g, encodeURIComponent(q));
-  const r = await httpFetch(url, { headers: rule.headers || {}, timeoutMs: 15000 });
+  const r = await httpFetch(url, { headers: rule.headers || {}, timeoutMs: 15000, blockPrivate: !!opts.blockPrivate });
   if (r.status >= 400) throw new Error(`接口返回 HTTP ${r.status}`);
   const data = JSON.parse(r.buf.toString('utf8'));
   const list = rule.listPath ? getByPath(data, rule.listPath) : data;
@@ -373,14 +393,14 @@ function safeRegex(pattern, flags = 'i') {
   return new RegExp(pattern, flags);
 }
 
-async function runCustomHtml(site, query) {
+async function runCustomHtml(site, query, opts = {}) {
   const q = str(query);
   const rule = site.rule || {};
   const tpl = q ? (site.searchUrl || site.homeUrl) : (site.feedUrl || '');
   if (!tpl) return [];
   const encQ = /gb/i.test(rule.queryCharset || '') ? encodeGbkPercent(q) : encodeURIComponent(q);
   const url = tpl.replace(/\{q\}/g, encQ);
-  const r = await httpFetch(url, { headers: rule.headers || {}, timeoutMs: 15000 });
+  const r = await httpFetch(url, { headers: rule.headers || {}, timeoutMs: 15000, blockPrivate: !!opts.blockPrivate });
   const html = decodeHtmlBuf(r.buf, r.contentType, rule.charset);
   if (isAntiBotPage(r.status, html)) throw new Error('该站点启用了防爬或人机验证，无法直连解析');
   const itemRe = safeRegex(rule.itemRegex, 'gi');
@@ -408,9 +428,6 @@ async function runCustomHtml(site, query) {
   return items;
 }
 
-/* ---------------- 通用书源驱动（不内置任何第三方站点） ---------------- */
-const BUILTIN_DRIVERS = {};
-
 function canDirectSearch(site) {
   const d = site && site.driver;
   if (!d) return false;
@@ -428,9 +445,9 @@ function canBrowse(site) {
 
 async function queryOneSite(site, query, opts = {}) {
   const d = site.driver || 'link';
-  if (d === 'opds') return runOpds(site, query);
-  if (d === 'json') return runCustomJson(site, query);
-  if (d === 'html') return runCustomHtml(site, query);
+  if (d === 'opds') return runOpds(site, query, opts);
+  if (d === 'json') return runCustomJson(site, query, opts);
+  if (d === 'html') return runCustomHtml(site, query, opts);
   if (d === 'legado') {
     const legadoOpts = (typeof opts.getSourceState === 'function' || typeof opts.onSourceStateChange === 'function')
       ? {
@@ -610,13 +627,14 @@ async function probeSites(sites, opts = {}) {
 }
 
 /** 从远程 HTTP/HTTPS URL 拉取书源 JSON 原文（自动支持系统代理，绝不执行脚本） */
-async function fetchJsonText(url) {
+async function fetchJsonText(url, opts = {}) {
   const r = await httpFetch(url, {
     ua: BROWSER_UA,
     headers: { Accept: 'application/json, text/plain;q=0.9, */*;q=0.5' },
     timeoutMs: 45000,
     maxBytes: 12 * 1024 * 1024,
     retries: 3,
+    blockPrivate: !!(opts && opts.blockPrivate),
   });
   if (r.status === 403 || r.status === 429) {
     throw new Error(`远程书源接口拒绝访问（HTTP ${r.status}，可能启用了防爬验证或限流）`);
@@ -631,8 +649,14 @@ async function fetchJsonText(url) {
 }
 
 /** 安全下载 EPUB 或 TXT 直链并校验内容格式 */
-async function downloadEbook(url, preferredFormat, headers = {}) {
-  const r = await httpFetch(url, { ua: APP_UA, headers, timeoutMs: 35000, maxBytes: 120 * 1024 * 1024 });
+async function downloadEbook(url, preferredFormat, headers = {}, opts = {}) {
+  const r = await httpFetch(url, {
+    ua: APP_UA,
+    headers,
+    timeoutMs: 35000,
+    maxBytes: 120 * 1024 * 1024,
+    blockPrivate: !!(opts && opts.blockPrivate),
+  });
   if (r.status >= 400) throw new Error(`下载正文失败（HTTP ${r.status}）`);
   const ct = r.contentType.toLowerCase();
   const isZip = r.buf.length >= 4 && r.buf[0] === 0x50 && r.buf[1] === 0x4b;
@@ -773,5 +797,4 @@ module.exports = {
   fetchLegadoToc: (site, bookUrl, opts) => legado.fetchLegadoToc(site, bookUrl, encodeGbkPercent, opts),
   fetchLegadoChapter: (site, chapterUrl, opts) => legado.fetchLegadoChapter(site, chapterUrl, encodeGbkPercent, opts),
   pullLegadoBookToTxt: (site, pullOpts, rtOpts) => legado.pullLegadoBookToTxt(site, pullOpts, encodeGbkPercent, rtOpts),
-  BUILTIN_DRIVERS: Object.keys(BUILTIN_DRIVERS),
 };

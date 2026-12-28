@@ -51,6 +51,32 @@ function readWindowsProxy() {
   return val;
 }
 
+function maskProxyUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  try {
+    const u = new URL(s);
+    if (u.username || u.password) {
+      u.username = '';
+      u.password = '';
+    }
+    return u.href.replace(/\/$/, '');
+  } catch {
+    return '';
+  }
+}
+
+function stripCrossOriginHeaders(headers) {
+  if (!headers || typeof headers !== 'object') return {};
+  const out = {};
+  for (const [k, v] of Object.entries(headers)) {
+    const low = k.toLowerCase();
+    if (low === 'authorization' || low === 'cookie' || low === 'referer' || low === 'proxy-authorization') continue;
+    out[k] = v;
+  }
+  return out;
+}
+
 function getProxyUrl() {
   const fromEnv = normalizeProxy(
     process.env.HTTPS_PROXY || process.env.https_proxy ||
@@ -206,10 +232,15 @@ async function fetchWithProxy(url, opts = {}) {
     const r = await requestViaHttpProxy(cur, proxy, curOpts);
     if (r.setCookies && r.setCookies.length) allCookies.push(...r.setCookies);
     if (r.status >= 300 && r.status < 400 && r.location) {
+      const prevOrigin = new URL(cur).origin;
       cur = new URL(r.location, cur).href;
       if (typeof opts.onRedirect === 'function') opts.onRedirect(cur);
+      const crossOrigin = new URL(cur).origin !== prevOrigin;
+      const nextHeaders = crossOrigin ? stripCrossOriginHeaders(curOpts.headers) : curOpts.headers;
       if (r.status === 301 || r.status === 302 || r.status === 303) {
-        curOpts = { ...curOpts, method: 'GET', body: undefined };
+        curOpts = { ...curOpts, headers: nextHeaders, method: 'GET', body: undefined };
+      } else if (crossOrigin) {
+        curOpts = { ...curOpts, headers: nextHeaders };
       }
       continue;
     }
@@ -218,4 +249,4 @@ async function fetchWithProxy(url, opts = {}) {
   throw new Error('重定向次数过多');
 }
 
-module.exports = { getProxyUrl, gitEnv, fetchWithProxy, normalizeProxy };
+module.exports = { getProxyUrl, maskProxyUrl, stripCrossOriginHeaders, gitEnv, fetchWithProxy, normalizeProxy };

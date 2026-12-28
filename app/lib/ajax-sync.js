@@ -2,7 +2,7 @@
 // 供 script-sandbox 的 java.ajax / java.post / java.connect / java.get 使用的独立短生命周期同步 HTTP 请求助手。
 // 初始地址与每次重定向跳转均校验 isPrivateHost，防止通过 302 绕过 SSRF 防护。
 const fs = require('fs');
-const { getProxyUrl, fetchWithProxy } = require('./proxy');
+const { getProxyUrl, fetchWithProxy, stripCrossOriginHeaders } = require('./proxy');
 const { assertSafeAjaxUrl } = require('./script-sandbox');
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -61,6 +61,7 @@ function formatErr(e) {
       }
     }
 
+    let curHeaders = headers;
     const allCookies = [];
     for (let hop = 0; hop < 6; hop++) {
       const ctrl = new AbortController();
@@ -70,7 +71,7 @@ function formatErr(e) {
         res = await fetch(url, {
           method,
           body,
-          headers,
+          headers: curHeaders,
           redirect: 'manual',
           signal: ctrl.signal,
         });
@@ -82,7 +83,9 @@ function formatErr(e) {
       if (res.status >= 300 && res.status < 400) {
         const loc = res.headers.get('location');
         if (loc) {
+          const prevOrigin = new URL(url).origin;
           url = assertSafeAjaxUrl(new URL(loc, url).href);
+          if (new URL(url).origin !== prevOrigin) curHeaders = stripCrossOriginHeaders(curHeaders);
           if (res.status === 301 || res.status === 302 || res.status === 303) {
             method = 'GET';
             body = undefined;
