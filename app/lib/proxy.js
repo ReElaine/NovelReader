@@ -2,6 +2,7 @@
 // 自动检测本机代理（环境变量 + Windows 系统代理），提供零依赖 HTTP/HTTPS 代理请求与 Git 代理环境。
 const http = require('http');
 const https = require('https');
+const path = require('path');
 const tls = require('tls');
 const zlib = require('zlib');
 const { execFileSync } = require('child_process');
@@ -30,14 +31,15 @@ function normalizeProxy(raw) {
   }
 }
 
-function readWindowsProxy() {
+function readWindowsProxy(force = false) {
   if (process.platform !== 'win32') return '';
   const now = Date.now();
-  if (now - cachedWinProxy.at < 30000) return cachedWinProxy.value;
+  if (!force && now - cachedWinProxy.at < 5000) return cachedWinProxy.value;
   let val = '';
   try {
+    const regExe = process.env.WINDIR ? path.join(process.env.WINDIR, 'System32', 'reg.exe') : 'reg.exe';
     const out = execFileSync(
-      'reg.exe',
+      regExe,
       ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'],
       { encoding: 'utf8', timeout: 2000, windowsHide: true }
     );
@@ -77,13 +79,13 @@ function stripCrossOriginHeaders(headers) {
   return out;
 }
 
-function getProxyUrl() {
+function getProxyUrl(opts = {}) {
   const fromEnv = normalizeProxy(
     process.env.HTTPS_PROXY || process.env.https_proxy ||
     process.env.HTTP_PROXY || process.env.http_proxy ||
     process.env.ALL_PROXY || process.env.all_proxy
   );
-  return fromEnv || readWindowsProxy();
+  return fromEnv || readWindowsProxy(!!(opts && opts.fresh));
 }
 
 function gitEnv() {
@@ -106,7 +108,7 @@ function decodeBody(buf, encoding) {
   return buf;
 }
 
-function requestViaHttpProxy(targetUrl, proxyUrl, { method = 'GET', body, headers = {}, timeoutMs = 15000, maxBytes = 8 * 1024 * 1024 } = {}) {
+function requestViaHttpProxy(targetUrl, proxyUrl, { method = 'GET', body, headers = {}, timeoutMs = 15000, idleTimeoutMs = 0, maxBytes = 8 * 1024 * 1024 } = {}) {
   const target = new URL(targetUrl);
   const proxy = new URL(proxyUrl);
   const proxyPort = Number(proxy.port) || (proxy.protocol === 'https:' ? 443 : 80);
@@ -123,10 +125,13 @@ function requestViaHttpProxy(targetUrl, proxyUrl, { method = 'GET', body, header
     let settled = false;
     let activeReq = null;
     let tunnelSock = null;
+    let idleTimer = null;
+    const effectiveIdle = idleTimeoutMs > 0 ? Math.min(timeoutMs, idleTimeoutMs) : Math.min(timeoutMs, 35000);
     const done = (err, val) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (idleTimer) clearTimeout(idleTimer);
       if (err) {
         try { if (activeReq) activeReq.destroy(); } catch { /* ignore */ }
         try { if (tunnelSock) tunnelSock.destroy(); } catch { /* ignore */ }
@@ -135,14 +140,21 @@ function requestViaHttpProxy(targetUrl, proxyUrl, { method = 'GET', body, header
         resolve(val);
       }
     };
-    const timer = setTimeout(() => done(new Error('请求超时')), timeoutMs);
+    const resetIdle = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => done(Object.assign(new Error('连接或下载长时间无响应'), { code: 'ETIMEDOUT' })), effectiveIdle);
+    };
+    const timer = setTimeout(() => done(Object.assign(new Error('请求超时'), { code: 'ETIMEDOUT' })), timeoutMs);
+    resetIdle();
 
     const handleRes = (res) => {
+      resetIdle();
       const len = Number(res.headers['content-length'] || 0);
       if (len > maxBytes) return done(new Error(`响应体积过大（超过 ${Math.round(maxBytes / 1024 / 1024)} MB）`));
       const chunks = [];
       let total = 0;
       res.on('data', (c) => {
+        resetIdle();
         total += c.length;
         if (total > maxBytes) { res.destroy(); done(new Error('响应体积超过上限')); return; }
         chunks.push(c);
@@ -167,6 +179,11 @@ function requestViaHttpProxy(targetUrl, proxyUrl, { method = 'GET', body, header
       reqHeaders['Content-Length'] = bodyBuf.length;
     }
 
+    const markProxyErr = (e) => {
+      if (e && (e.code === 'ECONNREFUSED' || e.code === 'EHOSTUNREACH')) e.isProxyConnectError = true;
+      return e;
+    };
+
     if (target.protocol === 'http:') {
       if (proxyAuth) reqHeaders['Proxy-Authorization'] = proxyAuth;
       reqHeaders.Host = target.host;
@@ -177,7 +194,7 @@ function requestViaHttpProxy(targetUrl, proxyUrl, { method = 'GET', body, header
         path: target.href,
         headers: reqHeaders,
       }, handleRes);
-      activeReq.on('error', (e) => done(e));
+      activeReq.on('error', (e) => done(markProxyErr(e)));
       if (bodyBuf) activeReq.write(bodyBuf);
       activeReq.end();
       return;
@@ -195,6 +212,7 @@ function requestViaHttpProxy(targetUrl, proxyUrl, { method = 'GET', body, header
     });
     activeReq = conn;
     conn.on('connect', (res, socket) => {
+      resetIdle();
       tunnelSock = socket;
       if (res.statusCode !== 200) {
         return done(new Error(`代理 CONNECT 失败（HTTP ${res.statusCode}）`));
@@ -217,13 +235,13 @@ function requestViaHttpProxy(targetUrl, proxyUrl, { method = 'GET', body, header
       if (bodyBuf) inner.write(bodyBuf);
       inner.end();
     });
-    conn.on('error', (e) => done(e));
+    conn.on('error', (e) => done(markProxyErr(e)));
     conn.end();
   });
 }
 
 async function fetchWithProxy(url, opts = {}) {
-  const proxy = getProxyUrl();
+  const proxy = getProxyUrl({ fresh: !!(opts && opts.freshProxy) });
   if (!proxy) return null;
   let cur = url;
   let curOpts = { ...opts };

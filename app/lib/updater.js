@@ -2,6 +2,9 @@
 // 阅读器自身自动更新（安装版走 GitHub Releases 校验升级，源码版保留 Git fast-forward）。
 const fs = require('fs');
 const path = require('path');
+const http = require('http');
+const https = require('https');
+const zlib = require('zlib');
 const crypto = require('crypto');
 const { execFile, spawn } = require('child_process');
 const { readJson, writeJson, writeFileAtomic, nowIso, sanitizeFilename } = require('./util');
@@ -119,7 +122,112 @@ function isAllowedUpdateUrl(url, localOrigin = '') {
   }
 }
 
-async function httpGetBuf(url, { headers = {}, timeoutMs = 20000, maxBytes = 16 * 1024 * 1024, localOrigin = '' } = {}) {
+function describeNetError(err) {
+  if (!err) return '未知网络错误';
+  const cause = err.cause && typeof err.cause === 'object' ? err.cause : null;
+  const code = String((cause && cause.code) || err.code || '').trim();
+  const rawMsg = String(err.message || '').trim();
+  const causeMsg = cause && cause.message ? String(cause.message).trim() : '';
+  if (err.name === 'AbortError' || code === 'ETIMEDOUT' || code === 'UND_ERR_CONNECT_TIMEOUT' || code === 'UND_ERR_BODY_TIMEOUT' || /超时/.test(rawMsg)) {
+    return '连接或下载超时';
+  }
+  if (code === 'ECONNRESET' || code === 'EPIPE' || code === 'UND_ERR_SOCKET' || /socket hang up/i.test(rawMsg)) {
+    return `网络连接被中断（${code || 'ECONNRESET'}）`;
+  }
+  if (code === 'ECONNREFUSED') {
+    return err.isProxyConnectError ? '系统代理端口拒绝连接（ECONNREFUSED）' : '目标服务器拒绝连接（ECONNREFUSED）';
+  }
+  if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') {
+    return `域名解析失败（${code}）`;
+  }
+  if (code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' || code === 'CERT_HAS_EXPIRED' || code === 'DEPTH_ZERO_SELF_SIGNED_CERT') {
+    return `TLS 证书校验失败（${code}）`;
+  }
+  if (causeMsg && causeMsg !== rawMsg) return `${causeMsg}${code ? ` (${code})` : ''}`;
+  if (rawMsg && rawMsg !== 'fetch failed') return code && !rawMsg.includes(code) ? `${rawMsg} (${code})` : rawMsg;
+  return code ? `网络请求失败（${code}）` : '网络请求失败';
+}
+
+function decodeHttpBody(buf, encoding) {
+  const enc = String(encoding || '').toLowerCase().trim();
+  try {
+    if (enc === 'gzip' || enc === 'x-gzip') return zlib.gunzipSync(buf);
+    if (enc === 'deflate') return zlib.inflateSync(buf);
+    if (enc === 'br') return zlib.brotliDecompressSync(buf);
+  } catch { /* keep raw bytes */ }
+  return buf;
+}
+
+function directRequestOnce(targetUrl, { headers = {}, timeoutMs = 20000, idleTimeoutMs = 0, maxBytes = 16 * 1024 * 1024 } = {}) {
+  const u = new URL(targetUrl);
+  const mod = u.protocol === 'https:' ? https : http;
+  const effectiveIdle = idleTimeoutMs > 0 ? Math.min(timeoutMs, idleTimeoutMs) : Math.min(timeoutMs, 35000);
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let idleTimer = null;
+    let req = null;
+    const done = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(overallTimer);
+      if (idleTimer) clearTimeout(idleTimer);
+      if (err) {
+        try { if (req) req.destroy(); } catch { /* ignore */ }
+        reject(err);
+      } else {
+        resolve(val);
+      }
+    };
+    const resetIdle = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => done(Object.assign(new Error('连接或下载长时间无响应'), { code: 'ETIMEDOUT' })), effectiveIdle);
+    };
+    const overallTimer = setTimeout(() => done(Object.assign(new Error('请求超时'), { code: 'ETIMEDOUT' })), timeoutMs);
+    resetIdle();
+
+    req = mod.request({
+      protocol: u.protocol,
+      hostname: u.hostname,
+      port: u.port || (u.protocol === 'https:' ? 443 : 80),
+      path: u.pathname + u.search,
+      method: 'GET',
+      headers,
+    }, (res) => {
+      resetIdle();
+      const status = res.statusCode || 0;
+      if (status >= 300 && status < 400 && res.headers.location) {
+        res.resume();
+        return done(null, { status, headers: res.headers, location: String(res.headers.location), buf: Buffer.alloc(0) });
+      }
+      const cl = Number(res.headers['content-length'] || 0);
+      if (cl > maxBytes) {
+        res.destroy();
+        return done(httpError(502, `更新包体积超过上限 (${Math.round(maxBytes / 1024 / 1024)} MB)`));
+      }
+      const chunks = [];
+      let total = 0;
+      res.on('data', (c) => {
+        resetIdle();
+        total += c.length;
+        if (total > maxBytes) {
+          res.destroy();
+          done(httpError(502, '更新包体积超过上限'));
+          return;
+        }
+        chunks.push(c);
+      });
+      res.on('end', () => {
+        const raw = Buffer.concat(chunks);
+        done(null, { status, headers: res.headers, location: '', buf: decodeHttpBody(raw, res.headers['content-encoding']) });
+      });
+      res.on('error', (e) => done(e));
+    });
+    req.on('error', (e) => done(e));
+    req.end();
+  });
+}
+
+async function httpGetBufOnce(url, { headers = {}, timeoutMs = 20000, maxBytes = 16 * 1024 * 1024, localOrigin = '', useProxy = true } = {}) {
   const checkUrl = (u) => {
     if (!isAllowedUpdateUrl(u, localOrigin)) throw httpError(400, `不安全的更新下载地址：${u}`);
   };
@@ -127,42 +235,73 @@ async function httpGetBuf(url, { headers = {}, timeoutMs = 20000, maxBytes = 16 
   const reqHeaders = { 'User-Agent': 'NovelReader-Updater/1.0', ...headers };
   const parsed = new URL(String(url).trim());
   const isLocal = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost';
-  const viaProxy = isLocal ? null : await fetchWithProxy(url, {
-    headers: reqHeaders,
-    timeoutMs,
-    maxBytes,
-    onRedirect: (nextUrl) => checkUrl(nextUrl),
-  });
-  if (viaProxy) {
-    return { status: viaProxy.status, buf: viaProxy.buf, headers: viaProxy.headers || {} };
+  if (useProxy && !isLocal) {
+    try {
+      const viaProxy = await fetchWithProxy(url, {
+        headers: reqHeaders,
+        timeoutMs,
+        maxBytes,
+        freshProxy: true,
+        onRedirect: (nextUrl) => checkUrl(nextUrl),
+      });
+      if (viaProxy) {
+        return { status: viaProxy.status, buf: viaProxy.buf, headers: viaProxy.headers || {} };
+      }
+    } catch (e) {
+      // 若系统代理配置了已关闭的端口（ECONNREFUSED），自动回退直连尝试一次
+      if (!e || !e.isProxyConnectError) throw e;
+    }
   }
   let cur = url;
   let curHeaders = reqHeaders;
   for (let hop = 0; hop < 6; hop++) {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-    try {
-      const res = await fetch(cur, { headers: curHeaders, signal: ctrl.signal, redirect: 'manual' });
-      if (res.status >= 300 && res.status < 400) {
-        const loc = res.headers.get('location');
-        if (loc) {
-          const prevOrigin = new URL(cur).origin;
-          cur = new URL(loc, cur).href;
-          checkUrl(cur);
-          if (new URL(cur).origin !== prevOrigin) curHeaders = stripCrossOriginHeaders(curHeaders);
-          continue;
-        }
-      }
-      const cl = Number(res.headers.get('content-length') || 0);
-      if (cl > maxBytes) throw httpError(502, `更新包体积超过上限 (${Math.round(maxBytes / 1024 / 1024)} MB)`);
-      const buf = Buffer.from(await res.arrayBuffer());
-      if (buf.length > maxBytes) throw httpError(502, '更新包体积超过上限');
-      return { status: res.status, buf, headers: res.headers };
-    } finally {
-      clearTimeout(timer);
+    const res = await directRequestOnce(cur, { headers: curHeaders, timeoutMs, maxBytes });
+    if (res.status >= 300 && res.status < 400 && res.location) {
+      const prevOrigin = new URL(cur).origin;
+      cur = new URL(res.location, cur).href;
+      checkUrl(cur);
+      if (new URL(cur).origin !== prevOrigin) curHeaders = stripCrossOriginHeaders(curHeaders);
+      continue;
     }
+    return { status: res.status, buf: res.buf, headers: res.headers };
   }
   throw httpError(502, '更新下载重定向次数过多');
+}
+
+function isTransientNetError(e) {
+  if (!e) return false;
+  if (e.status && e.status < 500) return false;
+  const code = String((e.cause && e.cause.code) || e.code || '');
+  if (['ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'EAI_AGAIN', 'ENOTFOUND', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_SOCKET'].includes(code)) return true;
+  const m = String(e.message || '');
+  return /超时|中断|hang up|fetch failed|长时间无响应/i.test(m);
+}
+
+async function httpGetBuf(url, opts = {}) {
+  const maxAttempts = Math.max(1, (opts.retries ?? 2) + 1);
+  let lastErr = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const res = await httpGetBufOnce(url, opts);
+      if (attempt < maxAttempts && (res.status === 502 || res.status === 503 || res.status === 504)) {
+        await new Promise((r) => setTimeout(r, 600 * attempt));
+        continue;
+      }
+      return res;
+    } catch (e) {
+      lastErr = e;
+      if (attempt >= maxAttempts || !isTransientNetError(e)) throw e;
+      await new Promise((r) => setTimeout(r, 600 * attempt));
+    }
+  }
+  throw lastErr;
+}
+
+function proxyHintSuffix() {
+  const p = maskProxyUrl(getProxyUrl({ fresh: true }));
+  return p
+    ? `；当前已检测到代理 ${p}`
+    : '；当前未检测到系统代理，如使用代理软件请开启「系统代理」后重试，或点击「手动下载」';
 }
 
 function selectReleaseAssets(assets, arch) {
@@ -198,7 +337,7 @@ async function getInfo(appRoot, opts = {}) {
       currentDate: installMeta && installMeta.installedAt ? String(installMeta.installedAt).slice(0, 10) : '',
       currentSubject: '',
       dirty: false,
-      proxy: maskProxyUrl(getProxyUrl()),
+      proxy: maskProxyUrl(getProxyUrl({ fresh: true })),
     };
   }
 
@@ -212,7 +351,7 @@ async function getInfo(appRoot, opts = {}) {
     currentDate: '',
     currentSubject: '',
     dirty: false,
-    proxy: maskProxyUrl(getProxyUrl()),
+    proxy: maskProxyUrl(getProxyUrl({ fresh: true })),
   };
   const info = { ...base };
   try {
@@ -247,10 +386,10 @@ async function checkUpdate(appRoot, opts = {}) {
     const apiUrl = `${apiBase}/repos/${info.repo}/releases/latest`;
     let res;
     try {
-      res = await httpGetBuf(apiUrl, { headers: { Accept: 'application/vnd.github+json' }, timeoutMs: 20000, maxBytes: 2 * 1024 * 1024, localOrigin });
+      res = await httpGetBuf(apiUrl, { headers: { Accept: 'application/vnd.github+json' }, timeoutMs: 20000, maxBytes: 2 * 1024 * 1024, localOrigin, retries: 1 });
     } catch (e) {
       if (e && e.status) throw e;
-      throw httpError(502, '检查更新失败（无法连接 GitHub Releases）：' + e.message);
+      throw httpError(502, `检查更新失败（无法连接 GitHub Releases：${describeNetError(e)}${proxyHintSuffix()}）`);
     }
     if (res.status === 404) {
       return { ...info, hasUpdate: false, behindCount: 0, commits: [], checkedAt: nowIso(), note: '暂未发布正式安装包版本' };
@@ -367,14 +506,34 @@ async function applyUpdate(appRoot, opts = {}) {
       throw httpError(502, '该版本缺少 SHA256SUMS 校验清单，出于安全考虑已拒绝自动安装');
     }
     const localOrigin = allowedLocalOrigin(opts);
-    const dl = await httpGetBuf(chk.assetUrl, { timeoutMs: 180000, maxBytes: 150 * 1024 * 1024, localOrigin });
-    if (dl.status >= 400) throw httpError(502, `下载安装包失败（HTTP ${dl.status}）`);
+    if (!isAllowedUpdateUrl(chk.assetUrl, localOrigin)) {
+      throw httpError(400, `不安全的更新下载地址：${chk.assetUrl}`);
+    }
+    if (!isAllowedUpdateUrl(chk.shaSumsUrl, localOrigin)) {
+      throw httpError(400, `不安全的校验清单地址：${chk.shaSumsUrl}`);
+    }
 
-    const shaRes = await httpGetBuf(chk.shaSumsUrl, { timeoutMs: 20000, maxBytes: 512 * 1024, localOrigin });
+    let shaRes;
+    try {
+      shaRes = await httpGetBuf(chk.shaSumsUrl, { timeoutMs: 25000, maxBytes: 512 * 1024, localOrigin, retries: 2 });
+    } catch (e) {
+      if (e && e.status) throw e;
+      throw httpError(502, `下载校验清单失败（${describeNetError(e)}${proxyHintSuffix()}）`);
+    }
     if (shaRes.status >= 400) throw httpError(502, `下载校验清单失败（HTTP ${shaRes.status}）`);
     const sums = parseSha256Sums(shaRes.buf.toString('utf8'));
     const expected = sums[chk.assetName];
     if (!expected) throw httpError(502, `SHA256SUMS 中缺少 ${chk.assetName} 的校验值`);
+
+    let dl;
+    try {
+      dl = await httpGetBuf(chk.assetUrl, { timeoutMs: 180000, maxBytes: 150 * 1024 * 1024, localOrigin, retries: 2 });
+    } catch (e) {
+      if (e && e.status) throw e;
+      throw httpError(502, `下载安装包失败（${describeNetError(e)}${proxyHintSuffix()}）`);
+    }
+    if (dl.status >= 400) throw httpError(502, `下载安装包失败（HTTP ${dl.status}）`);
+
     const actual = crypto.createHash('sha256').update(dl.buf).digest('hex').toLowerCase();
     if (actual !== expected) throw httpError(502, '安装包校验失败（SHA-256 不匹配），已取消更新');
 
@@ -450,4 +609,5 @@ module.exports = {
   readVersion,
   compareSemver,
   parseSha256Sums,
+  describeNetError,
 };

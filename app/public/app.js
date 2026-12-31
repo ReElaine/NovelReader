@@ -587,14 +587,15 @@ function renderAppUpdate() {
     </div>
     ${u.note ? `<div class="muted" style="font-size:12.5px">${esc(u.note)}</div>` : ''}
     ${u.dirty ? '<div class="muted" style="font-size:12px;color:var(--warn)">检测到当前源码目录有未提交改动，无法自动覆盖更新。</div>' : ''}
-    ${(!isRelease && (u.currentHash || u.proxy)) ? `<details class="tech-details" style="margin-top:8px;padding-top:8px"><summary><span>版本与网络详情</span>${IC.chev}</summary><div class="kv"><div>分支</div><div><code>${esc(u.branch || 'main')} · ${esc(u.currentHash || '—')}</code></div>${u.proxy ? `<div>代理</div><div><code>${esc(u.proxy)}</code></div>` : ''}</div></details>` : ''}`;
+    <details class="tech-details" style="margin-top:8px;padding-top:8px"><summary><span>版本与网络详情</span>${IC.chev}</summary><div class="kv">${isRelease ? `<div>仓库</div><div><code>${esc(u.repo || 'ReElaine/NovelReader')}</code></div>` : `<div>分支</div><div><code>${esc(u.branch || 'main')} · ${esc(u.currentHash || '—')}</code></div>`}<div>网络代理</div><div><code>${esc(u.proxy || '直连（未检测到系统代理）')}</code></div></div></details>`;
 
   if (hasUpdate && isRelease) {
     box.classList.remove('hidden');
     const sizeText = u.assetSize ? ` · ${fmtBytes(u.assetSize)}` : '';
     const pubDate = u.publishedAt ? ` · ${String(u.publishedAt).slice(0, 10)}` : '';
     box.innerHTML = `<div><strong>新版本 v${esc(u.latestVersion)}${esc(pubDate)}${esc(sizeText)}</strong>${u.assetName ? ` <span class="muted">(${esc(u.assetName)})</span>` : ''}</div>
-      ${u.releaseNotes ? `<div class="update-notes">${esc(u.releaseNotes)}</div>` : '<div class="muted" style="margin-top:4px">包含最新桌面体验与问题修复。</div>'}`;
+      ${u.releaseNotes ? `<div class="update-notes">${esc(u.releaseNotes)}</div>` : '<div class="muted" style="margin-top:4px">包含最新桌面体验与问题修复。</div>'}
+      ${u.releaseUrl ? `<div style="margin-top:8px"><button type="button" class="link-btn" data-open-release="${esc(u.releaseUrl)}">前往 GitHub Releases 手动下载 ↗</button></div>` : ''}`;
   } else if (hasUpdate && u.commits && u.commits.length) {
     box.classList.remove('hidden');
     box.innerHTML = `<div><strong>可更新内容（最新 ${esc(u.remoteHash || '')}）</strong></div>
@@ -684,7 +685,8 @@ function showUpdateModal() {
   const summaryHtml = isRel
     ? `<p class="confirm-msg">检测到 NovelReader 新版本：<code>v${esc(u.version)}</code> → <code>v${esc(u.latestVersion)}</code>${u.assetSize ? `（${esc(fmtBytes(u.assetSize))}）` : ''}。</p>
        ${u.releaseNotes ? `<div class="update-commits"><div class="update-notes">${esc(u.releaseNotes)}</div></div>` : ''}
-       ${!u.assetUrl ? '<p class="confirm-sub" style="margin-top:10px;color:var(--warn)">该版本未找到 Windows 安装包，请前往 GitHub Releases 手动下载。</p>' : '<p class="confirm-sub" style="margin-top:10px">点击「立即更新并重启」会自动下载并校验 SHA-256，静默覆盖程序文件后重新打开，你的书库与阅读进度不会受影响。</p>'}`
+       ${!u.assetUrl ? '<p class="confirm-sub" style="margin-top:10px;color:var(--warn)">该版本未找到 Windows 安装包，请前往 GitHub Releases 手动下载。</p>' : '<p class="confirm-sub" style="margin-top:10px">点击「立即更新并重启」会自动下载并校验 SHA-256，静默覆盖程序文件后重新打开，你的书库与阅读进度不会受影响。</p>'}
+       ${u.releaseUrl ? `<p class="confirm-sub" style="margin-top:6px"><button type="button" class="link-btn" data-open-release="${esc(u.releaseUrl)}">若自动下载受网络影响，点此前往 GitHub Releases 手动下载 ↗</button></p>` : ''}`
     : `<p class="confirm-msg">检测到 NovelReader 新版本（落后 <strong>${u.behindCount}</strong> 个提交，<code>${esc(u.currentHash)}</code> → <code>${esc(u.remoteHash)}</code>）。</p>
        ${u.commits && u.commits.length ? `<div class="update-commits"><ul>${u.commits.map((c) => `<li><span class="c-hash">${esc(c.hash)}</span><span>${esc(c.subject)}</span><span class="c-date">${esc(c.date)}</span></li>`).join('')}</ul></div>` : ''}
        ${u.dirty ? '<p class="confirm-sub" style="margin-top:10px;color:var(--warn)">阅读器本地目录有未提交修改，无法自动覆盖；请先提交或还原本地修改。</p>' : '<p class="confirm-sub" style="margin-top:10px">更新完成后会自动重启并刷新当前页面，你的书库与阅读进度不会受影响。</p>'}`;
@@ -3779,6 +3781,13 @@ function bind() {
   $('#appUpdateBtn').onclick = () => showUpdateModal();
   $('#checkUpdateBtn').onclick = guard(() => checkAppUpdate(false));
   $('#applyUpdateBtn').onclick = guard(applyAppUpdate);
+  document.addEventListener('click', guard(async (e) => {
+    const relBtn = e.target.closest('[data-open-release]');
+    if (relBtn && relBtn.dataset.openRelease) {
+      e.preventDefault();
+      await openUrl(relBtn.dataset.openRelease);
+    }
+  }));
   $('#setAutoCheck').onchange = guard((e) => updateSettings({ autoCheckUpdate: e.target.checked }, true));
   $('#setAutoApply').onchange = guard((e) => updateSettings({ autoApplyUpdate: e.target.checked }, true));
   $('#setEnableScripts').onchange = guard(async (e) => {

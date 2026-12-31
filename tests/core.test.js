@@ -3400,3 +3400,78 @@ test('Phase 4 功能补齐与边界收尾回归：换源阅读、资产清理/�
   assert.strictEqual(resOurs.library.name, '本机优先版');
   await req(appB, 'POST', '/api/library/sync/push', { message: 'push ours' });
 });
+
+test('自动更新网络容错：瞬断自动重试成功，持续失败返回清晰中文原因而非裸 fetch failed', async () => {
+  const http = require('http');
+  const crypto = require('crypto');
+  const updater = require('../app/lib/updater');
+
+  assert.ok(updater.describeNetError(Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }) })).includes('ECONNRESET'));
+
+  const appDir = freshDir('upd-retry-root');
+  const dataDir = freshDir('upd-retry-data');
+  fs.writeFileSync(path.join(appDir, 'package.json'), JSON.stringify({ name: 'novel-reader', version: '0.1.0', repository: 'ReElaine/NovelReader' }));
+  fs.writeFileSync(path.join(appDir, 'install-meta.json'), JSON.stringify({ channel: 'release', repo: 'ReElaine/NovelReader', version: '0.1.0' }));
+
+  const exeName = `NovelReader-Setup-v0.2.0-win-${process.arch}.exe`;
+  const exeBuf = Buffer.from('MZ-fake-retry-installer-payload');
+  const exeSha = crypto.createHash('sha256').update(exeBuf).digest('hex');
+
+  let dlHits = 0;
+  let alwaysDrop = false;
+  let srvBase = '';
+  const srv = http.createServer((mreq, mres) => {
+    if (mreq.url === '/repos/ReElaine/NovelReader/releases/latest') {
+      mres.writeHead(200, { 'Content-Type': 'application/json' });
+      mres.end(JSON.stringify({
+        tag_name: 'v0.2.0',
+        assets: [
+          { name: exeName, size: exeBuf.length, browser_download_url: `${srvBase}/dl/${exeName}` },
+          { name: 'SHA256SUMS.txt', size: 128, browser_download_url: `${srvBase}/dl/SHA256SUMS.txt` },
+        ],
+      }));
+      return;
+    }
+    if (mreq.url === '/dl/SHA256SUMS.txt') {
+      mres.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+      mres.end(`${exeSha}  ${exeName}\n`);
+      return;
+    }
+    if (mreq.url === `/dl/${exeName}`) {
+      dlHits++;
+      if (alwaysDrop || dlHits === 1) {
+        mreq.socket.destroy();
+        return;
+      }
+      mres.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+      mres.end(exeBuf);
+      return;
+    }
+    mres.writeHead(404);
+    mres.end('not found');
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  srvBase = `http://127.0.0.1:${srv.address().port}`;
+
+  try {
+    // 1. 首次下载中途断连 -> 自动重试第 2 次成功
+    let launchedPath = '';
+    const ok = await updater.applyUpdate(appDir, {
+      dataDir,
+      apiBase: srvBase,
+      launchInstaller: async (p) => { launchedPath = p; },
+    });
+    assert.strictEqual(ok.updated, true);
+    assert.strictEqual(dlHits, 2);
+    assert.ok(launchedPath && fs.existsSync(launchedPath));
+
+    // 2. 持续断连 -> 抛出清晰中文 502 错误（包含「下载安装包失败」，绝不是裸 fetch failed）
+    alwaysDrop = true;
+    await assert.rejects(
+      updater.applyUpdate(appDir, { dataDir, apiBase: srvBase, launchInstaller: async () => {} }),
+      (err) => err && err.status === 502 && /下载安装包失败/.test(err.message) && !/^fetch failed$/i.test(err.message)
+    );
+  } finally {
+    srv.close();
+  }
+});
