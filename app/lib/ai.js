@@ -51,7 +51,7 @@ function normalizeAiConfig(raw = {}) {
   return { provider, baseUrl, model, apiKey, webSearch, temperature };
 }
 
-function validateAiConfig(cfg) {
+function validateAiConfig(cfg, { requireModel = true } = {}) {
   let u;
   try {
     u = new URL(cfg.baseUrl);
@@ -64,13 +64,95 @@ function validateAiConfig(cfg) {
   if (isCloudMetadataHost(u.hostname)) {
     throw Object.assign(new Error('出于安全限制，禁止将 AI 接口指向云元数据服务地址'), { status: 403 });
   }
-  if (!cfg.model) {
+  if (requireModel && !cfg.model) {
     throw Object.assign(new Error('请先填写模型名称（例如 gpt-4o-mini / deepseek-chat / gemini-2.5-flash）'), { status: 400 });
   }
   if (!cfg.apiKey && !isLocalHostUrl(cfg.baseUrl)) {
-    throw Object.assign(new Error('请先在「设置 → AI 找书 API」填写 API Key（本地 Ollama/localhost 可留空）'), { status: 400 });
+    throw Object.assign(new Error('请先在「设置 → AI 找书接口」填写 API Key（本地 Ollama/localhost 可留空）'), { status: 400 });
   }
   return u;
+}
+
+function buildModelsRequest(cfg) {
+  let base = cfg.baseUrl.replace(/\/+$/, '');
+  const headers = { Accept: 'application/json' };
+
+  if (cfg.provider === 'gemini') {
+    base = base.replace(/\/models\/[^/]+:generateContent$/i, '');
+    const u = new URL(`${base}/models`);
+    if (!u.searchParams.has('pageSize')) u.searchParams.set('pageSize', '100');
+    if (cfg.apiKey) headers['x-goog-api-key'] = cfg.apiKey;
+    return { url: u.href, headers };
+  }
+
+  if (cfg.provider === 'anthropic') {
+    base = base.replace(/\/messages$/i, '');
+    const u = new URL(`${base}/models`);
+    if (!u.searchParams.has('limit')) u.searchParams.set('limit', '100');
+    if (cfg.apiKey) headers['x-api-key'] = cfg.apiKey;
+    headers['anthropic-version'] = '2023-06-01';
+    return { url: u.href, headers };
+  }
+
+  base = base.replace(/\/chat\/completions$/i, '');
+  const url = /\/models$/i.test(base) ? base : `${base}/models`;
+  if (cfg.apiKey) headers.Authorization = `Bearer ${cfg.apiKey}`;
+  return { url, headers };
+}
+
+const NON_CHAT_MODEL_RE = /(?:^|[-/_:])(embedding|text-embedding|whisper|tts|dall-e|moderation|omni-moderation|transcribe|imagen|veo|aqa|babbage|davinci)(?:$|[-/_:\d])/i;
+
+function parseModelsResponse(provider, data) {
+  const seen = new Set();
+  const out = [];
+  const push = (id, label = '') => {
+    const cleanId = str(id);
+    if (!cleanId || seen.has(cleanId)) return;
+    seen.add(cleanId);
+    const cleanLabel = str(label);
+    out.push({ id: cleanId, ...(cleanLabel && cleanLabel !== cleanId ? { label: cleanLabel } : {}) });
+  };
+
+  if (provider === 'gemini') {
+    const list = Array.isArray(data && data.models) ? data.models : (Array.isArray(data && data.data) ? data.data : []);
+    for (const m of list) {
+      if (!m || typeof m !== 'object') continue;
+      if (Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.length && !m.supportedGenerationMethods.includes('generateContent')) {
+        continue;
+      }
+      const id = str(m.name || m.id).replace(/^models\//i, '');
+      if (!id || NON_CHAT_MODEL_RE.test(id)) continue;
+      push(id, m.displayName || m.display_name || '');
+    }
+    const gemRank = (id) => {
+      const ver = /gemini-(\d+(?:\.\d+)?)/i.exec(id);
+      const vNum = ver ? Number(ver[1]) : 0;
+      const isFlash = /flash/i.test(id) ? 0.2 : 0;
+      const isPro = /pro/i.test(id) ? 0.15 : 0;
+      const isPreview = /exp|preview|latest/i.test(id) ? -0.02 : 0.05;
+      return vNum * 10 + isFlash + isPro + isPreview;
+    };
+    out.sort((a, b) => (gemRank(b.id) - gemRank(a.id)) || a.id.localeCompare(b.id));
+    return out.slice(0, 200);
+  }
+
+  const rawList = Array.isArray(data && data.data)
+    ? data.data
+    : (Array.isArray(data && data.models) ? data.models : (Array.isArray(data) ? data : []));
+  const all = [];
+  for (const m of rawList) {
+    if (typeof m === 'string') { all.push({ id: m, label: '' }); continue; }
+    if (!m || typeof m !== 'object') continue;
+    const id = str(m.id || m.name || m.model);
+    if (id) all.push({ id, label: str(m.display_name || m.displayName || '') });
+  }
+  const chatOnly = all.filter((m) => !NON_CHAT_MODEL_RE.test(m.id));
+  const picked = chatOnly.length ? chatOnly : all;
+  for (const m of picked) push(m.id, m.label);
+  if (provider === 'openai') {
+    out.sort((a, b) => a.id.localeCompare(b.id));
+  }
+  return out.slice(0, 200);
 }
 
 function buildRequest(cfg, { system, prompt, maxTokens = 4096 }) {
@@ -166,22 +248,22 @@ function extractReplyText(provider, data) {
   return '';
 }
 
-async function postJson(url, { headers, body, timeoutMs = 90000, fetchImpl = null }) {
+async function requestJson(url, { method = 'POST', headers, body, timeoutMs = 90000, fetchImpl = null }) {
   if (typeof fetchImpl === 'function') {
-    const res = await fetchImpl(url, { method: 'POST', headers, body, timeoutMs });
+    const res = await fetchImpl(url, { method, headers, ...(body !== undefined ? { body } : {}), timeoutMs });
     return { status: res.status, text: typeof res.text === 'function' ? await res.text() : String(res.text || '') };
   }
   const isLocal = isLocalHostUrl(url);
-  if (!isLocal && getProxyUrl()) {
+  if (!isLocal && getProxyUrl({ fresh: true })) {
     try {
-      const pr = await fetchWithProxy(url, { method: 'POST', headers, body, timeoutMs, maxBytes: 8 * 1024 * 1024 });
+      const pr = await fetchWithProxy(url, { method, headers, ...(body !== undefined ? { body } : {}), timeoutMs, maxBytes: 8 * 1024 * 1024, freshProxy: true });
       if (pr) return { status: pr.status, text: pr.buf.toString('utf8') };
     } catch { /* fallback to direct */ }
   }
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const res = await fetch(url, { method: 'POST', headers, body, redirect: 'follow', signal: ctrl.signal });
+    const res = await fetch(url, { method, headers, ...(body !== undefined ? { body } : {}), redirect: 'follow', signal: ctrl.signal });
     const text = await res.text();
     return { status: res.status, text };
   } catch (e) {
@@ -193,12 +275,41 @@ async function postJson(url, { headers, body, timeoutMs = 90000, fetchImpl = nul
   }
 }
 
+async function listAiModels(rawCfg, { fetchImpl = null } = {}) {
+  const cfg = normalizeAiConfig(rawCfg);
+  validateAiConfig(cfg, { requireModel: false });
+  const req = buildModelsRequest(cfg);
+  const t0 = Date.now();
+  const res = await requestJson(req.url, { method: 'GET', headers: req.headers, timeoutMs: 25000, fetchImpl });
+  const latencyMs = Date.now() - t0;
+  if (res.status < 200 || res.status >= 300) {
+    if (res.status === 404) {
+      throw Object.assign(new Error('当前接口不支持自动获取模型列表（HTTP 404），请手动填写模型名称'), { status: 400 });
+    }
+    throw Object.assign(new Error(extractApiError(res.status, res.text)), { status: res.status >= 400 && res.status < 500 ? 400 : 502 });
+  }
+  let data;
+  try {
+    data = JSON.parse(res.text);
+  } catch {
+    throw Object.assign(new Error('模型列表接口返回的不是有效的 JSON，请检查接口地址'), { status: 502 });
+  }
+  const models = parseModelsResponse(cfg.provider, data);
+  return {
+    ok: true,
+    provider: cfg.provider,
+    models,
+    count: models.length,
+    latencyMs,
+  };
+}
+
 async function callAi(rawCfg, { system = '', prompt = '', maxTokens = 4096, timeoutMs = 90000, fetchImpl = null } = {}) {
   const cfg = normalizeAiConfig(rawCfg);
   validateAiConfig(cfg);
   const req = buildRequest(cfg, { system, prompt, maxTokens });
   const t0 = Date.now();
-  const res = await postJson(req.url, { headers: req.headers, body: req.body, timeoutMs, fetchImpl });
+  const res = await requestJson(req.url, { method: 'POST', headers: req.headers, body: req.body, timeoutMs, fetchImpl });
   const latencyMs = Date.now() - t0;
   if (res.status < 200 || res.status >= 300) {
     throw Object.assign(new Error(extractApiError(res.status, res.text)), { status: res.status >= 400 && res.status < 500 ? 400 : 502 });
@@ -245,6 +356,9 @@ module.exports = {
   normalizeAiConfig,
   validateAiConfig,
   buildRequest,
+  buildModelsRequest,
+  parseModelsResponse,
+  listAiModels,
   callAi,
   testAiConnection,
 };

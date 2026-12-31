@@ -140,6 +140,7 @@ const S = {
   exploreCats: {}, exploreActive: null, exploreExpanded: false, exploreFilter: '', detectingExploreId: '',
   newKeys: new Set(), knownKeys: null,
   reader: null, prompt: {}, aiAsking: false, aiAskCtrl: null, aiSummary: {},
+  aiModels: [], aiModelsSig: '', aiModelsLoading: false, aiModelsSeq: 0,
   jobs: [], jobHandled: new Set(), jobPollTimer: null,
   authRequired: false, remoteMode: false, wakeLock: null,
 };
@@ -392,6 +393,103 @@ function syncAiWebSearchVisibility() {
   const prov = $('#setAiProvider');
   if (!row || !prov) return;
   row.classList.toggle('hidden', prov.value !== 'gemini');
+}
+
+function currentAiSig() {
+  const p = ($('#setAiProvider') && $('#setAiProvider').value) || 'openai';
+  const u = (($('#setAiBaseUrl') && $('#setAiBaseUrl').value) || '').trim().replace(/\/+$/, '');
+  return `${p}|${u}`;
+}
+
+function clearAiModelsUi() {
+  S.aiModels = [];
+  S.aiModelsSig = '';
+  const dl = $('#aiModelDatalist');
+  if (dl) dl.innerHTML = '';
+  const row = $('#aiModelPickerRow');
+  if (row) row.classList.add('hidden');
+  const sel = $('#aiModelSelect');
+  if (sel) sel.innerHTML = '';
+}
+
+function readAiForm() {
+  const rawKey = ($('#setAiApiKey') && $('#setAiApiKey').value.trim()) || '';
+  const provider = ($('#setAiProvider') && $('#setAiProvider').value) || 'openai';
+  return {
+    aiProvider: provider,
+    aiBaseUrl: (($('#setAiBaseUrl') && $('#setAiBaseUrl').value) || '').trim(),
+    aiModel: (($('#setAiModel') && $('#setAiModel').value) || '').trim(),
+    aiWebSearch: provider === 'gemini' ? !!($('#setAiWebSearch') && $('#setAiWebSearch').checked) : false,
+    ...(rawKey ? { aiApiKey: rawKey } : {}),
+  };
+}
+
+async function fetchAiModels({ silent = false } = {}) {
+  const btn = $('#fetchAiModelsBtn');
+  const out = $('#aiTestResult');
+  const sig = currentAiSig();
+  const seq = ++S.aiModelsSeq;
+  S.aiModelsLoading = true;
+  if (btn) { btn.disabled = true; btn.textContent = '检测中…'; }
+  if (!silent && out) out.textContent = '正在获取可用模型…';
+  try {
+    const r = await api('/api/ai/models', { body: readAiForm() });
+    if (seq !== S.aiModelsSeq) return null;
+    const list = Array.isArray(r.models) ? r.models : [];
+    S.aiModels = list;
+    S.aiModelsSig = sig;
+    const inp = $('#setAiModel');
+    if (list.length && inp && !inp.value.trim()) {
+      inp.value = list[0].id;
+    }
+    renderAiModelPicker();
+    if (list.length) {
+      if (out && (!silent || !out.textContent)) out.textContent = `已检测到 ${list.length} 个可用模型`;
+      if (!silent) toast(`已检测到 ${list.length} 个可用模型，可直接在下拉框切换`);
+    } else if (!silent) {
+      if (out) out.textContent = '接口未返回模型列表，请手动填写模型名称';
+      toast('未检测到可用模型，请手动输入模型名称', true);
+    }
+    return list;
+  } catch (e) {
+    if (seq !== S.aiModelsSeq) return null;
+    if (!silent) {
+      if (out) out.textContent = `获取模型失败：${e.message}`;
+      throw e;
+    }
+    return null;
+  } finally {
+    if (seq === S.aiModelsSeq) {
+      S.aiModelsLoading = false;
+      if (btn) { btn.disabled = false; btn.textContent = '获取模型'; }
+    }
+  }
+}
+
+function renderAiModelPicker() {
+  const dl = $('#aiModelDatalist');
+  const row = $('#aiModelPickerRow');
+  const sel = $('#aiModelSelect');
+  const inp = $('#setAiModel');
+  if (!dl || !row || !sel || !inp) return;
+  const list = Array.isArray(S.aiModels) ? S.aiModels : [];
+  if (!list.length || S.aiModelsSig !== currentAiSig()) {
+    dl.innerHTML = '';
+    row.classList.add('hidden');
+    sel.innerHTML = '';
+    return;
+  }
+  dl.innerHTML = list.map((m) => `<option value="${esc(m.id)}">${esc(m.label || m.id)}</option>`).join('');
+  const cur = inp.value.trim();
+  const hasCur = list.some((m) => m.id === cur);
+  sel.innerHTML = [
+    `<option value="" ${!hasCur ? 'selected' : ''}>已检测到 ${list.length} 个可用模型，点击选择…</option>`,
+    ...list.map((m) => {
+      const txt = m.label ? `${m.id}（${m.label}）` : m.id;
+      return `<option value="${esc(m.id)}" ${m.id === cur ? 'selected' : ''}>${esc(txt)}</option>`;
+    }),
+  ].join('');
+  row.classList.remove('hidden');
 }
 
 let settingsTimer;
@@ -3597,7 +3695,12 @@ function switchView(v) {
   $$('.view').forEach((el) => el.classList.toggle('hidden', el.id !== 'view-' + v));
   document.documentElement.scrollTop = 0;
   document.body.scrollTop = 0;
-  if (v === 'settings') refreshCacheInfo();
+  if (v === 'settings') {
+    refreshCacheInfo();
+    if (isAiConfigured() && S.aiModelsSig !== currentAiSig() && !S.aiModelsLoading) {
+      fetchAiModels({ silent: true });
+    }
+  }
   // 首次切入「挑书」且已有可逛书单源时，自动载入首批书单或首个推荐频道
   if (v === 'sites' && S.lib && !S.discoverTouched && !S.discoverLoading && S.sites.some(isBrowsableSite)) {
     const feedSites = S.sites.filter((s) => s.driver === 'opds' || ((s.driver === 'json' || s.driver === 'html') && s.feedUrl));
@@ -3816,27 +3919,45 @@ function bind() {
   $('#aiPresetBar').onclick = (e) => {
     const b = e.target.closest('[data-ai-preset]');
     if (!b) return;
-    const p = AI_PRESETS[b.dataset.aiPreset];
+    const key = b.dataset.aiPreset;
+    const p = AI_PRESETS[key];
     if (!p) return;
     $('#setAiProvider').value = p.provider;
     $('#setAiBaseUrl').value = p.baseUrl;
     $('#setAiModel').value = p.model;
     $('#aiTestResult').textContent = '';
+    clearAiModelsUi();
     syncAiWebSearchVisibility();
-    toast(`已填充 ${b.textContent} 模板，填好 API Key 后点「保存配置」`);
+    if (key === 'ollama') {
+      toast('已填充本地 Ollama 模板，正在自动检测本地模型…');
+      fetchAiModels({ silent: true });
+    } else {
+      toast(`已填充 ${b.textContent} 模板，填好 API Key 后可自动检测可用模型`);
+    }
   };
-  $('#setAiProvider').onchange = () => syncAiWebSearchVisibility();
-  const readAiForm = () => {
-    const rawKey = $('#setAiApiKey').value.trim();
-    const provider = $('#setAiProvider').value;
-    return {
-      aiProvider: provider,
-      aiBaseUrl: $('#setAiBaseUrl').value.trim(),
-      aiModel: $('#setAiModel').value.trim(),
-      aiWebSearch: provider === 'gemini' ? $('#setAiWebSearch').checked : false,
-      ...(rawKey ? { aiApiKey: rawKey } : {}),
-    };
+  $('#setAiProvider').onchange = () => {
+    clearAiModelsUi();
+    syncAiWebSearchVisibility();
   };
+  $('#setAiBaseUrl').onchange = () => {
+    if (S.aiModelsSig !== currentAiSig()) clearAiModelsUi();
+  };
+  $('#setAiApiKey').onchange = () => {
+    const k = $('#setAiApiKey').value.trim();
+    if (k.length >= 8 && !S.aiModelsLoading) {
+      fetchAiModels({ silent: true });
+    }
+  };
+  $('#setAiModel').oninput = () => {
+    const sel = $('#aiModelSelect');
+    if (!sel || !S.aiModels.length) return;
+    const cur = $('#setAiModel').value.trim();
+    sel.value = S.aiModels.some((m) => m.id === cur) ? cur : '';
+  };
+  $('#aiModelSelect').onchange = (e) => {
+    if (e.target.value) $('#setAiModel').value = e.target.value;
+  };
+  $('#fetchAiModelsBtn').onclick = guard(() => fetchAiModels({ silent: false }));
   $('#saveAiBtn').onclick = guard(async () => {
     const patch = readAiForm();
     await updateSettings(patch, true);
@@ -3844,11 +3965,13 @@ function bind() {
     applySettings();
     renderFindDetail();
     toast('AI 接口配置已保存');
+    if (S.aiModelsSig !== currentAiSig()) fetchAiModels({ silent: true });
   });
   $('#clearAiKeyBtn').onclick = guard(async () => {
     await updateSettings({ aiClearApiKey: true }, true);
     $('#setAiApiKey').value = '';
     $('#aiTestResult').textContent = '';
+    clearAiModelsUi();
     applySettings();
     renderFindDetail();
     toast('已清除本机保存的 API Key');
@@ -3862,6 +3985,7 @@ function bind() {
       const r = await api('/api/ai/test', { body: readAiForm() });
       out.textContent = `连接成功 · ${r.model} · ${r.latencyMs}ms`;
       toast(`AI 接口连接成功（${r.latencyMs}ms）`);
+      if (S.aiModelsSig !== currentAiSig()) fetchAiModels({ silent: true });
     } catch (e) {
       out.textContent = `失败：${e.message}`;
       throw e;

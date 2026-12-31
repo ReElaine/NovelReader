@@ -887,6 +887,38 @@ function createApp(opts = {}) {
     });
   }
 
+  function resolveEffectiveAiConfig(body) {
+    const b = body && typeof body === 'object' ? body : {};
+    const eff = {
+      ...store.settings,
+      ...(b.aiProvider !== undefined ? { aiProvider: b.aiProvider } : {}),
+      ...(b.aiBaseUrl !== undefined ? { aiBaseUrl: b.aiBaseUrl } : {}),
+      ...(b.aiModel !== undefined ? { aiModel: b.aiModel } : {}),
+      ...(b.aiWebSearch !== undefined ? { aiWebSearch: b.aiWebSearch } : {}),
+      ...(b.aiTemperature !== undefined ? { aiTemperature: b.aiTemperature } : {}),
+    };
+    const storedCfg = ai.normalizeAiConfig(store.settings);
+    const effCfg = ai.normalizeAiConfig(eff);
+    const sameOrigin = (a, c) => {
+      try { return new URL(a).origin === new URL(c).origin; } catch { return false; }
+    };
+    const allowStoredKey = sameOrigin(effCfg.baseUrl, storedCfg.baseUrl);
+    if (b.aiClearApiKey === true) eff.aiApiKey = '';
+    else if (str(b.aiApiKey)) eff.aiApiKey = str(b.aiApiKey);
+    else if (!allowStoredKey) {
+      eff.aiApiKey = '';
+      if (store.settings.aiApiKey) {
+        let isLocal = false;
+        try {
+          const h = new URL(effCfg.baseUrl).hostname.toLowerCase();
+          isLocal = h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]';
+        } catch { /* let validateAiConfig report bad URL */ }
+        if (!isLocal) throw httpError(400, '切换 AI 接口地址或服务商时，为保护密钥安全，请重新填写 API Key');
+      }
+    }
+    return eff;
+  }
+
   const routes = {
     'GET /api/ping': () => (remoteMode
       ? { app: 'novelreader', ok: true, remoteMode: true }
@@ -1009,35 +1041,13 @@ function createApp(opts = {}) {
     },
 
     'POST /api/ai/test': async ({ body }) => {
-      const b = body && typeof body === 'object' ? body : {};
-      const eff = {
-        ...store.settings,
-        ...(b.aiProvider !== undefined ? { aiProvider: b.aiProvider } : {}),
-        ...(b.aiBaseUrl !== undefined ? { aiBaseUrl: b.aiBaseUrl } : {}),
-        ...(b.aiModel !== undefined ? { aiModel: b.aiModel } : {}),
-        ...(b.aiWebSearch !== undefined ? { aiWebSearch: b.aiWebSearch } : {}),
-        ...(b.aiTemperature !== undefined ? { aiTemperature: b.aiTemperature } : {}),
-      };
-      const storedCfg = ai.normalizeAiConfig(store.settings);
-      const effCfg = ai.normalizeAiConfig(eff);
-      const sameOrigin = (a, c) => {
-        try { return new URL(a).origin === new URL(c).origin; } catch { return false; }
-      };
-      const allowStoredKey = sameOrigin(effCfg.baseUrl, storedCfg.baseUrl);
-      if (b.aiClearApiKey === true) eff.aiApiKey = '';
-      else if (str(b.aiApiKey)) eff.aiApiKey = str(b.aiApiKey);
-      else if (!allowStoredKey) {
-        eff.aiApiKey = '';
-        if (store.settings.aiApiKey) {
-          let isLocal = false;
-          try {
-            const h = new URL(effCfg.baseUrl).hostname.toLowerCase();
-            isLocal = h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]';
-          } catch { /* let validateAiConfig report bad URL */ }
-          if (!isLocal) throw httpError(400, '切换 AI 接口地址或服务商时，为保护密钥安全，请重新填写 API Key');
-        }
-      }
+      const eff = resolveEffectiveAiConfig(body);
       return ai.testAiConnection(eff, { fetchImpl: opts.aiFetch });
+    },
+
+    'POST /api/ai/models': async ({ body }) => {
+      const eff = resolveEffectiveAiConfig(body);
+      return ai.listAiModels(eff, { fetchImpl: opts.aiFetch });
     },
 
     'POST /api/library/connect': async ({ body }) => {

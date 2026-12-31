@@ -3475,3 +3475,90 @@ test('自动更新网络容错：瞬断自动重试成功，持续失败返回�
     srv.close();
   }
 });
+
+test('AI 模型自动检测：支持 OpenAI / Gemini / Anthropic 解析过滤，且跨源禁止泄露已存 API Key', async () => {
+  const ai = require('../app/lib/ai');
+
+  // 1. 三协议模型列表 URL 与鉴权头构建校验
+  const mOpen = ai.buildModelsRequest(ai.normalizeAiConfig({ aiProvider: 'openai', aiBaseUrl: 'https://relay.example.com/v1/chat/completions', aiApiKey: 'sk-open' }));
+  assert.strictEqual(mOpen.url, 'https://relay.example.com/v1/models');
+  assert.strictEqual(mOpen.headers.Authorization, 'Bearer sk-open');
+
+  const mGem = ai.buildModelsRequest(ai.normalizeAiConfig({ aiProvider: 'gemini', aiApiKey: 'gm-key' }));
+  assert.strictEqual(mGem.url, 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=100');
+  assert.strictEqual(mGem.headers['x-goog-api-key'], 'gm-key');
+
+  const mAnt = ai.buildModelsRequest(ai.normalizeAiConfig({ aiProvider: 'anthropic', aiApiKey: 'ak-key' }));
+  assert.strictEqual(mAnt.url, 'https://api.anthropic.com/v1/models?limit=100');
+  assert.strictEqual(mAnt.headers['x-api-key'], 'ak-key');
+
+  // 2. 解析与非对话模型过滤校验（Gemini 过滤 embedding 并按新版本优先排序）
+  const gemParsed = ai.parseModelsResponse('gemini', {
+    models: [
+      { name: 'models/text-embedding-004', displayName: 'Text Embedding', supportedGenerationMethods: ['embedContent'] },
+      { name: 'models/gemini-1.5-pro', displayName: 'Gemini 1.5 Pro', supportedGenerationMethods: ['generateContent'] },
+      { name: 'models/gemini-2.5-flash', displayName: 'Gemini 2.5 Flash', supportedGenerationMethods: ['generateContent'] },
+    ],
+  });
+  assert.strictEqual(gemParsed.length, 2);
+  assert.strictEqual(gemParsed[0].id, 'gemini-2.5-flash');
+  assert.strictEqual(gemParsed[0].label, 'Gemini 2.5 Flash');
+
+  const openParsed = ai.parseModelsResponse('openai', {
+    data: [{ id: 'text-embedding-3-small' }, { id: 'whisper-1' }, { id: 'gpt-4o-mini' }, { id: 'deepseek-chat' }],
+  });
+  assert.deepStrictEqual(openParsed.map((x) => x.id), ['deepseek-chat', 'gpt-4o-mini']);
+
+  // 3. 端到端 POST /api/ai/models（无需预填 model 字段，并强制同源 Key 保护）
+  const libDir = copySample('ai-models-lib');
+  const dataDir = freshDir('ai-models-data');
+  let fetchCalls = 0;
+  const app = createApp({
+    dataDir,
+    libraryPath: libDir,
+    aiFetch: async (url, init) => {
+      fetchCalls++;
+      assert.strictEqual(init.method, 'GET');
+      if (url.includes('generativelanguage.googleapis.com')) {
+        assert.strictEqual(init.headers['x-goog-api-key'], 'gm-saved-secret');
+        return {
+          status: 200,
+          text: JSON.stringify({
+            models: [
+              { name: 'models/gemini-2.5-flash', displayName: 'Gemini 2.5 Flash', supportedGenerationMethods: ['generateContent'] },
+              { name: 'models/gemini-2.5-pro', displayName: 'Gemini 2.5 Pro', supportedGenerationMethods: ['generateContent'] },
+            ],
+          }),
+        };
+      }
+      return { status: 200, text: JSON.stringify({ data: [{ id: 'qwen2.5:14b' }] }) };
+    },
+  });
+  app.setPort(PORT);
+
+  await req(app, 'POST', '/api/settings', {
+    aiProvider: 'gemini',
+    aiBaseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    aiModel: '',
+    aiApiKey: 'gm-saved-secret',
+  });
+
+  // 同源调用使用已保存 Key，不要求已填 model
+  const rGem = await req(app, 'POST', '/api/ai/models', { aiProvider: 'gemini', aiBaseUrl: 'https://generativelanguage.googleapis.com/v1beta', aiModel: '' });
+  assert.strictEqual(rGem.ok, true);
+  assert.strictEqual(rGem.count, 2);
+  assert.strictEqual(rGem.models[0].id, 'gemini-2.5-flash');
+
+  // 跨源调用禁止复用已保存 Key
+  const callsBefore = fetchCalls;
+  await assert.rejects(
+    req(app, 'POST', '/api/ai/models', { aiProvider: 'openai', aiBaseUrl: 'https://evil.example.net/v1' }),
+    /密钥安全|重新填写 API Key/
+  );
+  assert.strictEqual(fetchCalls, callsBefore);
+
+  // 本地 Ollama 无需 API Key 也可列举模型
+  const rLocal = await req(app, 'POST', '/api/ai/models', { aiProvider: 'openai', aiBaseUrl: 'http://127.0.0.1:11434/v1' });
+  assert.strictEqual(rLocal.count, 1);
+  assert.strictEqual(rLocal.models[0].id, 'qwen2.5:14b');
+});

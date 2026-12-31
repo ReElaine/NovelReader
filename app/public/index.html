@@ -373,8 +373,15 @@
             </div>
             <div>
               <div class="field-caption">模型名称</div>
-              <input id="setAiModel" type="text" placeholder="如 gpt-4o-mini / deepseek-chat / gemini-2.5-flash">
+              <div class="input-row">
+                <input id="setAiModel" type="text" list="aiModelDatalist" placeholder="如 gpt-4o-mini / deepseek-chat / gemini-2.5-flash">
+                <button id="fetchAiModelsBtn" class="btn sm" type="button" title="从当前接口自动检测可用模型">获取模型</button>
+              </div>
+              <datalist id="aiModelDatalist"></datalist>
             </div>
+          </div>
+          <div id="aiModelPickerRow" class="ai-model-picker hidden">
+            <select id="aiModelSelect" aria-label="选择已检测到的可用模型"></select>
           </div>
           <div class="field-caption" style="margin-top:10px">接口地址</div>
           <input id="setAiBaseUrl" type="text" placeholder="https://api.openai.com/v1">

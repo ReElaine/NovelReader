@@ -1297,6 +1297,13 @@ body.dark .badge.hot { background: rgba(244, 114, 152, 0.18); color: #f69ab6; }
   gap: 6px;
   margin-bottom: 12px;
 }
+.ai-model-picker {
+  margin-top: 8px;
+}
+.ai-model-picker select {
+  width: 100%;
+  font-size: 13px;
+}
 .ai-presets button.badge {
   cursor: pointer;
   border: 1px solid var(--line);
