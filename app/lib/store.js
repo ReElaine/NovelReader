@@ -88,13 +88,13 @@ class Store {
     if ('autoCheckUpdate' in patch) s.autoCheckUpdate = !!patch.autoCheckUpdate;
     if ('autoApplyUpdate' in patch) s.autoApplyUpdate = !!patch.autoApplyUpdate;
     if ('enableSourceScripts' in patch) s.enableSourceScripts = !!patch.enableSourceScripts;
-    if ('aiProvider' in patch && ['openai', 'gemini', 'anthropic'].includes(patch.aiProvider)) s.aiProvider = patch.aiProvider;
+    if ('aiProvider' in patch && ['openai', 'gemini', 'vertex', 'anthropic'].includes(patch.aiProvider)) s.aiProvider = patch.aiProvider;
     if ('aiBaseUrl' in patch) s.aiBaseUrl = String(patch.aiBaseUrl || '').trim().slice(0, 500);
     if ('aiModel' in patch) s.aiModel = String(patch.aiModel || '').trim().slice(0, 160);
     if (patch.aiClearApiKey === true) {
       s.aiApiKey = '';
     } else if ('aiApiKey' in patch && String(patch.aiApiKey || '').trim()) {
-      s.aiApiKey = String(patch.aiApiKey).trim().slice(0, 512);
+      s.aiApiKey = String(patch.aiApiKey).trim().slice(0, 16384);
     }
     if ('aiWebSearch' in patch) s.aiWebSearch = !!patch.aiWebSearch;
     if ('aiTemperature' in patch) s.aiTemperature = clamp(patch.aiTemperature, 0, 1.5, DEFAULTS.aiTemperature);

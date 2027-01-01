@@ -3562,3 +3562,144 @@ test('AI 模型自动检测：支持 OpenAI / Gemini / Anthropic 解析过滤，
   assert.strictEqual(rLocal.count, 1);
   assert.strictEqual(rLocal.models[0].id, 'qwen2.5:14b');
 });
+
+test('Google Vertex AI（GCP 服务账号 JSON）：RS256 JWT 签发、OAuth2 换取令牌、脱敏存储、全球/区域端点与安全限制', async () => {
+  const crypto = require('crypto');
+  const ai = require('../app/lib/ai');
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+  });
+
+  const saObj = {
+    type: 'service_account',
+    project_id: 'demo-gcp-proj-123',
+    private_key_id: 'kid-demo-1',
+    private_key: privateKey,
+    client_email: 'novelreader-ai@demo-gcp-proj-123.iam.gserviceaccount.com',
+    token_uri: 'https://oauth2.googleapis.com/token',
+  };
+  const saJson = JSON.stringify(saObj);
+
+  // 1. JWT 签名真实验证 + 脱敏不泄露私钥
+  const parsedSa = ai.parseServiceAccountStrict(saJson);
+  const jwt = ai.signServiceAccountJwt(parsedSa);
+  const [h64, p64, s64] = jwt.split('.');
+  const verifier = crypto.createVerify('RSA-SHA256');
+  verifier.update(`${h64}.${p64}`);
+  verifier.end();
+  assert.strictEqual(verifier.verify(publicKey, Buffer.from(s64.replace(/-/g, '+').replace(/_/g, '/'), 'base64')), true);
+  const masked = ai.maskSecret(saJson);
+  assert.ok(masked.includes('GCP 服务账号') && masked.includes('demo-gcp-proj-123') && !masked.includes('BEGIN PRIVATE KEY'));
+
+  // 2. Global 与 Regional Vertex AI URL 解析
+  assert.strictEqual(
+    ai.resolveVertexModelUrl('https://aiplatform.googleapis.com/v1', 'gemini-2.5-flash', 'demo-gcp-proj-123'),
+    'https://aiplatform.googleapis.com/v1/projects/demo-gcp-proj-123/locations/global/publishers/google/models/gemini-2.5-flash:generateContent'
+  );
+  assert.strictEqual(
+    ai.resolveVertexModelUrl('https://us-central1-aiplatform.googleapis.com/v1', 'gemini-2.5-pro', 'demo-gcp-proj-123'),
+    'https://us-central1-aiplatform.googleapis.com/v1/projects/demo-gcp-proj-123/locations/us-central1/publishers/google/models/gemini-2.5-pro:generateContent'
+  );
+
+  // 3. 安全限制：拦截非法 token_uri 与非 Google Vertex 主机
+  const evilSa = JSON.stringify({ ...saObj, token_uri: 'https://evil.example.com/token' });
+  assert.throws(() => ai.parseServiceAccountStrict(evilSa), /token_uri/);
+  assert.throws(() => ai.validateAiConfig(ai.normalizeAiConfig({
+    aiProvider: 'vertex',
+    aiBaseUrl: 'https://evil.example.com/v1',
+    aiModel: 'gemini-2.5-flash',
+    aiApiKey: saJson,
+  })), /aiplatform\.googleapis\.com/);
+
+  // 4. 端到端测试：保存服务账号 JSON -> 脱敏 -> OAuth2 令牌交换 + 缓存复用 -> test + models + googleSearch
+  const libDir = copySample('vertex-ai-lib');
+  const dataDir = freshDir('vertex-ai-data');
+  let oauthHits = 0;
+  let genHits = 0;
+  let lastGenReq = null;
+  const app = createApp({
+    dataDir,
+    libraryPath: libDir,
+    aiFetch: async (url, init) => {
+      if (url === 'https://oauth2.googleapis.com/token') {
+        oauthHits++;
+        assert.ok(String(init.body || '').includes('jwt-bearer'));
+        return { status: 200, text: JSON.stringify({ access_token: 'ya29.mock-gcp-token', expires_in: 3600, token_type: 'Bearer' }) };
+      }
+      genHits++;
+      lastGenReq = { url, headers: init.headers, body: JSON.parse(init.body) };
+      return { status: 200, text: JSON.stringify({ candidates: [{ content: { parts: [{ text: 'OK' }] } }] }) };
+    },
+  });
+  app.setPort(PORT);
+
+  const saved = await req(app, 'POST', '/api/settings', {
+    aiProvider: 'vertex',
+    aiBaseUrl: 'https://aiplatform.googleapis.com/v1',
+    aiModel: 'gemini-2.5-flash',
+    aiWebSearch: true,
+    aiApiKey: saJson,
+  });
+  assert.strictEqual(saved.settings.aiProvider, 'vertex');
+  assert.strictEqual(saved.settings.aiHasApiKey, true);
+  assert.strictEqual(saved.settings.aiApiKey, '');
+  assert.ok(saved.settings.aiApiKeyMasked.includes('demo-gcp-proj-123'));
+
+  const modelsRes = await req(app, 'POST', '/api/ai/models', { aiProvider: 'vertex', aiBaseUrl: 'https://aiplatform.googleapis.com/v1' });
+  assert.strictEqual(modelsRes.ok, true);
+  assert.strictEqual(modelsRes.verifiedAuth, true);
+  assert.ok(modelsRes.models.some((m) => m.id === 'gemini-2.5-flash'));
+  assert.strictEqual(oauthHits, 1);
+
+  const testRes = await req(app, 'POST', '/api/ai/test', {});
+  assert.strictEqual(testRes.ok, true);
+  assert.strictEqual(oauthHits, 1); // 命中内存令牌缓存，未重复请求 OAuth2
+  assert.strictEqual(genHits, 1);
+  assert.strictEqual(lastGenReq.headers.Authorization, 'Bearer ya29.mock-gcp-token');
+  assert.strictEqual(
+    lastGenReq.url,
+    'https://aiplatform.googleapis.com/v1/projects/demo-gcp-proj-123/locations/global/publishers/google/models/gemini-2.5-flash:generateContent'
+  );
+  // 连通性测试关闭联网搜索且给足 maxOutputTokens >= 1024（避免思考模型触发 MAX_TOKENS）
+  assert.strictEqual(lastGenReq.body.tools, undefined);
+  assert.ok(lastGenReq.body.generationConfig.maxOutputTokens >= 1024);
+
+  // 真实调用开启 webSearch 时应携带 googleSearch 工具
+  const callRes = await ai.callAi({
+    aiProvider: 'vertex',
+    aiBaseUrl: 'https://aiplatform.googleapis.com/v1',
+    aiModel: 'gemini-2.5-flash',
+    aiWebSearch: true,
+    aiApiKey: saJson,
+  }, {
+    prompt: '帮找小说',
+    fetchImpl: async (url, init) => {
+      if (url === 'https://oauth2.googleapis.com/token') {
+        return { status: 200, text: JSON.stringify({ access_token: 'ya29.mock-gcp-token', expires_in: 3600 }) };
+      }
+      lastGenReq = { url, headers: init.headers, body: JSON.parse(init.body) };
+      return { status: 200, text: JSON.stringify({ candidates: [{ content: { parts: [{ thought: true, text: 'thinking' }, { text: '找到候选' }] } }] }) };
+    },
+  });
+  assert.strictEqual(callRes.text, '找到候选');
+  assert.ok(lastGenReq.body.tools && lastGenReq.body.tools[0].googleSearch);
+
+  // 5. Vertex AI 同时兼容 AQ. Express API Key（使用 x-goog-api-key + /v1/publishers/google）
+  let expReq = null;
+  const expTest = await ai.testAiConnection({
+    aiProvider: 'vertex',
+    aiBaseUrl: 'https://aiplatform.googleapis.com/v1',
+    aiModel: 'gemini-2.5-flash',
+    aiApiKey: 'AQ.mock-express-key-123',
+  }, {
+    fetchImpl: async (url, init) => {
+      expReq = { url, headers: init.headers, body: JSON.parse(init.body) };
+      return { status: 200, text: JSON.stringify({ candidates: [{ content: { parts: [{ text: 'OK' }] } }] }) };
+    },
+  });
+  assert.strictEqual(expTest.ok, true);
+  assert.strictEqual(expReq.headers['x-goog-api-key'], 'AQ.mock-express-key-123');
+  assert.strictEqual(expReq.url, 'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent');
+});

@@ -1,6 +1,7 @@
 'use strict';
-// 零依赖 AI API 客户端：支持 OpenAI 兼容（含 DeepSeek / Kimi / 豆包 / Ollama / 中转站）、Google Gemini 原生、Anthropic Claude 原生。
-// API Key 与配置仅存储在阅读器本机数据目录（settings.json），绝不写入书库。
+// 零依赖 AI API 客户端：支持 OpenAI 兼容（含 DeepSeek / Kimi / 豆包 / Ollama / 中转站）、Google Gemini 原生、Google Vertex AI（GCP 服务账号 JSON / OAuth2）、Anthropic Claude 原生。
+// API Key / 服务账号私钥与配置仅存储在阅读器本机数据目录（settings.json），绝不写入书库。
+const crypto = require('crypto');
 const { getProxyUrl, fetchWithProxy } = require('./proxy');
 const { str } = require('./util');
 const { isCloudMetadataHost } = require('./script-sandbox');
@@ -16,6 +17,11 @@ const AI_PROVIDERS = {
     defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta',
     defaultModel: 'gemini-2.5-flash',
   },
+  vertex: {
+    label: 'Google Vertex AI (GCP)',
+    defaultBaseUrl: 'https://aiplatform.googleapis.com/v1',
+    defaultModel: 'gemini-2.5-flash',
+  },
   anthropic: {
     label: 'Anthropic Claude',
     defaultBaseUrl: 'https://api.anthropic.com/v1',
@@ -23,9 +29,181 @@ const AI_PROVIDERS = {
   },
 };
 
+const VERTEX_ALLOWED_TOKEN_URIS = new Set([
+  'https://oauth2.googleapis.com/token',
+  'https://accounts.google.com/o/oauth2/token',
+]);
+
+const VERTEX_DEFAULT_MODELS = [
+  { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash（推荐 · 性价比高）' },
+  { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro（推理更强）' },
+  { id: 'gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash Lite（轻量快速）' },
+  { id: 'gemini-2.0-flash', label: 'Gemini 2.0 Flash' },
+];
+
+const vertexTokenCache = new Map();
+
+function tryParseServiceAccount(raw) {
+  const s = String(raw || '').trim();
+  if (!s.startsWith('{')) return null;
+  try {
+    const obj = JSON.parse(s);
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+    if (!obj.client_email && !obj.private_key && obj.type !== 'service_account') return null;
+    return obj;
+  } catch {
+    return null;
+  }
+}
+
+function parseServiceAccountStrict(raw) {
+  const sa = tryParseServiceAccount(raw);
+  if (!sa) {
+    throw Object.assign(new Error('请导入或粘贴有效的 GCP 服务账号 JSON 文件（需包含 project_id、client_email、private_key）'), { status: 400 });
+  }
+  const clientEmail = str(sa.client_email);
+  const privateKey = String(sa.private_key || '').replace(/\\n/g, '\n').trim();
+  const projectId = str(sa.project_id);
+  const rawTokenUri = str(sa.token_uri) || 'https://oauth2.googleapis.com/token';
+  if (!clientEmail || !clientEmail.includes('@')) {
+    throw Object.assign(new Error('服务账号 JSON 缺少有效的 client_email'), { status: 400 });
+  }
+  if (!privateKey || !/BEGIN [A-Z ]*PRIVATE KEY/.test(privateKey)) {
+    throw Object.assign(new Error('服务账号 JSON 缺少有效的 private_key'), { status: 400 });
+  }
+  if (!VERTEX_ALLOWED_TOKEN_URIS.has(rawTokenUri)) {
+    throw Object.assign(new Error(`出于安全限制，服务账号 token_uri 仅允许 Google 官方地址（${rawTokenUri}）`), { status: 400 });
+  }
+  return {
+    projectId,
+    clientEmail,
+    privateKey,
+    privateKeyId: str(sa.private_key_id),
+    tokenUri: rawTokenUri,
+  };
+}
+
+function isAllowedVertexHost(hostname) {
+  const h = String(hostname || '').toLowerCase();
+  return h === 'aiplatform.googleapis.com'
+    || h.endsWith('-aiplatform.googleapis.com')
+    || h === 'localhost'
+    || h === '127.0.0.1'
+    || h === '::1'
+    || h === '[::1]';
+}
+
+function b64url(input) {
+  const buf = Buffer.isBuffer(input) ? input : Buffer.from(String(input), 'utf8');
+  return buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function signServiceAccountJwt(sa, nowSec = Math.floor(Date.now() / 1000)) {
+  const header = b64url(JSON.stringify({ alg: 'RS256', typ: 'JWT', ...(sa.privateKeyId ? { kid: sa.privateKeyId } : {}) }));
+  const claims = b64url(JSON.stringify({
+    iss: sa.clientEmail,
+    scope: 'https://www.googleapis.com/auth/cloud-platform',
+    aud: sa.tokenUri,
+    iat: nowSec,
+    exp: nowSec + 3600,
+  }));
+  const unsigned = `${header}.${claims}`;
+  let sig;
+  try {
+    const signer = crypto.createSign('RSA-SHA256');
+    signer.update(unsigned);
+    signer.end();
+    sig = signer.sign(sa.privateKey);
+  } catch (e) {
+    throw Object.assign(new Error('服务账号 private_key 签名失败，请确认导入的是完整的 GCP JSON 密钥文件：' + e.message), { status: 400 });
+  }
+  return `${unsigned}.${b64url(sig)}`;
+}
+
+function isExpressApiKey(rawKey) {
+  const s = String(rawKey || '').trim();
+  return /^AQ\.|^AIza/i.test(s);
+}
+
+async function getVertexAccessToken(rawKey, { fetchImpl = null } = {}) {
+  const s = String(rawKey || '').trim();
+  if (isExpressApiKey(s)) {
+    return { token: '', apiKey: s, projectId: '', express: true };
+  }
+  if (s && !s.startsWith('{')) {
+    return { token: s, apiKey: '', projectId: '', express: false };
+  }
+  const sa = parseServiceAccountStrict(s);
+  const cacheKey = crypto.createHash('sha256')
+    .update(`${sa.clientEmail}\0${sa.privateKeyId}\0${sa.tokenUri}\0${sa.privateKey.slice(0, 80)}`)
+    .digest('hex');
+  const cached = vertexTokenCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now() + 60000) {
+    return { token: cached.token, apiKey: '', projectId: sa.projectId, express: false };
+  }
+  const assertion = signServiceAccountJwt(sa);
+  const body = `grant_type=${encodeURIComponent('urn:ietf:params:oauth:grant-type:jwt-bearer')}&assertion=${encodeURIComponent(assertion)}`;
+  const res = await requestJson(sa.tokenUri, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+    body,
+    timeoutMs: 25000,
+    fetchImpl,
+  });
+  if (res.status < 200 || res.status >= 300) {
+    throw Object.assign(new Error('获取 Google Cloud OAuth2 令牌失败：' + extractApiError(res.status, res.text)), { status: res.status >= 400 && res.status < 500 ? 400 : 502 });
+  }
+  let data;
+  try { data = JSON.parse(res.text); } catch {
+    throw Object.assign(new Error('Google OAuth2 接口返回的不是有效 JSON'), { status: 502 });
+  }
+  const token = str(data && data.access_token);
+  if (!token) throw Object.assign(new Error('Google OAuth2 未返回 access_token'), { status: 502 });
+  const ttlSec = Math.max(60, Number(data.expires_in) || 3600);
+  vertexTokenCache.set(cacheKey, { token, expiresAt: Date.now() + ttlSec * 1000 });
+  if (vertexTokenCache.size > 16) vertexTokenCache.delete(vertexTokenCache.keys().next().value);
+  return { token, apiKey: '', projectId: sa.projectId, express: false };
+}
+
+function resolveVertexModelUrl(baseUrl, model, projectId, { express = false } = {}) {
+  let base = String(baseUrl || AI_PROVIDERS.vertex.defaultBaseUrl).trim().replace(/\/+$/, '');
+  if (projectId) base = base.replace(/\{project(?:_id)?\}/gi, encodeURIComponent(projectId));
+  if (/\/models\/[^/]+:generateContent$/i.test(base)) return base;
+  if (/\/publishers\/google$/i.test(base)) return `${base}/models/${encodeURIComponent(model)}:generateContent`;
+  if (/\/projects\/[^/]+\/locations\/[^/]+$/i.test(base)) {
+    return `${base}/publishers/google/models/${encodeURIComponent(model)}:generateContent`;
+  }
+  if (express) {
+    const root = /\/v\d+(?:beta\d*)?$/i.test(base) ? base : `${base}/v1`;
+    return `${root}/publishers/google/models/${encodeURIComponent(model)}:generateContent`;
+  }
+  if (!projectId) {
+    throw Object.assign(new Error('Vertex AI 缺少 GCP 项目 ID（project_id），请导入完整的服务账号 JSON 或在接口地址中填入 /projects/<项目ID>/locations/global'), { status: 400 });
+  }
+  let location = 'global';
+  try {
+    const host = new URL(base).hostname.toLowerCase();
+    const m = /^([a-z0-9-]+)-aiplatform\.googleapis\.com$/i.exec(host);
+    if (m && m[1]) location = m[1];
+  } catch { /* keep global */ }
+  const root = /\/v\d+(?:beta\d*)?$/i.test(base) ? base : `${base}/v1`;
+  return `${root}/projects/${encodeURIComponent(projectId)}/locations/${encodeURIComponent(location)}/publishers/google/models/${encodeURIComponent(model)}:generateContent`;
+}
+
 function maskSecret(raw) {
   const s = String(raw || '').trim();
   if (!s) return '';
+  const sa = tryParseServiceAccount(s);
+  if (sa) {
+    const email = str(sa.client_email);
+    const proj = str(sa.project_id);
+    if (email) {
+      const [user, dom] = email.split('@');
+      const shortUser = user.length > 10 ? `${user.slice(0, 6)}…` : user;
+      return `GCP 服务账号 · ${shortUser}@${dom ? dom.slice(0, 12) + '…' : ''}${proj ? ` (${proj})` : ''}`;
+    }
+    return 'GCP 服务账号 JSON';
+  }
   if (s.length <= 8) return '••••••';
   return `${s.slice(0, 4)}••••${s.slice(-4)}`;
 }
@@ -64,11 +242,19 @@ function validateAiConfig(cfg, { requireModel = true } = {}) {
   if (isCloudMetadataHost(u.hostname)) {
     throw Object.assign(new Error('出于安全限制，禁止将 AI 接口指向云元数据服务地址'), { status: 403 });
   }
+  if (cfg.provider === 'vertex' && !isAllowedVertexHost(u.hostname)) {
+    throw Object.assign(new Error('出于安全限制，Vertex AI（服务账号 OAuth2）接口地址仅允许 Google 官方 aiplatform.googleapis.com 域名'), { status: 400 });
+  }
   if (requireModel && !cfg.model) {
     throw Object.assign(new Error('请先填写模型名称（例如 gpt-4o-mini / deepseek-chat / gemini-2.5-flash）'), { status: 400 });
   }
   if (!cfg.apiKey && !isLocalHostUrl(cfg.baseUrl)) {
-    throw Object.assign(new Error('请先在「设置 → AI 找书接口」填写 API Key（本地 Ollama/localhost 可留空）'), { status: 400 });
+    throw Object.assign(new Error(cfg.provider === 'vertex'
+      ? '请先导入 GCP 服务账号 JSON 文件（设置 → AI 找书接口）'
+      : '请先在「设置 → AI 找书接口」填写 API Key（本地 Ollama/localhost 可留空）'), { status: 400 });
+  }
+  if (cfg.provider === 'vertex' && cfg.apiKey && cfg.apiKey.trim().startsWith('{')) {
+    parseServiceAccountStrict(cfg.apiKey);
   }
   return u;
 }
@@ -155,9 +341,28 @@ function parseModelsResponse(provider, data) {
   return out.slice(0, 200);
 }
 
-function buildRequest(cfg, { system, prompt, maxTokens = 4096 }) {
+function buildRequest(cfg, { system, prompt, maxTokens = 8192, accessToken = '', projectId = '', express = false }) {
   const base = cfg.baseUrl.replace(/\/+$/, '');
   const headers = { 'Content-Type': 'application/json', Accept: 'application/json' };
+
+  if (cfg.provider === 'vertex') {
+    const sa = tryParseServiceAccount(cfg.apiKey);
+    const isExp = express || isExpressApiKey(cfg.apiKey);
+    const pid = str(projectId) || (sa && str(sa.project_id)) || '';
+    const url = resolveVertexModelUrl(base, cfg.model, pid, { express: isExp });
+    if (isExp && cfg.apiKey) headers['x-goog-api-key'] = cfg.apiKey;
+    else if (accessToken) headers.Authorization = `Bearer ${accessToken}`;
+    const payload = {
+      ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
+      contents: [{ role: 'user', parts: [{ text: prompt }] }],
+      generationConfig: {
+        temperature: cfg.temperature,
+        maxOutputTokens: maxTokens,
+      },
+      ...(cfg.webSearch ? { tools: [{ googleSearch: {} }] } : {}),
+    };
+    return { url, headers, body: JSON.stringify(payload) };
+  }
 
   if (cfg.provider === 'gemini') {
     const url = /\/models\/[^/]+:generateContent$/i.test(base)
@@ -224,7 +429,7 @@ function extractApiError(status, rawText) {
 
 function extractReplyText(provider, data) {
   if (!data || typeof data !== 'object') return '';
-  if (provider === 'gemini') {
+  if (provider === 'gemini' || provider === 'vertex') {
     const cand = Array.isArray(data.candidates) ? data.candidates[0] : null;
     const parts = cand && cand.content && Array.isArray(cand.content.parts) ? cand.content.parts : [];
     const text = parts.map((p) => (p && typeof p.text === 'string' && !p.thought ? p.text : '')).filter(Boolean).join('');
@@ -278,8 +483,22 @@ async function requestJson(url, { method = 'POST', headers, body, timeoutMs = 90
 async function listAiModels(rawCfg, { fetchImpl = null } = {}) {
   const cfg = normalizeAiConfig(rawCfg);
   validateAiConfig(cfg, { requireModel: false });
-  const req = buildModelsRequest(cfg);
   const t0 = Date.now();
+  if (cfg.provider === 'vertex') {
+    const auth = await getVertexAccessToken(cfg.apiKey, { fetchImpl });
+    const latencyMs = Date.now() - t0;
+    // Vertex AI 官方 publisher 模型目录不开放标准 REST list，返回常用 Vertex Gemini 模型列表
+    return {
+      ok: true,
+      provider: cfg.provider,
+      projectId: auth.projectId,
+      models: VERTEX_DEFAULT_MODELS.map((m) => ({ ...m })),
+      count: VERTEX_DEFAULT_MODELS.length,
+      latencyMs,
+      verifiedAuth: !!auth.token,
+    };
+  }
+  const req = buildModelsRequest(cfg);
   const res = await requestJson(req.url, { method: 'GET', headers: req.headers, timeoutMs: 25000, fetchImpl });
   const latencyMs = Date.now() - t0;
   if (res.status < 200 || res.status >= 300) {
@@ -304,10 +523,19 @@ async function listAiModels(rawCfg, { fetchImpl = null } = {}) {
   };
 }
 
-async function callAi(rawCfg, { system = '', prompt = '', maxTokens = 4096, timeoutMs = 90000, fetchImpl = null } = {}) {
+async function callAi(rawCfg, { system = '', prompt = '', maxTokens = 8192, timeoutMs = 90000, fetchImpl = null } = {}) {
   const cfg = normalizeAiConfig(rawCfg);
   validateAiConfig(cfg);
-  const req = buildRequest(cfg, { system, prompt, maxTokens });
+  let accessToken = '';
+  let projectId = '';
+  let express = false;
+  if (cfg.provider === 'vertex') {
+    const auth = await getVertexAccessToken(cfg.apiKey, { fetchImpl });
+    accessToken = auth.token;
+    projectId = auth.projectId;
+    express = !!auth.express;
+  }
+  const req = buildRequest(cfg, { system, prompt, maxTokens, accessToken, projectId, express });
   const t0 = Date.now();
   const res = await requestJson(req.url, { method: 'POST', headers: req.headers, body: req.body, timeoutMs, fetchImpl });
   const latencyMs = Date.now() - t0;
@@ -334,10 +562,12 @@ async function callAi(rawCfg, { system = '', prompt = '', maxTokens = 4096, time
 }
 
 async function testAiConnection(rawCfg, { fetchImpl = null } = {}) {
-  const out = await callAi(rawCfg, {
+  // 连通性测试关闭联网搜索并给足 maxTokens（1024），避免 Gemini 2.5 / 推理模型在思考阶段耗尽额度触发 MAX_TOKENS
+  const testCfg = { ...(rawCfg || {}), aiWebSearch: false, webSearch: false };
+  const out = await callAi(testCfg, {
     system: 'You are a connectivity test.',
     prompt: 'Reply with OK.',
-    maxTokens: 32,
+    maxTokens: 1024,
     timeoutMs: 30000,
     fetchImpl,
   });
@@ -358,6 +588,9 @@ module.exports = {
   buildRequest,
   buildModelsRequest,
   parseModelsResponse,
+  parseServiceAccountStrict,
+  signServiceAccountJwt,
+  resolveVertexModelUrl,
   listAiModels,
   callAi,
   testAiConnection,

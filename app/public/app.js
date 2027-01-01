@@ -166,6 +166,7 @@ const AI_PRESETS = {
   deepseek: { provider: 'openai', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
   kimi: { provider: 'openai', baseUrl: 'https://api.moonshot.cn/v1', model: 'moonshot-v1-8k' },
   gemini: { provider: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', model: 'gemini-2.5-flash' },
+  vertex: { provider: 'vertex', baseUrl: 'https://aiplatform.googleapis.com/v1', model: 'gemini-2.5-flash' },
   claude: { provider: 'anthropic', baseUrl: 'https://api.anthropic.com/v1', model: 'claude-sonnet-4-20250514' },
   ollama: { provider: 'openai', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:14b' },
 };
@@ -372,9 +373,10 @@ function applySettings() {
   syncAiWebSearchVisibility();
   const aiKey = $('#setAiApiKey');
   if (aiKey) {
+    const isVertex = (aiProv && aiProv.value === 'vertex') || s.aiProvider === 'vertex';
     aiKey.placeholder = s.aiHasApiKey
       ? `已保存（${s.aiApiKeyMasked || '••••••'}），留空保持不变`
-      : 'sk-…（本地 Ollama 可留空）';
+      : (isVertex ? '点右侧「导入 JSON」选择 GCP 服务账号密钥文件，或粘贴 JSON 内容' : 'sk-…（本地 Ollama 可留空）');
   }
   const clearKeyBtn = $('#clearAiKeyBtn');
   if (clearKeyBtn) clearKeyBtn.classList.toggle('hidden', !s.aiHasApiKey);
@@ -391,8 +393,19 @@ function applySettings() {
 function syncAiWebSearchVisibility() {
   const row = $('#aiWebSearchRow');
   const prov = $('#setAiProvider');
-  if (!row || !prov) return;
-  row.classList.toggle('hidden', prov.value !== 'gemini');
+  if (!prov) return;
+  const v = prov.value;
+  if (row) row.classList.toggle('hidden', v !== 'gemini' && v !== 'vertex');
+  const cap = $('#aiKeyCaption');
+  if (cap) cap.textContent = v === 'vertex' ? 'GCP 服务账号 JSON 密钥（仅保存在本机）' : 'API Key（仅保存在本机）';
+  const impBtn = $('#importVertexJsonBtn');
+  if (impBtn) impBtn.classList.toggle('hidden', v !== 'vertex');
+  const aiKey = $('#setAiApiKey');
+  if (aiKey && !S.settings.aiHasApiKey) {
+    aiKey.placeholder = v === 'vertex'
+      ? '点右侧「导入 JSON」选择 GCP 服务账号密钥文件，或粘贴 JSON 内容'
+      : 'sk-…（本地 Ollama 可留空）';
+  }
 }
 
 function currentAiSig() {
@@ -419,7 +432,7 @@ function readAiForm() {
     aiProvider: provider,
     aiBaseUrl: (($('#setAiBaseUrl') && $('#setAiBaseUrl').value) || '').trim(),
     aiModel: (($('#setAiModel') && $('#setAiModel').value) || '').trim(),
-    aiWebSearch: provider === 'gemini' ? !!($('#setAiWebSearch') && $('#setAiWebSearch').checked) : false,
+    aiWebSearch: (provider === 'gemini' || provider === 'vertex') ? !!($('#setAiWebSearch') && $('#setAiWebSearch').checked) : false,
     ...(rawKey ? { aiApiKey: rawKey } : {}),
   };
 }
@@ -444,8 +457,11 @@ async function fetchAiModels({ silent = false } = {}) {
     }
     renderAiModelPicker();
     if (list.length) {
-      if (out && (!silent || !out.textContent)) out.textContent = `已检测到 ${list.length} 个可用模型`;
-      if (!silent) toast(`已检测到 ${list.length} 个可用模型，可直接在下拉框切换`);
+      const msg = r.verifiedAuth
+        ? `GCP 服务账号鉴权通过（${r.projectId || 'Vertex AI'}），可选 ${list.length} 个常用模型`
+        : `已检测到 ${list.length} 个可用模型`;
+      if (out && (!silent || !out.textContent)) out.textContent = msg;
+      if (!silent) toast(msg);
     } else if (!silent) {
       if (out) out.textContent = '接口未返回模型列表，请手动填写模型名称';
       toast('未检测到可用模型，请手动输入模型名称', true);
@@ -3931,10 +3947,36 @@ function bind() {
     if (key === 'ollama') {
       toast('已填充本地 Ollama 模板，正在自动检测本地模型…');
       fetchAiModels({ silent: true });
+    } else if (key === 'vertex') {
+      toast('已填充 Vertex AI 模板，点「导入 JSON」选择 GCP 服务账号密钥文件即可');
     } else {
       toast(`已填充 ${b.textContent} 模板，填好 API Key 后可自动检测可用模型`);
     }
   };
+  $('#importVertexJsonBtn').onclick = () => {
+    const inp = $('#vertexJsonFileInput');
+    if (inp) { inp.value = ''; inp.click(); }
+  };
+  $('#vertexJsonFileInput').onchange = guard(async (e) => {
+    const f = e.target.files && e.target.files[0];
+    if (!f) return;
+    const text = (await f.text()).trim();
+    let parsed;
+    try { parsed = JSON.parse(text); } catch {
+      throw new Error('所选文件不是有效的 JSON');
+    }
+    if (!parsed || typeof parsed !== 'object' || !parsed.client_email || !parsed.private_key) {
+      throw new Error('该 JSON 不是有效的 GCP 服务账号密钥文件（缺少 client_email 或 private_key）');
+    }
+    $('#setAiProvider').value = 'vertex';
+    syncAiWebSearchVisibility();
+    if (!$('#setAiBaseUrl').value.trim()) $('#setAiBaseUrl').value = AI_PRESETS.vertex.baseUrl;
+    if (!$('#setAiModel').value.trim()) $('#setAiModel').value = AI_PRESETS.vertex.model;
+    $('#setAiApiKey').value = text;
+    const proj = parsed.project_id ? `（项目 ${parsed.project_id}）` : '';
+    toast(`已加载服务账号 ${parsed.client_email}${proj}，请点「保存配置」或「测试连接」`);
+    fetchAiModels({ silent: true });
+  });
   $('#setAiProvider').onchange = () => {
     clearAiModelsUi();
     syncAiWebSearchVisibility();

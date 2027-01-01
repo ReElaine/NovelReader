@@ -359,6 +359,7 @@
             <button type="button" class="badge tag" data-ai-preset="deepseek">DeepSeek</button>
             <button type="button" class="badge tag" data-ai-preset="kimi">Kimi</button>
             <button type="button" class="badge tag" data-ai-preset="gemini">Gemini</button>
+            <button type="button" class="badge tag" data-ai-preset="vertex">Vertex AI (GCP)</button>
             <button type="button" class="badge tag" data-ai-preset="claude">Claude</button>
             <button type="button" class="badge tag" data-ai-preset="ollama">本地 Ollama</button>
           </div>
@@ -367,7 +368,8 @@
               <div class="field-caption">接口协议</div>
               <select id="setAiProvider">
                 <option value="openai">OpenAI 兼容（DeepSeek / Kimi / 中转站 / Ollama）</option>
-                <option value="gemini">Google Gemini 原生</option>
+                <option value="gemini">Google Gemini 原生（AI Studio）</option>
+                <option value="vertex">Google Vertex AI（GCP 服务账号 JSON）</option>
                 <option value="anthropic">Anthropic Claude 原生</option>
               </select>
             </div>
@@ -385,15 +387,17 @@
           </div>
           <div class="field-caption" style="margin-top:10px">接口地址</div>
           <input id="setAiBaseUrl" type="text" placeholder="https://api.openai.com/v1">
-          <div class="field-caption" style="margin-top:10px">API Key（仅保存在本机）</div>
+          <div class="field-caption" id="aiKeyCaption" style="margin-top:10px">API Key（仅保存在本机）</div>
           <div class="input-row">
             <input id="setAiApiKey" type="password" autocomplete="off" placeholder="sk-…（本地 Ollama 可留空）">
+            <button id="importVertexJsonBtn" class="btn sm hidden" type="button">导入 JSON</button>
+            <input type="file" id="vertexJsonFileInput" accept=".json,application/json" hidden>
             <button id="clearAiKeyBtn" class="btn sm hidden" type="button">清除 Key</button>
           </div>
           <label class="switch-row hidden" id="aiWebSearchRow">
             <input type="checkbox" id="setAiWebSearch">
             <span class="switch-ui"></span>
-            <span class="muted">启用 Google 联网搜索（Gemini 原生）</span>
+            <span class="muted">启用 Google 联网搜索（Gemini / Vertex AI）</span>
           </label>
           <div class="sync-action-bar">
             <button id="saveAiBtn" class="btn primary sm" type="button">保存配置</button>
