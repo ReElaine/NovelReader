@@ -1982,6 +1982,7 @@ function createApp(opts = {}) {
 
     'POST /api/find/ask': async ({ body }) => {
       const l = getLib();
+      ai.validateAiConfig(ai.normalizeAiConfig(store.settings));
       let rec;
       const id = str(body && body.id);
       if (id) {
@@ -2018,6 +2019,9 @@ function createApp(opts = {}) {
       const res = await ai.callAi(store.settings, {
         system: finder.AI_FIND_SYSTEM_PROMPT,
         prompt,
+        timeoutMs: 180000,
+        retries: opts.aiRetries !== undefined ? opts.aiRetries : 2,
+        retryBaseMs: opts.aiRetryBaseMs !== undefined ? opts.aiRetryBaseMs : 2000,
         fetchImpl: opts.aiFetch,
       });
       rec.aiReplies = [

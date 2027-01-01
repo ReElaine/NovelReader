@@ -139,7 +139,7 @@ const S = {
   siteChecks: {}, siteChecking: false, siteCheckStop: false, siteCheckMsg: '',
   exploreCats: {}, exploreActive: null, exploreExpanded: false, exploreFilter: '', detectingExploreId: '',
   newKeys: new Set(), knownKeys: null,
-  reader: null, prompt: {}, aiAsking: false, aiAskCtrl: null, aiSummary: {},
+  reader: null, prompt: {}, aiAsking: false, aiAskCtrl: null, aiSummary: {}, aiError: {}, quickFindDraft: { query: '', genre: '', platform: '' },
   aiModels: [], aiModelsSig: '', aiModelsLoading: false, aiModelsSeq: 0,
   jobs: [], jobHandled: new Set(), jobPollTimer: null,
   authRequired: false, remoteMode: false, wakeLock: null,
@@ -166,7 +166,7 @@ const AI_PRESETS = {
   deepseek: { provider: 'openai', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
   kimi: { provider: 'openai', baseUrl: 'https://api.moonshot.cn/v1', model: 'moonshot-v1-8k' },
   gemini: { provider: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', model: 'gemini-2.5-flash' },
-  vertex: { provider: 'vertex', baseUrl: 'https://aiplatform.googleapis.com/v1', model: 'gemini-2.5-flash' },
+  vertex: { provider: 'vertex', baseUrl: 'https://aiplatform.googleapis.com/v1', model: 'gemini-4-carbon' },
   claude: { provider: 'anthropic', baseUrl: 'https://api.anthropic.com/v1', model: 'claude-sonnet-4-20250514' },
   ollama: { provider: 'openai', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:14b' },
 };
@@ -376,7 +376,7 @@ function applySettings() {
     const isVertex = (aiProv && aiProv.value === 'vertex') || s.aiProvider === 'vertex';
     aiKey.placeholder = s.aiHasApiKey
       ? `已保存（${s.aiApiKeyMasked || '••••••'}），留空保持不变`
-      : (isVertex ? '点右侧「导入 JSON」选择 GCP 服务账号密钥文件，或粘贴 JSON 内容' : 'sk-…（本地 Ollama 可留空）');
+      : (isVertex ? '粘贴 Vertex AQ. 密钥，或点右侧「导入 JSON」选择 GCP 服务账号密钥' : 'sk-…（本地 Ollama 可留空）');
   }
   const clearKeyBtn = $('#clearAiKeyBtn');
   if (clearKeyBtn) clearKeyBtn.classList.toggle('hidden', !s.aiHasApiKey);
@@ -397,13 +397,13 @@ function syncAiWebSearchVisibility() {
   const v = prov.value;
   if (row) row.classList.toggle('hidden', v !== 'gemini' && v !== 'vertex');
   const cap = $('#aiKeyCaption');
-  if (cap) cap.textContent = v === 'vertex' ? 'GCP 服务账号 JSON 密钥（仅保存在本机）' : 'API Key（仅保存在本机）';
+  if (cap) cap.textContent = v === 'vertex' ? 'GCP API Key（AQ.）或服务账号 JSON（仅保存在本机）' : 'API Key（仅保存在本机）';
   const impBtn = $('#importVertexJsonBtn');
   if (impBtn) impBtn.classList.toggle('hidden', v !== 'vertex');
   const aiKey = $('#setAiApiKey');
   if (aiKey && !S.settings.aiHasApiKey) {
     aiKey.placeholder = v === 'vertex'
-      ? '点右侧「导入 JSON」选择 GCP 服务账号密钥文件，或粘贴 JSON 内容'
+      ? '粘贴 Vertex AQ. 密钥，或点右侧「导入 JSON」选择 GCP 服务账号密钥'
       : 'sk-…（本地 Ollama 可留空）';
   }
 }
@@ -3444,10 +3444,10 @@ function renderFindDetail() {
           : `<button class="btn sm" data-act="goto-ai-settings">配置 API</button>`}
       </div>
       <p class="muted" style="margin:0 0 10px;font-size:13px">每行写一条记得的设定或情节，不太确定的线索可在行首加 <code>?</code>。</p>
-      <textarea id="quickFindQuery" rows="5" placeholder="例如：&#10;主角是西幻反派，手下有一冰一火两个强力部下&#10;? 好像在番茄或起点看过，后期有黑龙出场"></textarea>
+      <textarea id="quickFindQuery" rows="5" placeholder="例如：&#10;主角是西幻反派，手下有一冰一火两个强力部下&#10;? 好像在番茄或起点看过，后期有黑龙出场">${esc(S.quickFindDraft.query || '')}</textarea>
       <div class="form-grid-2" style="margin-top:8px">
-        <input type="text" id="quickFindGenre" placeholder="题材（可选，如 西幻 / 都市）">
-        <input type="text" id="quickFindPlatform" placeholder="可能平台（可选，如 起点、番茄）">
+        <input type="text" id="quickFindGenre" value="${esc(S.quickFindDraft.genre || '')}" placeholder="题材（可选，如 西幻 / 都市）">
+        <input type="text" id="quickFindPlatform" value="${esc(S.quickFindDraft.platform || '')}" placeholder="可能平台（可选，如 起点、番茄）">
       </div>
       <div class="reply-actions" style="margin-top:12px">
         <button class="btn primary" data-act="quick-askai" ${S.aiAsking ? 'disabled' : ''}>${IC.sparkles}<span>${S.aiAsking ? 'AI 检索中…' : 'AI 帮我找'}</span></button>
@@ -3456,12 +3456,14 @@ function renderFindDetail() {
         <span class="spacer"></span>
         <button class="btn sm" data-act="goto-ai-settings">${aiReady ? '接口设置' : '配置 API'}</button>
       </div>
-      <div class="muted${S.aiAsking ? '' : ' hidden'}" data-ai-status="1" style="margin-top:10px;font-size:12.5px">正在调用 ${esc(aiModelLabel || 'AI')} 检索，请稍候…</div>
+      <div class="muted${S.aiAsking ? '' : ' hidden'}" data-ai-status="1" style="margin-top:10px;font-size:12.5px">正在调用 ${esc(aiModelLabel || 'AI')} 检索（思考/联网模型可能需要 20~120 秒），请稍候…</div>
+      ${S.aiError._quick ? `<div class="callout err" style="margin-top:10px">${IC.alert}<div style="flex:1;min-width:0"><strong>检索失败：</strong>${esc(S.aiError._quick)}</div><button type="button" class="btn ghost sm" data-act="dismiss-ai-err" data-ekey="_quick" title="关闭提示">${IC.close}</button></div>` : ''}
     </div>`;
     return;
   }
   const prompt = S.prompt[r.id];
   const aiSummary = S.aiSummary[r.id] || '';
+  const aiErr = S.aiError[r.id] || '';
   const resolved = r.resolvedBookId && S.books.find((b) => b.id === r.resolvedBookId);
   const hasPendingCands = r.candidates.some((c) => c.status === '待核实');
   el.innerHTML = `<div class="find-inner">
@@ -3509,7 +3511,8 @@ function renderFindDetail() {
         <button class="btn primary" data-act="askai" ${S.aiAsking ? 'disabled' : ''}>${IC.sparkles}<span>${S.aiAsking ? '检索中…' : 'AI 找书'}</span></button>
         <button class="btn danger sm${S.aiAsking ? '' : ' hidden'}" data-act="cancel-askai">取消</button>
       </div>
-      <div class="muted${S.aiAsking ? '' : ' hidden'}" data-ai-status="1" style="margin-top:8px;font-size:12.5px">正在调用 ${esc(aiModelLabel || 'AI')} 分析线索，可能需要 10~40 秒…</div>
+      <div class="muted${S.aiAsking ? '' : ' hidden'}" data-ai-status="1" style="margin-top:8px;font-size:12.5px">正在调用 ${esc(aiModelLabel || 'AI')} 分析线索（思考/联网模型可能需要 20~120 秒）…</div>
+      ${aiErr ? `<div class="callout err" style="margin-top:10px">${IC.alert}<div style="flex:1;min-width:0"><strong>上次检索失败：</strong>${esc(aiErr)}</div><button type="button" class="btn ghost sm" data-act="dismiss-ai-err" data-ekey="${esc(r.id)}" title="关闭提示">${IC.close}</button></div>` : ''}
       ${aiSummary ? `<div class="ai-summary-box"><div class="sub-label" style="margin-bottom:4px">AI 分析</div>${esc(aiSummary)}</div>` : ''}
 
       <details class="tech-details" style="margin-top:12px" ${prompt !== undefined ? 'open' : ''}>
@@ -3619,6 +3622,8 @@ async function askAiFind(payload) {
     return;
   }
   if (S.aiAsking) return;
+  const errKey = payload && payload.id ? payload.id : '_quick';
+  delete S.aiError[errKey];
   const ctrl = new AbortController();
   S.aiAskCtrl = ctrl;
   S.aiAsking = true;
@@ -3627,6 +3632,9 @@ async function askAiFind(payload) {
     const res = await api('/api/find/ask', { body: payload, signal: ctrl.signal });
     setLibrary(res.library);
     S.selFind = res.record.id;
+    delete S.aiError[res.record.id];
+    delete S.aiError._quick;
+    if (!payload || !payload.id) S.quickFindDraft = { query: '', genre: '', platform: '' };
     if (res.summary) S.aiSummary[res.record.id] = res.summary;
     S.aiAsking = false;
     S.aiAskCtrl = null;
@@ -3646,6 +3654,16 @@ async function askAiFind(payload) {
       toast('已取消本次 AI 检索');
       return;
     }
+    const data = e && e.data;
+    if (data && data.library) setLibrary(data.library);
+    if (data && data.record && data.record.id) {
+      S.selFind = data.record.id;
+      S.aiError[data.record.id] = (e && e.message) || String(e);
+      delete S.aiError._quick;
+    } else {
+      S.aiError[errKey] = (e && e.message) || String(e);
+    }
+    renderAll();
     throw e;
   }
 }
@@ -3948,7 +3966,7 @@ function bind() {
       toast('已填充本地 Ollama 模板，正在自动检测本地模型…');
       fetchAiModels({ silent: true });
     } else if (key === 'vertex') {
-      toast('已填充 Vertex AI 模板，点「导入 JSON」选择 GCP 服务账号密钥文件即可');
+      toast('已填充 Vertex AI 模板，可粘贴 AQ. 密钥或点「导入 JSON」选择 GCP 服务账号密钥');
     } else {
       toast(`已填充 ${b.textContent} 模板，填好 API Key 后可自动检测可用模型`);
     }
@@ -4494,12 +4512,25 @@ function bind() {
       openSettingsSection('#aiSettingsCard', 'start');
     } else if (act === 'cancel-askai') {
       if (S.aiAskCtrl) { try { S.aiAskCtrl.abort(); } catch {} }
+    } else if (act === 'dismiss-ai-err') {
+      const ek = btn.dataset.ekey || '_quick';
+      if (ek === '_quick') {
+        const qEl = $('#quickFindQuery');
+        const gEl = $('#quickFindGenre');
+        const pEl = $('#quickFindPlatform');
+        if (qEl) S.quickFindDraft.query = qEl.value;
+        if (gEl) S.quickFindDraft.genre = gEl.value;
+        if (pEl) S.quickFindDraft.platform = pEl.value;
+      }
+      delete S.aiError[ek];
+      renderFindDetail();
     } else if (act === 'quick-askai') {
       const qEl = $('#quickFindQuery');
       const query = qEl ? qEl.value.trim() : '';
-      if (!query) { toast('请先输入你记得的小说线索', true); return; }
       const genre = $('#quickFindGenre') ? $('#quickFindGenre').value.trim() : '';
       const platformHints = $('#quickFindPlatform') ? $('#quickFindPlatform').value.trim() : '';
+      S.quickFindDraft = { query: qEl ? qEl.value : '', genre, platform: platformHints };
+      if (!query) { toast('请先输入你记得的小说线索', true); return; }
       await askAiFind({ query, genre, platformHints });
     } else if (act === 'askai') {
       const extraEl = $('#aiExtraNote');

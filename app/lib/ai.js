@@ -20,7 +20,7 @@ const AI_PROVIDERS = {
   vertex: {
     label: 'Google Vertex AI (GCP)',
     defaultBaseUrl: 'https://aiplatform.googleapis.com/v1',
-    defaultModel: 'gemini-2.5-flash',
+    defaultModel: 'gemini-4-carbon',
   },
   anthropic: {
     label: 'Anthropic Claude',
@@ -35,10 +35,13 @@ const VERTEX_ALLOWED_TOKEN_URIS = new Set([
 ]);
 
 const VERTEX_DEFAULT_MODELS = [
-  { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash（推荐 · 性价比高）' },
-  { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro（推理更强）' },
-  { id: 'gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash Lite（轻量快速）' },
-  { id: 'gemini-2.0-flash', label: 'Gemini 2.0 Flash' },
+  { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon（四代旗舰 · 深度联网检索）' },
+  { id: 'gemini-4-neon', label: 'Gemini 4 Neon（四代主力）' },
+  { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen（四代快速）' },
+  { id: 'gemini-3.1-pro-preview', label: 'Gemini 3.1 Pro Preview（三代旗舰）' },
+  { id: 'gemini-3-flash-preview', label: 'Gemini 3 Flash Preview（三代轻量）' },
+  { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash' },
+  { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
 ];
 
 const vertexTokenCache = new Map();
@@ -369,6 +372,8 @@ function buildRequest(cfg, { system, prompt, maxTokens = 8192, accessToken = '',
       ? base
       : `${base}/models/${encodeURIComponent(cfg.model)}:generateContent`;
     if (cfg.apiKey) headers['x-goog-api-key'] = cfg.apiKey;
+    const isVertexEndpoint = /(?:^|\/\/)(?:[a-z0-9-]+-)?aiplatform\.googleapis\.com(?:\/|$)/i.test(base);
+    const searchTool = isVertexEndpoint ? { googleSearch: {} } : { google_search: {} };
     const payload = {
       ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
       contents: [{ role: 'user', parts: [{ text: prompt }] }],
@@ -376,7 +381,7 @@ function buildRequest(cfg, { system, prompt, maxTokens = 8192, accessToken = '',
         temperature: cfg.temperature,
         maxOutputTokens: maxTokens,
       },
-      ...(cfg.webSearch ? { tools: [{ google_search: {} }] } : {}),
+      ...(cfg.webSearch ? { tools: [searchTool] } : {}),
     };
     return { url, headers, body: JSON.stringify(payload) };
   }
@@ -423,7 +428,7 @@ function extractApiError(status, rawText) {
   }
   if (status === 401 || status === 403) return `API 鉴权失败（HTTP ${status}）：${msg || '请检查 API Key 是否有效'}`;
   if (status === 404) return `接口或模型不存在（HTTP 404）：${msg || '请检查 Base URL 和模型名称'}`;
-  if (status === 429) return `请求频率或额度受限（HTTP 429）：${msg || '请稍后重试或检查账户余额'}`;
+  if (status === 429) return `请求频率或并发额度受限（HTTP 429）：${msg || '请稍后重试或切换其他模型'}`;
   return `AI 接口返回 HTTP ${status}${msg ? '：' + msg : ''}`;
 }
 
@@ -453,7 +458,7 @@ function extractReplyText(provider, data) {
   return '';
 }
 
-async function requestJson(url, { method = 'POST', headers, body, timeoutMs = 90000, fetchImpl = null }) {
+async function requestJson(url, { method = 'POST', headers, body, timeoutMs = 180000, fetchImpl = null }) {
   if (typeof fetchImpl === 'function') {
     const res = await fetchImpl(url, { method, headers, ...(body !== undefined ? { body } : {}), timeoutMs });
     return { status: res.status, text: typeof res.text === 'function' ? await res.text() : String(res.text || '') };
@@ -461,9 +466,26 @@ async function requestJson(url, { method = 'POST', headers, body, timeoutMs = 90
   const isLocal = isLocalHostUrl(url);
   if (!isLocal && getProxyUrl({ fresh: true })) {
     try {
-      const pr = await fetchWithProxy(url, { method, headers, ...(body !== undefined ? { body } : {}), timeoutMs, maxBytes: 8 * 1024 * 1024, freshProxy: true });
+      const pr = await fetchWithProxy(url, {
+        method,
+        headers,
+        ...(body !== undefined ? { body } : {}),
+        timeoutMs,
+        idleTimeoutMs: timeoutMs,
+        maxBytes: 8 * 1024 * 1024,
+        freshProxy: true,
+      });
       if (pr) return { status: pr.status, text: pr.buf.toString('utf8') };
-    } catch { /* fallback to direct */ }
+    } catch (e) {
+      // 仅在本地代理端口本身连不上（例如代理软件已关闭）时回退直连；
+      // 代理已连上但在请求过程中超时或断连，必须直接报错，不能静默切回直连
+      if (!e || !e.isProxyConnectError) {
+        if (e && e.code === 'ETIMEDOUT') {
+          throw Object.assign(new Error(`AI 接口请求超时（超过 ${Math.round(timeoutMs / 1000)} 秒未返回），思考或联网模型耗时较长，请重试或切换更轻量的模型`), { status: 504 });
+        }
+        throw Object.assign(new Error(`经代理连接 AI 接口失败：${(e && e.message) || '未知错误'}`), { status: 502 });
+      }
+    }
   }
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
@@ -472,7 +494,7 @@ async function requestJson(url, { method = 'POST', headers, body, timeoutMs = 90
     const text = await res.text();
     return { status: res.status, text };
   } catch (e) {
-    if (e && e.name === 'AbortError') throw Object.assign(new Error('AI 接口请求超时，请检查网络或代理设置'), { status: 504 });
+    if (e && e.name === 'AbortError') throw Object.assign(new Error(`AI 接口请求超时（超过 ${Math.round(timeoutMs / 1000)} 秒未返回），请检查网络或代理设置`), { status: 504 });
     const cause = e && e.cause && (e.cause.code || e.cause.message);
     throw Object.assign(new Error(`连接 AI 接口失败${cause ? ` (${cause})` : ''}`), { status: 502 });
   } finally {
@@ -523,7 +545,11 @@ async function listAiModels(rawCfg, { fetchImpl = null } = {}) {
   };
 }
 
-async function callAi(rawCfg, { system = '', prompt = '', maxTokens = 8192, timeoutMs = 90000, fetchImpl = null } = {}) {
+function sleepMs(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+async function callAi(rawCfg, { system = '', prompt = '', maxTokens = 8192, timeoutMs = 180000, retries = 2, retryBaseMs = 2500, fetchImpl = null } = {}) {
   const cfg = normalizeAiConfig(rawCfg);
   validateAiConfig(cfg);
   let accessToken = '';
@@ -537,7 +563,17 @@ async function callAi(rawCfg, { system = '', prompt = '', maxTokens = 8192, time
   }
   const req = buildRequest(cfg, { system, prompt, maxTokens, accessToken, projectId, express });
   const t0 = Date.now();
-  const res = await requestJson(req.url, { method: 'POST', headers: req.headers, body: req.body, timeoutMs, fetchImpl });
+  const maxAttempts = Math.max(1, 1 + Math.max(0, Number(retries) || 0));
+  let res;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    res = await requestJson(req.url, { method: 'POST', headers: req.headers, body: req.body, timeoutMs, fetchImpl });
+    if ((res.status === 429 || res.status === 503) && attempt + 1 < maxAttempts) {
+      const wait = Math.max(0, Number(retryBaseMs) || 0) * (attempt + 1);
+      if (wait > 0) await sleepMs(wait);
+      continue;
+    }
+    break;
+  }
   const latencyMs = Date.now() - t0;
   if (res.status < 200 || res.status >= 300) {
     throw Object.assign(new Error(extractApiError(res.status, res.text)), { status: res.status >= 400 && res.status < 500 ? 400 : 502 });
@@ -569,6 +605,7 @@ async function testAiConnection(rawCfg, { fetchImpl = null } = {}) {
     prompt: 'Reply with OK.',
     maxTokens: 1024,
     timeoutMs: 30000,
+    retries: 0,
     fetchImpl,
   });
   return {

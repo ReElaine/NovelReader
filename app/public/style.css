@@ -1149,6 +1149,7 @@ body.dark .badge.hot { background: rgba(244, 114, 152, 0.18); color: #f69ab6; }
 }
 .callout.warn { background: var(--warn-bg); color: var(--warn); border: 1px solid var(--warn-line); }
 .callout.info { background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-glow); }
+.callout.err { background: var(--danger-soft); color: var(--danger); border: 1px solid rgba(191, 49, 42, 0.28); word-break: break-word; }
 .callout .ic { margin-top: 2px; }
 
 .empty-state {

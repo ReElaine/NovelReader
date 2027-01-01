@@ -103,7 +103,7 @@ function req(app, method, url, body, headers = {}) {
         buf = buf || Buffer.alloc(0);
         const isJson = String(this.headers['Content-Type'] || '').includes('json');
         const out = isJson ? JSON.parse(buf.toString('utf8')) : buf;
-        if (this.statusCode >= 400) reject(Object.assign(new Error(isJson ? out.error : String(this.statusCode)), { status: this.statusCode }));
+        if (this.statusCode >= 400) reject(Object.assign(new Error(isJson ? out.error : String(this.statusCode)), { status: this.statusCode, data: isJson ? out : undefined }));
         else resolve(out);
       },
     };
@@ -3702,4 +3702,146 @@ test('Google Vertex AI（GCP 服务账号 JSON）：RS256 JWT 签发、OAuth2 �
   assert.strictEqual(expTest.ok, true);
   assert.strictEqual(expReq.headers['x-goog-api-key'], 'AQ.mock-express-key-123');
   assert.strictEqual(expReq.url, 'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent');
+});
+
+test('AI 找书稳定性：429 瞬时限流自动重试、代理超时不静默回退直连、四代模型列表与报错前先保存线索', async () => {
+  const http = require('http');
+  const ai = require('../app/lib/ai');
+
+  // 1. Vertex 默认模型列表包含四代模型，且 gemini 协议指向 aiplatform.googleapis.com 时自动使用 googleSearch
+  const listRes = await ai.listAiModels({
+    aiProvider: 'vertex',
+    aiBaseUrl: 'https://aiplatform.googleapis.com/v1',
+    aiApiKey: 'AQ.mock-g4-key',
+  });
+  const ids = listRes.models.map((m) => m.id);
+  assert.ok(ids.includes('gemini-4-carbon') && ids.includes('gemini-4-neon') && ids.includes('gemini-4-hydrogen'));
+  const vReq = ai.buildRequest(ai.normalizeAiConfig({
+    aiProvider: 'gemini',
+    aiBaseUrl: 'https://aiplatform.googleapis.com/v1/publishers/google',
+    aiModel: 'gemini-4-carbon',
+    aiApiKey: 'AQ.mock-g4-key',
+    aiWebSearch: true,
+  }), { prompt: '测试' });
+  assert.deepStrictEqual(JSON.parse(vReq.body).tools, [{ googleSearch: {} }]);
+
+  // 2. callAi 遇到 429 瞬时限流自动退避重试；testAiConnection 不重试
+  let attempts = 0;
+  const retried = await ai.callAi({
+    aiProvider: 'vertex',
+    aiBaseUrl: 'https://aiplatform.googleapis.com/v1',
+    aiModel: 'gemini-4-carbon',
+    aiApiKey: 'AQ.mock-g4-key',
+  }, {
+    prompt: '找书',
+    retries: 2,
+    retryBaseMs: 5,
+    fetchImpl: async () => {
+      attempts++;
+      if (attempts < 3) return { status: 429, text: JSON.stringify({ error: { message: 'Resource exhausted.' } }) };
+      return { status: 200, text: JSON.stringify({ candidates: [{ content: { parts: [{ text: '找到啦' }] } }] }) };
+    },
+  });
+  assert.strictEqual(attempts, 3);
+  assert.strictEqual(retried.text, '找到啦');
+
+  let pingAttempts = 0;
+  await assert.rejects(
+    ai.testAiConnection({
+      aiProvider: 'vertex',
+      aiBaseUrl: 'https://aiplatform.googleapis.com/v1',
+      aiModel: 'gemini-4-neon',
+      aiApiKey: 'AQ.mock-g4-key',
+    }, {
+      fetchImpl: async () => {
+        pingAttempts++;
+        return { status: 429, text: JSON.stringify({ error: { message: 'Resource exhausted.' } }) };
+      },
+    }),
+    /HTTP 429/
+  );
+  assert.strictEqual(pingAttempts, 1);
+
+  // 3. /api/find/ask 快速找书遇到 429 不在书库留下孤儿记录；已有记录重试遇到 429 保持原有记录完整
+  const libDir = copySample('ai-err-preserve-lib');
+  const dataDir = freshDir('ai-err-preserve-data');
+  let mockFail = true;
+  const app = createApp({
+    dataDir,
+    libraryPath: libDir,
+    aiRetries: 0,
+    aiFetch: async () => {
+      if (mockFail) return { status: 429, text: JSON.stringify({ error: { message: 'Resource exhausted.' } }) };
+      return {
+        status: 200,
+        text: JSON.stringify({
+          candidates: [{ content: { parts: [{ text: '```json\n{"candidates":[{"title":"雾城旧梦","author":"示例作者","confidence":"高"}]}\n```' }] } }],
+        }),
+      };
+    },
+  });
+  app.setPort(PORT);
+  await req(app, 'POST', '/api/settings', {
+    aiProvider: 'vertex',
+    aiBaseUrl: 'https://aiplatform.googleapis.com/v1',
+    aiModel: 'gemini-4-carbon',
+    aiApiKey: 'AQ.mock-g4-key',
+  });
+  const beforeFiles = fs.readdirSync(path.join(libDir, 'to-find')).length;
+  await assert.rejects(
+    req(app, 'POST', '/api/find/ask', { query: '主角在雾城成立神秘聚会\n? 可能是克苏鲁风格', genre: '玄幻' }),
+    (e) => e && e.status === 400 && /HTTP 429/.test(e.message)
+  );
+  assert.strictEqual(fs.readdirSync(path.join(libDir, 'to-find')).length, beforeFiles);
+
+  // 手动保存的找书记录在 AI 失败时不会被破坏，恢复后可继续检索
+  const savedRec = (await req(app, 'POST', '/api/find/save', {
+    title: '雾城神秘聚会',
+    clues: [{ text: '主角在雾城成立神秘聚会', certainty: '确定' }],
+  })).record;
+  await assert.rejects(req(app, 'POST', '/api/find/ask', { id: savedRec.id }), /HTTP 429/);
+  mockFail = false;
+  const okAsk = await req(app, 'POST', '/api/find/ask', { id: savedRec.id });
+  assert.strictEqual(okAsk.added, 1);
+  assert.strictEqual(okAsk.record.candidates[0].title, '雾城旧梦');
+
+  // 4. 代理连接成功但上游超时时直接报 504 超时，不静默回退直连
+  const slowProxy = http.createServer((_req, _res) => {
+    // 故意挂起响应，触发代理超时
+  });
+  await new Promise((r) => slowProxy.listen(0, '127.0.0.1', r));
+  const proxyPort = slowProxy.address().port;
+  const savedEnv = {
+    HTTP_PROXY: process.env.HTTP_PROXY,
+    HTTPS_PROXY: process.env.HTTPS_PROXY,
+    http_proxy: process.env.http_proxy,
+    https_proxy: process.env.https_proxy,
+    ALL_PROXY: process.env.ALL_PROXY,
+    all_proxy: process.env.all_proxy,
+  };
+  try {
+    process.env.HTTP_PROXY = `http://127.0.0.1:${proxyPort}`;
+    process.env.HTTPS_PROXY = `http://127.0.0.1:${proxyPort}`;
+    delete process.env.http_proxy;
+    delete process.env.https_proxy;
+    delete process.env.ALL_PROXY;
+    delete process.env.all_proxy;
+    const t0 = Date.now();
+    await assert.rejects(
+      ai.callAi({
+        aiProvider: 'openai',
+        aiBaseUrl: 'http://198.51.100.1/v1',
+        aiModel: 'gpt-4o-mini',
+        aiApiKey: 'sk-test-proxy',
+      }, { prompt: 'ping', timeoutMs: 200, retries: 0 }),
+      (e) => e && e.status === 504 && /AI 接口请求超时/.test(e.message)
+    );
+    assert.ok(Date.now() - t0 < 2500, '代理超时后不应静默回退直连造成长时间挂起');
+  } finally {
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    slowProxy.close();
+  }
 });

@@ -369,14 +369,14 @@
               <select id="setAiProvider">
                 <option value="openai">OpenAI 兼容（DeepSeek / Kimi / 中转站 / Ollama）</option>
                 <option value="gemini">Google Gemini 原生（AI Studio）</option>
-                <option value="vertex">Google Vertex AI（GCP 服务账号 JSON）</option>
+                <option value="vertex">Google Vertex AI（GCP 密钥 / 服务账号 JSON）</option>
                 <option value="anthropic">Anthropic Claude 原生</option>
               </select>
             </div>
             <div>
               <div class="field-caption">模型名称</div>
               <div class="input-row">
-                <input id="setAiModel" type="text" list="aiModelDatalist" placeholder="如 gpt-4o-mini / deepseek-chat / gemini-2.5-flash">
+                <input id="setAiModel" type="text" list="aiModelDatalist" placeholder="如 gpt-4o-mini / deepseek-chat / gemini-4-carbon">
                 <button id="fetchAiModelsBtn" class="btn sm" type="button" title="从当前接口自动检测可用模型">获取模型</button>
               </div>
               <datalist id="aiModelDatalist"></datalist>
